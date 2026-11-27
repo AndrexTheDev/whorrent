@@ -18,7 +18,8 @@ module.exports = defineConfig({
     webServer: {
         command: 'node server.js',
         url: `http://127.0.0.1:${port}/index.html`,
-        reuseExistingServer: !process.env.CI,
+        // The pipeline starts the server itself so that its log is kept.
+        reuseExistingServer: true,
         timeout: 30000,
     },
 });

@@ -113,7 +113,7 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          wasm-pack build crates/whorrent-wasm --target web --out-dir ../../../web/pkg --release 2>&1 | tee /tmp/wasm.log || {
+          wasm-pack build crates/whorrent-wasm --target web --out-dir ../web/pkg --release 2>&1 | tee /tmp/wasm.log || {
             echo "::error title=the WebAssembly build failed::see the log below"
             python3 ../scripts/emit-annotations.py /tmp/wasm.log wasm
             exit 1
@@ -138,11 +138,20 @@ jobs:
         working-directory: web
         run: |
           set -o pipefail
+          node server.js > /tmp/server.log 2>&1 &
+          SERVER_PID=$!
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8099/index.html > /dev/null; then break; fi
+            sleep 1
+          done
           npx playwright test 2>&1 | tee /tmp/playwright.log || {
             echo "::error title=the browser validation failed::see the log below"
             python3 ../scripts/emit-annotations.py /tmp/playwright.log playwright
+            echo "::error title=the console server failed::"
+            tail -20 /tmp/server.log
             exit 1
           }
+          kill $SERVER_PID || true
 
       - uses: actions/upload-artifact@v4
         if: always()

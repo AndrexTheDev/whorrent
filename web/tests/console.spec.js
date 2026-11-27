@@ -14,7 +14,13 @@ test.describe('Whorrent core in the browser', () => {
             if (message.type() === 'error') failures.push(message.text());
         });
         await page.goto('/index.html');
-        await page.waitForFunction(() => window.__whorrentReady === true, null, { timeout: 60000 });
+        await page.waitForFunction(
+            () => window.__whorrentReady === true || window.__whorrentError !== undefined,
+            null,
+            { timeout: 60000 }
+        );
+        const bootError = await page.evaluate(() => window.__whorrentError);
+        expect(bootError).toBeUndefined();
         expect(failures).toEqual([]);
     });
 
