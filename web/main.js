@@ -326,9 +326,15 @@ async function boot() {
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__whorrentTicks = 0;
+        window.__whorrentError = undefined;
         setInterval(() => {
-            state.engine.tickMany(1);
-            window.__whorrentTicks += 1;
+            try {
+                state.engine.tickMany(1);
+                window.__whorrentTicks += 1;
+            } catch (error) {
+                window.__whorrentError = String(error);
+                setEngineState(String(error), 'error');
+            }
         }, 20);
         setEngineState('ready', 'ok');
         await refreshAll();

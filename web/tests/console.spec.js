@@ -6,10 +6,15 @@
 
 const { test, expect } = require('@playwright/test');
 
+// The console errors of the last page, they are part of every failure
+// message because a silent exception in the engine is the usual cause.
+let pageFailures = [];
+
 test.describe('Whorrent core in the browser', () => {
     test.beforeEach(async ({ page }) => {
         const failures = [];
         page.on('pageerror', (error) => failures.push(String(error)));
+        pageFailures = failures;
         page.on('console', (message) => {
             if (message.type() === 'error') failures.push(message.text());
         });
@@ -64,16 +69,19 @@ test.describe('Whorrent core in the browser', () => {
 
         await expect(page.locator('.tab[data-tab="transfers"]')).toHaveClass(/tab-active/);
         const transfer = page.locator('#transfer-list .result').first();
-        await expect(transfer).toBeVisible();
+        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
 
         // The transfer worker runs in the browser, the console pumps the
         // overlay, so the chunks arrive within a few seconds.
         await expect(transfer).toContainText(/seeding|downloading|completed/, { timeout: 60000 });
         await expect
-            .poll(async () => {
-                const text = await transfer.locator('p').first().innerText();
-                return /seeding/.test(text);
-            }, { timeout: 90000 })
+            .poll(
+                async () => {
+                    const text = await transfer.locator('p').first().innerText();
+                    return /seeding/.test(text);
+                },
+                { timeout: 90000, message: `console: ${pageFailures.join(' | ')}` }
+            )
             .toBe(true);
 
         await page.locator('.tab[data-tab="privacy"]').click();
@@ -88,7 +96,7 @@ test.describe('Whorrent core in the browser', () => {
         await page.locator('#audit-button').click();
 
         const scenarios = page.locator('#audit-results .scenario');
-        await expect(scenarios).toHaveCount(4);
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(4);
         for (let index = 0; index < 4; index += 1) {
             await expect(scenarios.nth(index)).toContainText('PASS');
         }

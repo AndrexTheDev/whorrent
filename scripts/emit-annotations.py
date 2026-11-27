@@ -28,7 +28,24 @@ while index < len(lines):
             if (pattern.search(candidate) or interesting.search(candidate)) and "could not compile" not in candidate:
                 break
             stripped = candidate.strip()
-            if stripped.startswith("-->") or stripped.startswith("help:") or stripped.startswith("note:"):
+            if stripped.startswith(
+                (
+                    "-->",
+                    "help:",
+                    "note:",
+                    "Expected",
+                    "Received",
+                    "Locator:",
+                    "Call log",
+                    "- unexpected value",
+                    "Timeout",
+                    "browserType",
+                    "waiting for",
+                    "the console",
+                    "boot error",
+                    "console:",
+                )
+            ):
                 block.append(stripped)
             cursor += 1
         errors.append(" | ".join(block))
