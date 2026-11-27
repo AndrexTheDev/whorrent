@@ -105,7 +105,10 @@ impl Magnet {
         let mut provider_node = None;
         let mut provider_route = None;
         let mut descriptor_id = None;
-        for part in trimmed.split('&').skip(1) {
+        let query = trimmed
+            .strip_prefix("magnet:?")
+            .unwrap_or_else(|| trimmed.strip_prefix("magnet:").unwrap_or(trimmed));
+        for part in query.split('&') {
             let (key, value) = match part.split_once('=') {
                 Some(kv) => kv,
                 None => continue,

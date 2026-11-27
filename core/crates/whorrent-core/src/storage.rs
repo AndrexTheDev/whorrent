@@ -511,8 +511,8 @@ mod tests {
             descriptor: descriptor.clone(),
             chunks: Vec::new(),
         };
-        store.store_descriptor(&key, &stored).unwrap();
-        let raw = std::fs::read(store.root().join("meta")).unwrap();
+        let reference = store.store_descriptor(&key, &stored).unwrap();
+        let raw = std::fs::read(store.root().join(&reference.path)).unwrap();
         assert!(!raw.is_empty());
         assert!(find_bytes(&raw, b"Secret Documentary").is_none());
         let loaded = store.load_descriptor(&key).unwrap();

@@ -7,7 +7,7 @@
 //! The Kotlin counterpart is `org.whorrent.core.WhorrentNative`.
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jlong, jstring, JNI_TRUE};
+use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
