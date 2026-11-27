@@ -85,7 +85,7 @@ impl<'de> Deserialize<'de> for NodeId {
 }
 
 /// A network address of a node.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct NodeAddr {
     /// Host name or IP address.
     pub host: String,

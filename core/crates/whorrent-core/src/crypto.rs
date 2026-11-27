@@ -165,8 +165,8 @@ impl SeededRng {
 
     /// Create a generator from an arbitrary length seed.
     pub fn from_seed_bytes(seed: &[u8]) -> Self {
-        let mut material = sha3_512(seed);
-        material[..32].copy_from_slice(&sha3_256(seed));
+        let mut material = [0u8; 32];
+        material.copy_from_slice(&sha3_512(seed)[..32]);
         SeededRng::from_seed(material)
     }
 
