@@ -370,12 +370,17 @@ impl Node {
             exit_public_key: self.identity.keys.public(),
         };
         // The blob is sealed to the directory, the directory can hand it out
-        // but cannot read the route itself.
+        // but cannot read the route itself.  The public key of the publisher
+        // is part of the blob so that the directory can derive the very same
+        // shared secret.
         let shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
         let key = derive_key(&shared, b"whorrent-directory-v1");
         let aead = Aead::new(key);
         let plaintext = serde_json::to_vec(&route.hops)?;
-        let blob = aead.seal(&plaintext, b"route")?;
+        let sealed = aead.seal(&plaintext, b"route")?;
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&self.identity.keys.public());
+        blob.extend_from_slice(&sealed);
 
         let request = RequestPayload::PublishRoute {
             route_id,
@@ -717,11 +722,23 @@ impl Node {
                 if self.directory().is_none() {
                     return Err(Error::InvalidArgument("this node is not a directory".into()));
                 }
-                let shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
+                if blob.len() < 32 {
+                    return Err(Error::Protocol("the published route is truncated".into()));
+                }
+                // The blob was sealed to the directory with the shared secret
+                // of the publisher, afterwards it is re-sealed to the
+                // requester.
+                let mut publisher = [0u8; 32];
+                publisher.copy_from_slice(&blob[0..32]);
+                let shared = self.identity.keys.diffie_hellman(&publisher)?;
                 let key = derive_key(&shared, b"whorrent-directory-v1");
                 let aead = Aead::new(key);
-                let plaintext = aead.open(&blob, b"route")?;
-                let sealed = aead.seal(&plaintext, b"route")?;
+                let plaintext = aead.open(&blob[32..], b"route")?;
+
+                let requester_shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
+                let requester_key = derive_key(&requester_shared, b"whorrent-directory-v1");
+                let requester_aead = Aead::new(requester_key);
+                let sealed = requester_aead.seal(&plaintext, b"route")?;
                 Ok(ResponsePayload::Route { blob: sealed })
             }
             RequestPayload::NodeList => {
