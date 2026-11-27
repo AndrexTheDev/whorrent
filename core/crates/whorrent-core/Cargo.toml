@@ -9,7 +9,9 @@ description = "Whorrent core: private-routing transport, blind metadata discover
 
 [lib]
 name = "whorrent_core"
-crate-type = ["rlib", "cdylib", "staticlib"]
+# Only a library: the WebAssembly target does not support `staticlib`, the
+# JNI bridge of the Android client brings its own `cdylib`.
+crate-type = ["rlib"]
 
 [dependencies]
 sha3 = "0.10"
@@ -20,6 +22,10 @@ rand_chacha = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser has no /dev/urandom, the entropy comes from the Web Crypto API.
+getrandom = { version = "0.2", features = ["js"] }
 
 [features]
 default = []

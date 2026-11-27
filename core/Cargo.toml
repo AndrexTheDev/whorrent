@@ -4,6 +4,7 @@ members = [
     "crates/whorrent-core",
     "crates/whorrent-ffi",
     "crates/whorrent-node",
+    "crates/whorrent-wasm",
 ]
 
 [workspace.package]

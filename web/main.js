@@ -1,0 +1,342 @@
+// Browser QA console of the Whorrent core.
+//
+// The console drives exactly the same Rust core that the Android client uses,
+// but through the WebAssembly binding instead of JNI.  It mirrors the five
+// screens of the Android application so that the behaviour of the core can be
+// validated with Chromium.
+
+import init, { WhorrentEngine } from './pkg/whorrent_wasm.js';
+
+const state = {
+    engine: null,
+    config: null,
+    privacy: 'balanced',
+};
+
+const $ = (id) => document.getElementById(id);
+
+function setEngineState(text, kind) {
+    const node = $('engine-state');
+    node.textContent = text;
+    node.className = `pill pill-${kind}`;
+}
+
+function facts(target, entries) {
+    const list = $(target);
+    list.innerHTML = '';
+    for (const [label, value] of entries) {
+        const dt = document.createElement('dt');
+        dt.textContent = label;
+        const dd = document.createElement('dd');
+        dd.textContent = value === null || value === undefined ? '-' : String(value);
+        list.appendChild(dt);
+        list.appendChild(dd);
+    }
+}
+
+function formatBytes(value) {
+    if (!value) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB'];
+    let size = value;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+        size /= 1024;
+        unit += 1;
+    }
+    return `${size.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+function parse(payload) {
+    try {
+        return JSON.parse(payload);
+    } catch (error) {
+        return { ok: false, message: String(error) };
+    }
+}
+
+function describeError(payload) {
+    return payload && payload.message ? payload.message : 'unknown error';
+}
+
+// ---------------------------------------------------------------- search ---
+
+function renderSearch(hits) {
+    const box = $('search-results');
+    box.innerHTML = '';
+    if (!hits || hits.length === 0) {
+        box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "whorrent".</p>';
+        return;
+    }
+    for (const hit of hits) {
+        const card = document.createElement('div');
+        card.className = 'result';
+        card.dataset.magnet = hit.magnet_uri;
+
+        const title = document.createElement('h3');
+        title.textContent = hit.magnet_uri ? hit.magnet_uri.slice(0, 46) + '…' : hit.magnet;
+        card.appendChild(title);
+
+        const meta = document.createElement('p');
+        meta.innerHTML = `<span class="badge">${hit.source}</span>${formatBytes(hit.size)} - index answer, the shards never saw the keyword`;
+        card.appendChild(meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const button = document.createElement('button');
+        button.className = 'primary';
+        button.textContent = 'Download';
+        button.dataset.action = 'download';
+        button.dataset.magnet = hit.magnet_uri;
+        actions.appendChild(button);
+        card.appendChild(actions);
+
+        box.appendChild(card);
+    }
+}
+
+async function runSearch() {
+    const query = $('search-input').value.trim();
+    if (!query) return;
+    const payload = parse(state.engine.search(query));
+    if (!payload.ok) {
+        renderSearch([]);
+        setEngineState(describeError(payload), 'error');
+        return;
+    }
+    renderSearch(payload.value);
+    setEngineState('ready', 'ok');
+}
+
+// ------------------------------------------------------------- transfers ---
+
+function renderTransfers(torrents) {
+    const box = $('transfer-list');
+    box.innerHTML = '';
+    if (!torrents || torrents.length === 0) {
+        box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
+        return;
+    }
+    for (const torrent of torrents) {
+        const card = document.createElement('div');
+        card.className = 'result';
+        card.dataset.torrent = torrent.id;
+
+        const title = document.createElement('h3');
+        title.textContent = torrent.name || torrent.id;
+        card.appendChild(title);
+
+        const state = document.createElement('p');
+        const failed = torrent.state === 'failed';
+        state.innerHTML = `<span class="badge${failed ? ' badge-warn' : ''}">${torrent.state}</span>` +
+            `${torrent.completed}/${torrent.chunk_count} chunks`;
+        if (torrent.error) {
+            state.innerHTML += ` - ${torrent.error}`;
+        }
+        card.appendChild(state);
+
+        const progress = document.createElement('div');
+        progress.className = 'progress';
+        const bar = document.createElement('span');
+        const ratio = torrent.chunk_count ? torrent.completed / torrent.chunk_count : 0;
+        bar.style.width = `${Math.round(ratio * 100)}%`;
+        progress.appendChild(bar);
+        card.appendChild(progress);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        for (const [action, label] of [['pause', 'Pause'], ['resume', 'Resume'], ['cancel', 'Cancel']]) {
+            const button = document.createElement('button');
+            button.textContent = label;
+            button.dataset.action = action;
+            button.dataset.torrent = torrent.id;
+            actions.appendChild(button);
+        }
+        card.appendChild(actions);
+        box.appendChild(card);
+    }
+}
+
+async function refreshTransfers() {
+    const payload = parse(state.engine.listTorrents());
+    if (payload.ok) {
+        renderTransfers(payload.value);
+    }
+}
+
+// --------------------------------------------------------------- privacy ---
+
+function renderPrivacy(diagnostics) {
+    if (!diagnostics) return;
+    facts('privacy-transport', [
+        ['Engine status', 'running'],
+        ['Privacy level', diagnostics.privacy],
+        ['Hops per compiled route', diagnostics.hops],
+        ['Padded frame size', diagnostics.frame_size > 0 ? `${diagnostics.frame_size} B` : 'off'],
+        ['Mid latency shaping', diagnostics.mid_latency ? 'active' : 'off'],
+        ['Routing table', `${diagnostics.routing_table} nodes`],
+    ]);
+    facts('privacy-discovery', [
+        ['Mode', diagnostics.discovery_mode],
+        ['Index shards', diagnostics.index_shards],
+        ['Indexed keywords', diagnostics.indexed_keywords],
+    ]);
+    facts('privacy-counters', [
+        ['Packets sent', diagnostics.packets_sent],
+        ['Packets relayed', diagnostics.packets_relayed],
+        ['Packets delivered', diagnostics.packets_delivered],
+    ]);
+    const store = diagnostics.store || {};
+    facts('privacy-storage', [
+        ['Blinded blocks', store.blocks],
+        ['Shared mask blocks', store.pool_blocks],
+        ['Bytes on disk', formatBytes(store.total_bytes)],
+    ]);
+    const audit = diagnostics.audit || {};
+    facts('audit-store', [
+        ['Result', audit.clean ? 'clean' : 'not clean'],
+        ['Files scanned', audit.files_scanned],
+        ['Plaintext leaks', audit.plaintext_leaks],
+        ['Readable names', audit.name_leaks],
+        ['Lowest entropy', audit.min_entropy !== undefined ? `${audit.min_entropy.toFixed(2)} bit/byte` : '-'],
+    ]);
+    facts('settings-runtime', [
+        ['Privacy level', diagnostics.privacy],
+        ['Frame size', `${diagnostics.frame_size} B`],
+        ['Jitter', diagnostics.mid_latency ? 'active' : 'off'],
+        ['Index shards', diagnostics.index_shards],
+        ['Routing table', `${diagnostics.routing_table} nodes`],
+    ]);
+}
+
+// ----------------------------------------------------------------- audit ---
+
+function renderAudit(report) {
+    const box = $('audit-results');
+    box.innerHTML = '';
+    if (!report || !report.scenarios) {
+        box.innerHTML = '<p class="empty">The self test did not run yet.</p>';
+        return;
+    }
+    for (const scenario of report.scenarios) {
+        const card = document.createElement('div');
+        card.className = 'scenario';
+        card.dataset.scenario = scenario.id;
+
+        const title = document.createElement('h3');
+        title.innerHTML = `<span class="badge${scenario.passed ? '' : ' badge-warn'}">${scenario.passed ? 'PASS' : 'FAIL'}</span>${scenario.title}`;
+        card.appendChild(title);
+
+        const summary = document.createElement('p');
+        summary.textContent = scenario.summary;
+        card.appendChild(summary);
+
+        box.appendChild(card);
+    }
+}
+
+// -------------------------------------------------------------- settings ---
+
+async function applySettings() {
+    state.privacy = $('privacy-level').value;
+    const config = JSON.parse(state.engine.defaultConfig());
+    config.privacy = state.privacy;
+    config.background_threads = false;
+    state.engine = WhorrentEngine.start(JSON.stringify(config));
+    setEngineState('ready', 'ok');
+    await refreshAll();
+}
+
+async function refreshAll() {
+    const payload = parse(state.engine.diagnostics());
+    if (payload.ok) {
+        renderPrivacy(payload.value);
+    }
+    await refreshTransfers();
+}
+
+// ------------------------------------------------------------------ boot ---
+
+function connectTabs() {
+    const tabs = document.querySelectorAll('.tab');
+    tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+            tabs.forEach((item) => item.classList.remove('tab-active'));
+            tab.classList.add('tab-active');
+            document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('panel-active'));
+            $(`panel-${tab.dataset.tab}`).classList.add('panel-active');
+            if (tab.dataset.tab === 'privacy' || tab.dataset.tab === 'settings') {
+                refreshAll();
+            }
+        });
+    });
+}
+
+function connectActions() {
+    $('search-button').addEventListener('click', runSearch);
+    $('search-input').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') runSearch();
+    });
+
+    $('audit-button').addEventListener('click', () => {
+        renderAudit(parse(state.engine.selfTest()).value);
+    });
+
+    $('apply-settings').addEventListener('click', () => {
+        applySettings().catch((error) => setEngineState(String(error), 'error'));
+    });
+
+    document.addEventListener('click', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLElement)) return;
+        const action = target.dataset.action;
+        if (!action) return;
+        if (action === 'download') {
+            const payload = parse(state.engine.addTorrent(target.dataset.magnet));
+            if (!payload.ok) {
+                setEngineState(describeError(payload), 'error');
+                return;
+            }
+            document.querySelector('.tab[data-tab="transfers"]').click();
+            refreshTransfers();
+        } else if (action === 'pause' || action === 'resume' || action === 'cancel') {
+            const id = target.dataset.torrent;
+            if (action === 'pause') state.engine.pause(id);
+            if (action === 'resume') state.engine.resume(id);
+            if (action === 'cancel') state.engine.cancel(id);
+            refreshTransfers();
+        }
+    });
+}
+
+async function boot() {
+    try {
+        await init();
+        const config = JSON.parse(WhorrentEngine.defaultConfig());
+        config.background_threads = false;
+        state.config = config;
+        state.engine = WhorrentEngine.start(JSON.stringify(config));
+        $('core-version').textContent = `core ${WhorrentEngine.version()}`;
+        $('settings-about').textContent =
+            'Whorrent does not implement the BitTorrent wire protocol. Content is exchanged over ' +
+            'private routed channels; the metadata index is queried with information theoretically ' +
+            'blind queries. Absolute anonymity, low overhead and low latency cannot be guaranteed at ' +
+            'the same time.';
+        connectTabs();
+        connectActions();
+        // The browser has no threads, the console pumps the overlay so that
+        // the transfer worker of the engine makes progress.
+        window.__whorrentTicks = 0;
+        setInterval(() => {
+            state.engine.tickMany(1);
+            window.__whorrentTicks += 1;
+        }, 20);
+        setEngineState('ready', 'ok');
+        await refreshAll();
+        window.__whorrentReady = true;
+    } catch (error) {
+        setEngineState(String(error), 'error');
+        window.__whorrentError = String(error);
+    }
+}
+
+boot();

@@ -87,6 +87,72 @@ jobs:
             exit 1
           }
 
+  browser:
+    name: Browser QA console (Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: |
+          set -o pipefail
+          curl -fsSL -o /tmp/wasm-pack.tar.gz \
+            "https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz" \
+            || curl -fsSL -o /tmp/wasm-pack.tar.gz \
+            "https://github.com/rustwasm/wasm-pack/releases/download/v0.12.1/wasm-pack-v0.12.1-x86_64-unknown-linux-musl.tar.gz"
+          tar xzf /tmp/wasm-pack.tar.gz -C /tmp
+          sudo mv /tmp/wasm-pack-*-x86_64-unknown-linux-musl/wasm-pack /usr/local/bin/wasm-pack
+          wasm-pack --version
+
+      - name: Build the WebAssembly bundle
+        working-directory: core
+        run: |
+          set -o pipefail
+          wasm-pack build crates/whorrent-wasm --target web --out-dir ../../../web/pkg --release 2>&1 | tee /tmp/wasm.log || {
+            echo "::error title=the WebAssembly build failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/wasm.log wasm
+            exit 1
+          }
+
+      - name: Install Chromium and the test runner
+        working-directory: web
+        run: |
+          set -o pipefail
+          npm install --no-audit --no-fund 2>&1 | tee /tmp/npm.log || {
+            echo "::error title=the browser dependencies could not be installed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/npm.log npm
+            exit 1
+          }
+          npx playwright install --with-deps chromium 2>&1 | tee /tmp/playwright-install.log || {
+            echo "::error title=Chromium could not be installed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/playwright-install.log playwright
+            exit 1
+          }
+
+      - name: Validate the core in Chromium
+        working-directory: web
+        run: |
+          set -o pipefail
+          npx playwright test 2>&1 | tee /tmp/playwright.log || {
+            echo "::error title=the browser validation failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/playwright.log playwright
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whorrent-browser-report
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+
   android:
     name: Android application (APK)
     runs-on: ubuntu-latest

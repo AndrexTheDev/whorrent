@@ -124,12 +124,22 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// `getrandom` dependency and therefore compiles unchanged for
 /// `wasm32-unknown-unknown` (used by the browser based QA console).
 pub fn os_entropy(n: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
     let mut buf = vec![0u8; n];
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|_| Error::Crypto("cannot open /dev/urandom for entropy".into()))?;
-    file.read_exact(&mut buf)
-        .map_err(|_| Error::Crypto("cannot read /dev/urandom".into()))?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The browser has no file system, the Web Crypto API is the only
+        // source of entropy.
+        getrandom::getrandom(&mut buf)
+            .map_err(|_| Error::Crypto("the browser entropy source failed".into()))?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom")
+            .map_err(|_| Error::Crypto("cannot open /dev/urandom for entropy".into()))?;
+        file.read_exact(&mut buf)
+            .map_err(|_| Error::Crypto("cannot read /dev/urandom".into()))?;
+    }
     Ok(buf)
 }
 

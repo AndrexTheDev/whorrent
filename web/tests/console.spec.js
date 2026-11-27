@@ -1,0 +1,95 @@
+// End to end validation of the Whorrent core inside Chromium.
+//
+// The test drives the browser QA console, which runs the very same Rust core
+// as the Android client (only the binding differs: WebAssembly instead of
+// JNI).  Every assertion therefore checks the behaviour of the real core.
+
+const { test, expect } = require('@playwright/test');
+
+test.describe('Whorrent core in the browser', () => {
+    test.beforeEach(async ({ page }) => {
+        const failures = [];
+        page.on('pageerror', (error) => failures.push(String(error)));
+        page.on('console', (message) => {
+            if (message.type() === 'error') failures.push(message.text());
+        });
+        await page.goto('/index.html');
+        await page.waitForFunction(() => window.__whorrentReady === true, null, { timeout: 60000 });
+        expect(failures).toEqual([]);
+    });
+
+    test('the engine starts and reports its privacy level', async ({ page }) => {
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+        await expect(page.locator('#core-version')).toContainText('core ');
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        const transport = page.locator('#privacy-transport');
+        await expect(transport).toContainText('Privacy level');
+        await expect(transport).toContainText('balanced');
+        await expect(transport).toContainText('Padded frame size');
+        // The paranoid padding of the balanced profile is 10 KiB.
+        await expect(transport).toContainText('10240 B');
+        await expect(page.locator('#privacy-discovery')).toContainText('splitpir');
+    });
+
+    test('a blind search resolves a content without leaking the keyword', async ({ page }) => {
+        await page.locator('#search-input').fill('whorrent');
+        await page.locator('#search-button').click();
+
+        const results = page.locator('#search-results .result');
+        await expect(results).toHaveCount(1);
+        await expect(results.first()).toContainText('splitpir');
+        await expect(results.first()).toContainText('never saw the keyword');
+    });
+
+    test('a transfer runs over the private route and is blinded on disk', async ({ page }) => {
+        await page.locator('#search-input').fill('whorrent');
+        await page.locator('#search-button').click();
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        await expect(page.locator('.tab[data-tab="transfers"]')).toHaveClass(/tab-active/);
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer).toBeVisible();
+
+        // The transfer worker runs in the browser, the console pumps the
+        // overlay, so the chunks arrive within a few seconds.
+        await expect(transfer).toContainText(/seeding|downloading|completed/, { timeout: 60000 });
+        await expect
+            .poll(async () => {
+                const text = await transfer.locator('p').first().innerText();
+                return /seeding/.test(text);
+            }, { timeout: 90000 })
+            .toBe(true);
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        await expect(page.locator('#privacy-storage')).toContainText('Blinded blocks');
+        const blocks = await page.locator('#privacy-storage dd').nth(0).innerText();
+        expect(Number(blocks)).toBeGreaterThan(0);
+        await expect(page.locator('#audit-store')).toContainText('clean');
+    });
+
+    test('the adversarial self test passes in the browser', async ({ page }) => {
+        await page.locator('.tab[data-tab="audit"]').click();
+        await page.locator('#audit-button').click();
+
+        const scenarios = page.locator('#audit-results .scenario');
+        await expect(scenarios).toHaveCount(4);
+        for (let index = 0; index < 4; index += 1) {
+            await expect(scenarios.nth(index)).toContainText('PASS');
+        }
+        await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
+        await expect(scenarios.nth(1)).toContainText('Disk forensics audit');
+        await expect(scenarios.nth(2)).toContainText('Liveness ping leak');
+        await expect(scenarios.nth(3)).toContainText('Padding and frame inspection');
+    });
+
+    test('the privacy level can be changed at runtime', async ({ page }) => {
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#privacy-level').selectOption('paranoid');
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        await expect(page.locator('#privacy-transport')).toContainText('paranoid');
+    });
+});
