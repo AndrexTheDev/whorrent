@@ -1,1 +1,280 @@
-# whorrent
+# Whorrent
+
+Whorrent is an experimental **private content client** for Android.  It is built
+around one idea: the metadata lookup and the data transfer must not reveal
+who is talking to whom — not to the index, not to the peers and not to the
+network operator.
+
+The project is a *research prototype*.  It is written to be audited, not to be
+trusted blindly.  Read the [Honest limitations](#honest-limitations) section
+before you rely on any of it.
+
+---
+
+## What it is
+
+* An **Android application** (Kotlin + Jetpack Compose) with an English user
+  interface: blind search, transfers, a privacy dashboard, an adversarial
+  self test and the settings.
+* A **Rust core** that implements the whole protocol.  The Android application
+  only renders state; every cryptographic and network decision is taken in
+  Rust and reached through a small JNI bridge.
+* A **browser QA console** that runs the very same core through a WebAssembly
+  binding, so the behaviour can be validated with Chromium.
+
+## What it is **not**
+
+* It is **not** a BitTorrent client.  The BitTorrent wire protocol is not
+  implemented; the container format is private as well.
+* It does **not** use Tor, a VPN, a proxy or any other classical anonymity
+  network.  There is no onion routing, no bridge and no exit node.
+* It does **not** guarantee anonymity.  See [Honest limitations](#honest-limitations).
+* It has **not** been audited by an independent party and it has **not** been
+  reviewed for side channels beyond the deterministic self test.
+
+---
+
+## Architecture
+
+The core follows the requested four layer structure (A: private discovery,
+B: private transport) and adds the two operational layers around them.
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  Android application (Kotlin, Jetpack Compose)                       │
+│  Search · Transfers · Privacy · Audit · Settings                     │
+└───────────────────────────┬──────────────────────────────────────────┘
+                            │ JNI (JSON in, JSON out)
+┌───────────────────────────▼──────────────────────────────────────────┐
+│  Rust core                                                          │
+│                                                                      │
+│  Layer 1  Zero knowledge discovery                                  │
+│           split PIR over two independent shards, GF(2^8),            │
+│           information theoretically blind queries                     │
+│                                                                      │
+│  Layer 2  Embedded private transport                                │
+│           safety route (sender) + private route (receiver)           │
+│           → compiled route, one onion layer per hop,                 │
+│           X25519 key agreement + ChaCha20-Poly1305                   │
+│                                                                      │
+│  Layer 3  Plausible deniability storage                             │
+│           XOR blinded chunks, shared mask pool, encrypted and        │
+│           blinded descriptors, forensic audit                        │
+│                                                                      │
+│  Layer 4  Adaptive mid latency mode                                 │
+│           fixed size tunnel frames, per hop jitter, rate shaping     │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### Layer 1 — private discovery
+
+The keyword index is split over **two independent shards**.  A query is split
+into two random vectors `u_A` and `u_B = u_A XOR e_i`; shard A answers with
+`XOR_j slot_j * u_j` and shard B with the same expression for `u_B`.  The
+client combines both answers and recovers the requested slot.  Every shard
+sees a perfectly uniform answer and therefore learns nothing about the
+keyword — this is the classic single server, information theoretically blind
+construction over `GF(2^8)`.
+
+This is **not** a single server PIR scheme in the strict sense: the client
+talks to two operators, and the two operators must not collude.  A *single
+server* lattice PIR with client hints is **not** implemented; the code returns
+`unsupported` instead of pretending otherwise.  The degraded fallback (a
+keyword hash sent to one operator) exists, is labelled as such in the user
+interface and is never used silently.
+
+### Layer 2 — embedded private transport
+
+* The **receiver** publishes a *private route*: a chain of relays that ends in
+  the receiver.  The chain is sealed to the directory, the directory can hand
+  it out but cannot read it.
+* The **sender** allocates a *safety route*: a chain of random relays that
+  hides the sender.
+* Both halves are combined into a **compiled route**.  The payload is wrapped
+  into an onion with one encrypted layer per hop, so every relay knows only
+  its immediate successor.
+* The request carries a **reply path**, so the answer never reveals the
+  address of the sender to the receiver.
+* The two halves are disjoint, the reply path never reuses a forward hop: a
+  node that appears on both sides would learn both endpoints.
+
+### Layer 3 — plausible deniability storage
+
+Every byte that reaches the disk is blinded: a chunk `s` is stored as
+`s XOR r1 XOR r2`, where `r1` and `r2` come from a **shared pool** of random
+blocks that is reused by different contents.  File names are the SHA3-256
+digest of the content key, the descriptor is encrypted *and* blinded
+(`[32 byte random padding][blinded ciphertext]`).  A forensic analysis of the
+directory finds nothing but indistinguishable noise — that is the property
+the `disk_forensics` scenario asserts.
+
+### Layer 4 — adaptive mid latency mode
+
+Tunnel frames are padded to a fixed size (10 KiB by default), so the packet
+sizes on the wire do not depend on the payload.  On top of that the sender
+paces its packets and adds jitter, so the *timing* of a transfer does not leak
+the size of the content either.
+
+---
+
+## Repository layout
+
+```text
+core/                      Rust workspace
+  crates/whorrent-core/    the protocol core (discovery, transport, storage, engine, simulator)
+  crates/whorrent-ffi/     JNI bridge for the Android client
+  crates/whorrent-node/    command line front end (demo, selftest, search, index, info)
+  crates/whorrent-wasm/    WebAssembly binding for the browser QA console
+android/                   the Android application (Kotlin, Jetpack Compose)
+web/                       the browser QA console and its Chromium test
+.github/workflows/ci.yml   the build and validation pipeline
+scripts/emit-annotations.py  turns cargo logs into compact check annotations
+```
+
+---
+
+## Building
+
+### The Rust core and the command line
+
+```bash
+cd core
+cargo build --workspace
+cargo test --workspace
+
+# the four adversarial scenarios
+cargo run -p whorrent-node -- selftest
+
+# the loopback demonstration (search, transfer, forensic audit)
+cargo run -p whorrent-node -- demo
+
+# a split PIR query against two shards
+cargo run -p whorrent-node -- index --port 9000
+cargo run -p whorrent-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
+```
+
+### The Android application
+
+The application needs JDK 17 and the Android SDK (platform 34, build tools
+34.0.0).  A Gradle wrapper is included.
+
+```bash
+cd android
+./gradlew assembleDebug
+# the APK is written to app/build/outputs/apk/debug/app-debug.apk
+```
+
+The native library is **not** checked in.  It is built with
+[`cargo-ndk`](https://github.com/rust-embedded/cargo-ndk) and packaged into
+`app/src/main/jniLibs/<abi>/`:
+
+```bash
+cargo install cargo-ndk --locked
+cd core
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+  -o ../android/app/src/main/jniLibs build -p whorrent-ffi --release
+```
+
+Without that step the application starts, but every call into the core fails
+with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
+pretending to work.
+
+### The browser QA console
+
+```bash
+cd core
+wasm-pack build crates/whorrent-wasm --target web --out-dir ../../../web/pkg --release
+
+cd ../web
+npm install
+npx playwright install chromium
+npm test          # starts the console and drives it with Chromium
+```
+
+---
+
+## Validation
+
+Everything below runs in the GitHub Actions pipeline
+(`.github/workflows/ci.yml`); the runner is the only machine in this
+environment that can compile Rust, Kotlin and WebAssembly.
+
+| Pipeline step | What it proves |
+|---|---|
+| `cargo build --workspace --all-targets` | the whole workspace compiles |
+| `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
+| `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
+| `whorrent-node selftest` | the four adversarial scenarios hold |
+| `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
+| `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
+| `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
+| `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
+
+### The adversarial self test
+
+`whorrent-node selftest` runs four deterministic scenarios inside the
+simulator (no sockets are opened, the network is fully reproducible):
+
+| Scenario | Attack | Invariant |
+|---|---|---|
+| `sybil_eclipse` | 30 % of the nodes swallow every packet | the descriptor resolves over at least one disjoint, honest path |
+| `disk_forensics` | a transfer ends in a crash with a torn write | no file of the store contains a plaintext chunk or a readable name, the torn write is detected |
+| `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
+| `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
+
+---
+
+## Honest limitations
+
+These are not footnotes, they are the most important part of this document.
+
+1. **Absolute anonymity, low overhead and low latency cannot all be
+   guaranteed at the same time.**  Whorrent trades bandwidth (fixed size
+   frames, multi hop routes) and latency (jitter, relay chains) for a smaller
+   amount of metadata leakage.  A configuration that is fast is also more
+   observable.  The privacy level in the settings (`standard`, `balanced`,
+   `paranoid`) makes that trade-off explicit, it does not remove it.
+2. **This is not production ready anonymity.**  The protocol has never been
+   reviewed by an independent cryptographer, the implementation has only been
+   tested against its own adversary model, and side channels (timing, memory
+   access patterns, the behaviour of the operating system) are not covered.
+3. **The discovery plane is a split PIR, not a single server PIR.**  Two
+   independent operators are required.  If they collude, the keyword is
+   exposed.  The single operator fallback hashes the keyword, which protects
+   the keyword but not the query pattern.
+4. **The network operator still sees the addresses of the first hop.**  A
+   safety route hides the sender from the *receiver*, not from the operator
+   that observes the first packet.  Without a network level anonymiser, the
+   local operator learns that *somebody* talked to *somebody*.
+5. **The overlay in the demo and in the self test is simulated.**  The
+   default engine configuration starts an in-process overlay (directory,
+   seeder, relays) so that the application is usable without external
+   infrastructure.  Real deployments need a directory operator and a set of
+   relays; the client part of the protocol does not change.
+6. **The index operator learns the timing and the size of every query.**
+   Blind queries hide the keyword, not the traffic pattern.
+7. **Content distribution is not implemented.**  There is no swarming, no
+   piece selection and no incentive mechanism.  A single seeder serves the
+   chunks.
+8. **The blinded store protects the metadata, not the running memory.**  A
+   process dump of the running client contains the cleartext of the current
+   transfer.
+
+---
+
+## Privacy properties (and what they are worth)
+
+| Property | How | Limit |
+|---|---|---|
+| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
+| The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
+| The sender does not learn the receiver | receiver published private route | the directory can hand out the route, but cannot read it |
+| Relays learn neither content nor the full path | per hop X25519 + ChaCha20-Poly1305 | a relay sees the size and the timing of its own traffic |
+| No readable names or plaintext on disk | XOR blinding + shared mask pool | a memory dump is not protected |
+| No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
+
+---
+
+## Licence
+
+MIT OR Apache-2.0.
