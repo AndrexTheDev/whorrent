@@ -6,8 +6,8 @@
 //!
 //! The Kotlin counterpart is `org.whorrent.core.WhorrentNative`.
 
-use jni::objects::JClass;
-use jni::sys::{jbyteArray, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{JClass, JString};
+use jni::sys::{jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -33,7 +33,7 @@ fn engines() -> &'static Mutex<HashMap<jlong, Arc<whorrent_core::engine::Engine>
 pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
-    config: jstring,
+    config: JString,
 ) -> jlong {
     let config_json = match env.get_string(&config) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -89,7 +89,7 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeSearch(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    query: jstring,
+    query: JString,
 ) -> jstring {
     let query = match env.get_string(&query) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -121,7 +121,7 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeAddTorrent(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    magnet: jstring,
+    magnet: JString,
 ) -> jstring {
     let magnet = match env.get_string(&magnet) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -194,7 +194,7 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativePause(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    id: jstring,
+    id: JString,
 ) -> jstring {
     let id = match env.get_string(&id) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -222,7 +222,7 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeResume(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    id: jstring,
+    id: JString,
 ) -> jstring {
     let id = match env.get_string(&id) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -250,7 +250,7 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeCancel(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    id: jstring,
+    id: JString,
 ) -> jstring {
     let id = match env.get_string(&id) {
         Ok(value) => value.to_string_lossy().to_string(),
@@ -281,19 +281,3 @@ pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativeVersion(
     to_java_string(&mut env, whorrent_core::VERSION)
 }
 
-/// Placeholder that keeps the `jbyteArray` import used (helper for future
-/// binary transfers).
-#[no_mangle]
-pub extern "system" fn Java_org_whorrent_core_WhorrentNative_nativePing(
-    _env: JNIEnv,
-    _class: JClass,
-    _data: jbyteArray,
-) -> jboolean {
-    JNI_TRUE
-}
-
-/// The unused `JNI_FALSE` keeps the import list stable for future variants.
-#[allow(dead_code)]
-fn _unused_false() -> jboolean {
-    JNI_FALSE
-}
