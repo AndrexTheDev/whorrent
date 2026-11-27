@@ -648,11 +648,11 @@ impl Engine {
             RequestPayload::Descriptor { descriptor_id },
             self.node.config.request_timeout,
         )?;
-        let blob = match response {
+        let (blob, secret) = match response {
             Message::Response {
                 payload: ResponsePayload::Descriptor { blob, secret },
                 ..
-            } => blob,
+            } => (blob, secret),
             Message::Error { message, .. } => {
                 let mut torrents = self.torrents.lock().expect("torrents poisoned");
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
