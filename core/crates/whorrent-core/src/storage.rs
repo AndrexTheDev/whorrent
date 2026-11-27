@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,8 +105,171 @@ pub struct ForensicsReport {
     pub summary: String,
 }
 
+/// A file system abstraction of the blinded store.
+///
+/// The Android client and the command line use the file system backend, the
+/// browser build (which has no file system at all) uses the in memory
+/// backend.  Both backends hold exactly the same bytes, so the forensic
+/// audit produces the same result in every environment.
+pub trait StoreBackend: Send + Sync {
+    /// Write a file (path relative to the store root).
+    fn write(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Read a file (path relative to the store root).
+    fn read(&self, path: &str) -> Result<Vec<u8>>;
+    /// Whether the file exists.
+    fn exists(&self, path: &str) -> bool;
+    /// Length of a file in bytes.
+    fn len(&self, path: &str) -> Result<u64>;
+    /// The file names inside a directory (relative to the store root).
+    fn list(&self, directory: &str) -> Result<Vec<String>>;
+    /// Remove a single file.
+    fn remove(&self, path: &str) -> Result<()>;
+    /// Remove every file of a directory.
+    fn clear(&self, directory: &str) -> Result<()>;
+}
+
+/// The file system backend of the store.
+pub struct FsBackend {
+    root: PathBuf,
+}
+
+impl FsBackend {
+    /// Create the backend and its three directories.
+    pub fn new(root: PathBuf) -> Result<Self> {
+        for directory in ["blocks", "pool", "meta"] {
+            std::fs::create_dir_all(root.join(directory))?;
+        }
+        Ok(FsBackend { root })
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+}
+
+impl StoreBackend for FsBackend {
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        std::fs::write(self.path(path), data)?;
+        Ok(())
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(std::fs::read(self.path(path))?)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.path(path).exists()
+    }
+
+    fn len(&self, path: &str) -> Result<u64> {
+        Ok(std::fs::metadata(self.path(path))?.len())
+    }
+
+    fn list(&self, directory: &str) -> Result<Vec<String>> {
+        let root = self.path(directory);
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                names.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let file = self.path(path);
+        if file.exists() {
+            std::fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self, directory: &str) -> Result<()> {
+        let root = self.path(directory);
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::create_dir_all(&root)?;
+        Ok(())
+    }
+}
+
+/// The in memory backend of the store (used by the browser build).
+#[derive(Default)]
+pub struct MemBackend {
+    files: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl MemBackend {
+    /// Create an empty backend.
+    pub fn new() -> Self {
+        MemBackend {
+            files: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl StoreBackend for MemBackend {
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.insert(path.to_string(), data.to_vec());
+        Ok(())
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let files = self.files.lock().expect("store poisoned");
+        files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let files = self.files.lock().expect("store poisoned");
+        files.contains_key(path)
+    }
+
+    fn len(&self, path: &str) -> Result<u64> {
+        let files = self.files.lock().expect("store poisoned");
+        let data = files
+            .get(path)
+            .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))?;
+        Ok(data.len() as u64)
+    }
+
+    fn list(&self, directory: &str) -> Result<Vec<String>> {
+        let prefix = format!("{directory}/");
+        let files = self.files.lock().expect("store poisoned");
+        let mut names: Vec<String> = files
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix).map(|name| name.to_string()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.remove(path);
+        Ok(())
+    }
+
+    fn clear(&self, directory: &str) -> Result<()> {
+        let prefix = format!("{directory}/");
+        let mut files = self.files.lock().expect("store poisoned");
+        files.retain(|key, _| !key.starts_with(&prefix));
+        Ok(())
+    }
+}
+
 /// The blinded store.
 pub struct BlindedStore {
+    backend: Arc<dyn StoreBackend>,
     root: PathBuf,
 }
 
@@ -113,11 +277,24 @@ impl BlindedStore {
     /// Open (or create) a store at the given root directory.
     pub fn open(root: impl Into<PathBuf>, seed: [u8; 32]) -> Result<Self> {
         let root = root.into();
-        std::fs::create_dir_all(root.join("blocks"))?;
-        std::fs::create_dir_all(root.join("pool"))?;
-        std::fs::create_dir_all(root.join("meta"))?;
+        let backend = FsBackend::new(root.clone())?;
         let _ = seed;
-        Ok(BlindedStore { root })
+        Ok(BlindedStore {
+            backend: Arc::new(backend),
+            root,
+        })
+    }
+
+    /// Open a store that keeps everything in memory.
+    ///
+    /// The browser build has no file system, the in memory store keeps the
+    /// blinded bytes nevertheless and the forensic audit stays meaningful.
+    pub fn in_memory(seed: [u8; 32]) -> Result<Self> {
+        let _ = seed;
+        Ok(BlindedStore {
+            backend: Arc::new(MemBackend::new()),
+            root: PathBuf::from("/memory"),
+        })
     }
 
     /// Root directory of the store.
@@ -125,16 +302,31 @@ impl BlindedStore {
         &self.root
     }
 
-    fn pool_path(&self, name: &str) -> PathBuf {
-        self.root.join("pool").join(format!("{name}.blk"))
+    /// Read a raw file of the store (used by the forensic audit).
+    pub fn read_raw(&self, path: &str) -> Result<Vec<u8>> {
+        self.backend.read(path)
     }
 
-    fn block_path(&self, name: &str) -> PathBuf {
-        self.root.join("blocks").join(format!("{name}.blk"))
+    /// Write a raw file into the store (used by the forensic audit).
+    pub fn write_raw(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.backend.write(path, data)
     }
 
-    fn meta_path(&self, name: &str) -> PathBuf {
-        self.root.join("meta").join(format!("{name}.meta"))
+    /// Whether the store holds a file.
+    pub fn exists(&self, path: &str) -> bool {
+        self.backend.exists(path)
+    }
+
+    fn pool_path(&self, name: &str) -> String {
+        format!("pool/{name}.blk")
+    }
+
+    fn block_path(&self, name: &str) -> String {
+        format!("blocks/{name}.blk")
+    }
+
+    fn meta_path(&self, name: &str) -> String {
+        format!("meta/{name}.meta")
     }
 
     /// Deterministic, non guessable name for a chunk file.
@@ -158,16 +350,13 @@ impl BlindedStore {
         material.push(selector);
         let name = hex::encode(&sha3_256(&material)[..16]);
         let path = self.pool_path(&name);
-        if !path.exists() {
+        if !self.backend.exists(&path) {
             let mut data = vec![0u8; POOL_BLOCK_SIZE];
             fill_random(&mut data)?;
-            std::fs::write(&path, &data)?;
+            self.backend.write(&path, &data)?;
         }
-        let len = std::fs::metadata(&path)?.len() as u32;
-        Ok(FileRef {
-            path: format!("pool/{name}.blk"),
-            len,
-        })
+        let len = self.backend.len(&path)? as u32;
+        Ok(FileRef { path, len })
     }
 
     /// Store a chunk in blinded form and return its descriptor entry.
@@ -186,13 +375,13 @@ impl BlindedStore {
         let mask_b = self.pool_block(torrent_key, index, 1)?;
         let mut blinded = data.to_vec();
         for reference in [&mask_a, &mask_b] {
-            let mask = std::fs::read(self.root.join(&reference.path))?;
+            let mask = self.backend.read(&reference.path)?;
             for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
                 *byte ^= *mask_byte;
             }
         }
         let name = Self::chunk_name(torrent_key, index);
-        std::fs::write(self.block_path(&name), &blinded)?;
+        self.backend.write(&self.block_path(&name), &blinded)?;
         Ok(ChunkEntry {
             index,
             block: FileRef {
@@ -208,9 +397,9 @@ impl BlindedStore {
 
     /// Reconstruct a chunk from its blinded representation.
     pub fn get_chunk(&self, entry: &ChunkEntry) -> Result<Vec<u8>> {
-        let mut blinded = std::fs::read(self.root.join(&entry.block.path))?;
+        let mut blinded = self.backend.read(&entry.block.path)?;
         for reference in [&entry.mask_a, &entry.mask_b] {
-            let mask = std::fs::read(self.root.join(&reference.path))?;
+            let mask = self.backend.read(&reference.path)?;
             for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
                 *byte ^= *mask_byte;
             }
@@ -237,7 +426,7 @@ impl BlindedStore {
         let mut file = Vec::with_capacity(padding.len() + blinded.len());
         file.extend_from_slice(&padding);
         file.extend_from_slice(&blinded);
-        std::fs::write(self.meta_path(&name), &file)?;
+        self.backend.write(&self.meta_path(&name), &file)?;
         Ok(FileRef {
             path: format!("meta/{name}.meta"),
             len: file.len() as u32,
@@ -248,10 +437,10 @@ impl BlindedStore {
     pub fn load_descriptor(&self, torrent_key: &[u8; 32]) -> Result<StoredTorrent> {
         let name = Self::descriptor_name(torrent_key);
         let path = self.meta_path(&name);
-        if !path.exists() {
+        if !self.backend.exists(&path) {
             return Err(Error::NotFound("no descriptor stored for this content".into()));
         }
-        let file = std::fs::read(&path)?;
+        let file = self.backend.read(&path)?;
         if file.len() < 32 {
             return Err(Error::Protocol("descriptor file is truncated".into()));
         }
@@ -269,16 +458,8 @@ impl BlindedStore {
     pub fn list_files(&self) -> Result<Vec<String>> {
         let mut files = Vec::new();
         for directory in ["blocks", "pool", "meta"] {
-            let path = self.root.join(directory);
-            if !path.exists() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    files.push(format!("{directory}/{name}"));
-                }
+            for name in self.backend.list(directory)? {
+                files.push(format!("{directory}/{name}"));
             }
         }
         files.sort();
@@ -289,16 +470,8 @@ impl BlindedStore {
     pub fn stats(&self) -> Result<StoreStats> {
         let mut stats = StoreStats::default();
         for directory in ["blocks", "pool", "meta"] {
-            let path = self.root.join(directory);
-            if !path.exists() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file() {
-                    continue;
-                }
-                let size = entry.metadata()?.len();
+            for name in self.backend.list(directory)? {
+                let size = self.backend.len(&format!("{directory}/{name}"))?;
                 stats.total_bytes += size;
                 match directory {
                     "blocks" => stats.blocks += 1,
@@ -334,8 +507,7 @@ impl BlindedStore {
             summary: String::new(),
         };
         for relative in &files {
-            let path = self.root.join(relative);
-            let data = std::fs::read(&path)?;
+            let data = self.backend.read(relative)?;
             let digest = sha3_256(&data);
             if known_hashes.iter().any(|known| *known == digest) {
                 report.plaintext_leaks += 1;
@@ -376,11 +548,7 @@ impl BlindedStore {
     /// Remove every file of the store.
     pub fn wipe(&self) -> Result<()> {
         for directory in ["blocks", "pool", "meta"] {
-            let path = self.root.join(directory);
-            if path.exists() {
-                std::fs::remove_dir_all(&path)?;
-            }
-            std::fs::create_dir_all(&path)?;
+            self.backend.clear(directory)?;
         }
         Ok(())
     }
@@ -390,16 +558,16 @@ impl BlindedStore {
     pub fn forget(&self, torrent_key: &[u8; 32]) -> Result<()> {
         let name = Self::descriptor_name(torrent_key);
         let meta = self.meta_path(&name);
-        if meta.exists() {
-            std::fs::remove_file(meta)?;
+        if self.backend.exists(&meta) {
+            self.backend.remove(&meta)?;
         }
         let mut index = 0u64;
         loop {
             let chunk = self.block_path(&Self::chunk_name(torrent_key, index));
-            if !chunk.exists() {
+            if !self.backend.exists(&chunk) {
                 break;
             }
-            std::fs::remove_file(chunk)?;
+            self.backend.remove(&chunk)?;
             index += 1;
         }
         Ok(())
@@ -497,7 +665,7 @@ mod tests {
         assert_eq!(restored, payload);
 
         // The stored file must not contain the plaintext.
-        let raw = std::fs::read(store.root().join(&entry.block.path)).unwrap();
+        let raw = store.read_raw(&entry.block.path).unwrap();
         assert!(find_bytes(&raw, &payload).is_none());
         assert_eq!(entry.hash, sha3_256(&payload));
     }
@@ -512,7 +680,7 @@ mod tests {
             chunks: Vec::new(),
         };
         let reference = store.store_descriptor(&key, &stored).unwrap();
-        let raw = std::fs::read(store.root().join(&reference.path)).unwrap();
+        let raw = store.read_raw(&reference.path).unwrap();
         assert!(!raw.is_empty());
         assert!(find_bytes(&raw, b"Secret Documentary").is_none());
         let loaded = store.load_descriptor(&key).unwrap();
@@ -529,7 +697,7 @@ mod tests {
         assert!(clean.clean);
 
         // Plant a plaintext file and make sure the audit notices.
-        std::fs::write(store.root().join("blocks/planted.blk"), &payload).unwrap();
+        store.write_raw("blocks/planted.blk", &payload).unwrap();
         let dirty = store.audit(&[entry.hash], &[]).unwrap();
         assert!(!dirty.clean);
         assert_eq!(dirty.plaintext_leaks, 1);

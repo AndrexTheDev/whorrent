@@ -359,10 +359,13 @@ impl Engine {
             seed_bytes,
         )?);
 
-        let store = Arc::new(BlindedStore::open(
-            std::path::Path::new(&config.data_dir).join("store"),
-            seed_bytes,
-        )?);
+        // The browser build has no file system, there the blinded store keeps
+        // its bytes in memory.
+        let store = Arc::new(if cfg!(target_arch = "wasm32") {
+            BlindedStore::in_memory(seed_bytes)?
+        } else {
+            BlindedStore::open(std::path::Path::new(&config.data_dir).join("store"), seed_bytes)?
+        });
 
         let engine = Arc::new(Engine {
             config,

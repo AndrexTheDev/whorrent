@@ -400,9 +400,9 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     }
 
     // Simulate a crash with a torn write: the last block file is truncated.
-    let torn = store.root().join(&entries.last().expect("chunks").block.path);
-    let data = std::fs::read(&torn)?;
-    std::fs::write(&torn, &data[..data.len() / 2])?;
+    let torn = entries.last().expect("chunks").block.path.clone();
+    let data = store.read_raw(&torn)?;
+    store.write_raw(&torn, &data[..data.len() / 2])?;
 
     let report = store.audit(&hashes, &[secret_title.clone()])?;
     // The torn write must be detected by the integrity check.
