@@ -23,13 +23,13 @@ test.describe('Whorrent core in the browser', () => {
         } catch (error) {
             const bootError = await page.evaluate(() => window.__whorrentError);
             throw new Error(
-                `the console did not boot: ${error.message}\n` +
-                `boot error: ${bootError}\n` +
+                `the console did not boot: ${error.message} | ` +
+                `boot error: ${bootError} | ` +
                 `console: ${failures.join(' | ')}`
             );
         }
         const bootError = await page.evaluate(() => window.__whorrentError);
-        expect(bootError).toBeUndefined();
+        expect(bootError, `the console reported: ${failures.join(' | ')}`).toBeUndefined();
         expect(failures).toEqual([]);
     });
 

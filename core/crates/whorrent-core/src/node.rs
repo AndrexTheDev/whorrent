@@ -618,8 +618,12 @@ impl Node {
         rx: &Receiver<Message>,
         timeout: Duration,
     ) -> Result<Message> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
+        // The number of polling rounds replaces a deadline: the browser build
+        // (`wasm32-unknown-unknown`) has no monotonic clock, `Instant::now`
+        // panics there.  Every round waits five milliseconds, so the number
+        // of rounds is a faithful approximation of the timeout.
+        let rounds = (timeout.as_millis() / 5).max(1) as u64 + 1;
+        for _ in 0..rounds {
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(message) => return Ok(message),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -630,12 +634,10 @@ impl Node {
                     if let Some(pump) = pump {
                         pump();
                     }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(Error::NotFound("the request timed out".into()));
-                    }
                 }
             }
         }
+        Err(Error::NotFound("the request timed out".into()))
     }
 
     fn send_message(&self, hops: &[RouteHop], message: &Message) -> Result<()> {
