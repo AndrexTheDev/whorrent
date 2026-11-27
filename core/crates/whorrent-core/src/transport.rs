@@ -449,6 +449,7 @@ impl Mux {
         Mux {
             channels: HashMap::new(),
             next_channel: 1,
+            inbound: HashMap::new(),
         }
     }
 

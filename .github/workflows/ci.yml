@@ -236,6 +236,7 @@ jobs:
         working-directory: core
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
         run: |
           set -o pipefail
           cargo install cargo-ndk --locked 2>&1 | tee /tmp/cargo-ndk.log
