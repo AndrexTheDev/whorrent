@@ -330,6 +330,7 @@ impl Node {
         let routing = self.routing.lock().expect("routing poisoned").clone();
         let mut candidates: Vec<NodeInfo> = routing
             .into_iter()
+            .filter(|info| info.node_id != self.identity.node_id)
             .filter(|info| !exclude.contains(&info.node_id))
             .collect();
         let mut rng = self.rng.lock().expect("rng poisoned");
@@ -466,12 +467,26 @@ impl Node {
     /// The safety route is chosen locally, the private route is the one the
     /// receiver published.  Neither half knows the complete path.
     pub fn build_compiled_route(&self, private_route: &PrivateRoute) -> CompiledRoute {
-        let safety_hops = self.random_hops(self.config.safety_hops, &[]);
+        let safety_hops = self.random_hops(
+            self.config.safety_hops,
+            &[self.identity.node_id, private_route.exit.node_id],
+        );
+        // A published private route may contain this node (the publisher
+        // picked it as a relay).  Using ourselves as a relay would expose the
+        // sender, so such hops are dropped.
+        let private_hops: Vec<RouteHop> = private_route
+            .hops
+            .iter()
+            .filter(|hop| hop.node_id != self.identity.node_id)
+            .cloned()
+            .collect();
+        let mut private = private_route.clone();
+        private.hops = private_hops;
         CompiledRoute {
             safety: SafetyRoute {
                 hops: safety_hops,
             },
-            private: private_route.clone(),
+            private,
         }
     }
 
@@ -495,30 +510,46 @@ impl Node {
             .expect("sessions poisoned")
             .insert(request_id, session_key);
 
-        let reply_path = self.build_reply_path(self.config.private_hops);
-        let envelope = Message::Request {
-            session_pub: ephemeral.public(),
-            reply_path,
-            request_id,
-            payload,
-        };
         let (tx, rx) = channel();
         self.pending
             .lock()
             .expect("pending poisoned")
             .insert(request_id, tx);
-        if let Err(error) = self.send_message(hops, &envelope) {
-            self.pending
-                .lock()
-                .expect("pending poisoned")
-                .remove(&request_id);
-            self.sessions
-                .lock()
-                .expect("sessions poisoned")
-                .remove(&request_id);
-            return Err(error);
+        // The reply path is chosen blindly, a relay may be hostile or dead.
+        // Every attempt therefore uses a fresh reply path.
+        let attempts = 3u32;
+        let slice = timeout / attempts;
+        let mut last_error = Error::NotFound("the request timed out".into());
+        for attempt in 0..attempts {
+            let reply_path = self.build_reply_path(self.config.private_hops);
+            let envelope = Message::Request {
+                session_pub: ephemeral.public(),
+                reply_path,
+                request_id,
+                payload: payload.clone(),
+            };
+            if let Err(error) = self.send_message(hops, &envelope) {
+                last_error = error;
+                continue;
+            }
+            match self.wait_for_response(&rx, slice) {
+                Ok(message) => {
+                    self.pending
+                        .lock()
+                        .expect("pending poisoned")
+                        .remove(&request_id);
+                    self.sessions
+                        .lock()
+                        .expect("sessions poisoned")
+                        .remove(&request_id);
+                    return Ok(message);
+                }
+                Err(error) => {
+                    last_error = error;
+                    let _ = attempt;
+                }
+            }
         }
-        let result = self.wait_for_response(&rx, timeout);
         self.pending
             .lock()
             .expect("pending poisoned")
@@ -527,7 +558,7 @@ impl Node {
             .lock()
             .expect("sessions poisoned")
             .remove(&request_id);
-        result
+        Err(last_error)
     }
 
     fn wait_for_response(
