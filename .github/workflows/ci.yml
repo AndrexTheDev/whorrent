@@ -253,9 +253,14 @@ jobs:
           }
 
       - name: Inspect the APK
+        working-directory: android
         run: |
           ls -la app/build/outputs/apk/debug/
-          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E "libwhorrent_ffi|classes.dex" | head -20
+          if command -v unzip > /dev/null; then
+            unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E "libwhorrent_ffi|classes.dex" || true
+          else
+            jar tf app/build/outputs/apk/debug/app-debug.apk | grep -E "libwhorrent_ffi|classes.dex" || true
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
