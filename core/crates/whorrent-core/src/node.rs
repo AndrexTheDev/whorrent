@@ -618,26 +618,49 @@ impl Node {
         rx: &Receiver<Message>,
         timeout: Duration,
     ) -> Result<Message> {
-        // The number of polling rounds replaces a deadline: the browser build
-        // (`wasm32-unknown-unknown`) has no monotonic clock, `Instant::now`
-        // panics there.  Every round waits five milliseconds, so the number
-        // of rounds is a faithful approximation of the timeout.
-        let rounds = (timeout.as_millis() / 5).max(1) as u64 + 1;
-        for _ in 0..rounds {
-            match rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(message) => return Ok(message),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::NotFound("the request channel was closed".into()))
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let pump = self.pump.lock().expect("pump poisoned").clone();
-                    if let Some(pump) = pump {
-                        pump();
+        // The browser build (`wasm32-unknown-unknown`) has neither a clock nor
+        // a timed wait: `Instant::now` and `recv_timeout` panic there.  The
+        // number of polling rounds replaces the deadline instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(message) => return Ok(message),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Error::NotFound("the request channel was closed".into()))
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        self.pump_once();
+                        if std::time::Instant::now() >= deadline {
+                            return Err(Error::NotFound("the request timed out".into()));
+                        }
                     }
                 }
             }
         }
-        Err(Error::NotFound("the request timed out".into()))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let rounds = timeout.as_millis().max(1) as u64 + 1;
+            for _ in 0..rounds {
+                match rx.try_recv() {
+                    Ok(message) => return Ok(message),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err(Error::NotFound("the request channel was closed".into()))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.pump_once(),
+                }
+            }
+            Err(Error::NotFound("the request timed out".into()))
+        }
+    }
+
+    /// Let the overlay make progress while a request is pending.
+    fn pump_once(&self) {
+        let pump = self.pump.lock().expect("pump poisoned").clone();
+        if let Some(pump) = pump {
+            pump();
+        }
     }
 
     fn send_message(&self, hops: &[RouteHop], message: &Message) -> Result<()> {
