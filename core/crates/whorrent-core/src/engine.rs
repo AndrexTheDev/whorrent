@@ -392,8 +392,10 @@ impl Engine {
             engine: engine.clone(),
         }));
 
-        // The transfer worker requests the missing chunks.
-        {
+        // The transfer worker requests the missing chunks.  The browser build
+        // has no threads, there the caller drives the transfers with
+        // [`Engine::tick`].
+        if config.background_threads {
             let engine = engine.clone();
             std::thread::spawn(move || {
                 while !engine.stop.load(Ordering::Relaxed) {
