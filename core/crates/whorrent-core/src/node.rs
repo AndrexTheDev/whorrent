@@ -397,11 +397,14 @@ impl Node {
         let directory = self
             .directory()
             .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
-        let mut ephemeral = [0u8; 32];
-        fill_random(&mut ephemeral)?;
+        // The ephemeral key pair lets the directory re-seal the route blob
+        // exclusively for this requester.
+        let mut ephemeral_secret = [0u8; 32];
+        fill_random(&mut ephemeral_secret)?;
+        let ephemeral = KeyPair::from_secret(ephemeral_secret);
         let request = RequestPayload::FetchRoute {
             route_id,
-            ephemeral_pub: ephemeral,
+            ephemeral_pub: ephemeral.public(),
         };
         let hops = self.hops_to_node(&directory);
         let response = self.request(&hops, request, self.config.request_timeout)?;
@@ -416,8 +419,7 @@ impl Node {
             _ => return Err(Error::Protocol("unexpected directory response".into())),
         };
         // The directory re-sealed the blob to our ephemeral key.
-        let ephemeral_secret = KeyPair::from_secret(ephemeral);
-        let shared = ephemeral_secret.diffie_hellman(&directory.public_key)?;
+        let shared = ephemeral.diffie_hellman(&directory.public_key)?;
         let key = derive_key(&shared, b"whorrent-directory-v1");
         let aead = Aead::new(key);
         let plaintext = aead.open(&blob, b"route")?;
