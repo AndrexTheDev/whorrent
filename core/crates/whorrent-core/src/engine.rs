@@ -707,7 +707,7 @@ impl Engine {
                         .unwrap_or(0);
                     (
                         item.status.id.clone(),
-                        index,
+                        next,
                         item.descriptor
                             .as_ref()
                             .map(|descriptor| descriptor.chunk_count())
