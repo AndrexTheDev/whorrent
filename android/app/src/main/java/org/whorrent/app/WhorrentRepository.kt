@@ -1,0 +1,199 @@
+package org.whorrent.app
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.whorrent.core.Diagnostics
+import org.whorrent.core.NativeResult
+import org.whorrent.core.Parsers
+import org.whorrent.core.SearchHit
+import org.whorrent.core.SelfTestReport
+import org.whorrent.core.TorrentStatus
+import org.whorrent.core.WhorrentNative
+
+/** Privacy level of the client. */
+enum class PrivacyLevel(val id: String, val label: String, val description: String) {
+    STANDARD("standard", "Standard", "One hop, no padding, no jitter - fastest, weakest"),
+    BALANCED("balanced", "Balanced", "Three hops, padded frames, shaped latency"),
+    PARANOID("paranoid", "Paranoid", "Five hops, padded frames, shaped latency - strongest");
+
+    companion object {
+        fun from(id: String): PrivacyLevel = values().firstOrNull { it.id == id } ?: BALANCED
+    }
+}
+
+/** Runtime settings of the client. */
+data class EngineSettings(
+    val privacy: PrivacyLevel = PrivacyLevel.BALANCED,
+    val dataDirectory: String,
+    val indexShards: Int = 2,
+    val seed: Long = 0xC0FFEEL,
+    val jitterRate: Double = 6.0,
+    val frameSize: Int = 10 * 1024
+)
+
+/**
+ * Owns the native engine and exposes it to the UI.
+ *
+ * All native calls run on the IO dispatcher, the UI observes the state
+ * through [StateFlow]s.
+ */
+class WhorrentRepository(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var handle: Long = -1L
+
+    private val _torrents = MutableStateFlow<List<TorrentStatus>>(emptyList())
+    val torrents: StateFlow<List<TorrentStatus>> = _torrents.asStateFlow()
+
+    private val _hits = MutableStateFlow<List<SearchHit>>(emptyList())
+    val hits: StateFlow<List<SearchHit>> = _hits.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow<Diagnostics?>(null)
+    val diagnostics: StateFlow<Diagnostics?> = _diagnostics.asStateFlow()
+
+    private val _status = MutableStateFlow("idle")
+    val status: StateFlow<String> = _status.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    /** Start the native engine with the given settings. */
+    suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
+        stop()
+        val config = JSONObject().apply {
+            put("data_dir", settings.dataDirectory)
+            put("privacy", settings.privacy.id)
+            put("frame_size", settings.frameSize)
+            put("jitter_rate", settings.jitterRate)
+            put("discovery_mode", "split_pir")
+            put("index_shards", settings.indexShards)
+            put("seed", settings.seed)
+            put("overlay", true)
+            put("overlay_nodes", 6)
+            put("background_threads", true)
+        }
+        val started = WhorrentNative.nativeStart(config.toString())
+        if (started <= 0L) {
+            _status.value = "the engine could not be started"
+            _lastError.value = "the native engine refused to start"
+            return@withContext false
+        }
+        handle = started
+        _status.value = "connected"
+        refresh()
+        scope.launch {
+            while (true) {
+                refresh()
+                delay(1000)
+            }
+        }
+        true
+    }
+
+    /** Stop the native engine. */
+    fun stop() {
+        if (handle > 0L) {
+            WhorrentNative.nativeStop(handle)
+            handle = -1L
+        }
+    }
+
+    /** The version of the native core. */
+    fun nativeVersion(): String = WhorrentNative.nativeVersion()
+
+    /** Run a blind search. */
+    suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
+        if (handle <= 0L) return@withContext emptyList()
+        _status.value = "searching"
+        val raw = WhorrentNative.nativeSearch(handle, query)
+        when (val parsed = Parsers.parseSearch(raw)) {
+            is NativeResult.Success -> {
+                _status.value = "idle"
+                _hits.value = parsed.value
+                parsed.value
+            }
+            is NativeResult.Failure -> {
+                _status.value = "idle"
+                _lastError.value = parsed.message
+                _hits.value = emptyList()
+                emptyList()
+            }
+        }
+    }
+
+    /** Add a torrent and start the transfer. */
+    suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
+        if (handle <= 0L) return@withContext false
+        val raw = WhorrentNative.nativeAddTorrent(handle, magnet)
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+        if (root != null && root.optBoolean("ok", false)) {
+            refresh()
+            true
+        } else {
+            _lastError.value = root?.optString("message") ?: "the torrent could not be added"
+            false
+        }
+    }
+
+    /** Pause a transfer. */
+    suspend fun pause(id: String) = withContext(Dispatchers.IO) {
+        if (handle > 0L) WhorrentNative.nativePause(handle, id)
+        refresh()
+    }
+
+    /** Resume a transfer. */
+    suspend fun resume(id: String) = withContext(Dispatchers.IO) {
+        if (handle > 0L) WhorrentNative.nativeResume(handle, id)
+        refresh()
+    }
+
+    /** Cancel a transfer. */
+    suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
+        if (handle > 0L) WhorrentNative.nativeCancel(handle, id)
+        refresh()
+    }
+
+    /** Run the adversarial self test. */
+    suspend fun selfTest(): SelfTestReport? = withContext(Dispatchers.IO) {
+        val raw = WhorrentNative.nativeSelftest()
+        when (val parsed = Parsers.parseSelfTest(raw)) {
+            is NativeResult.Success -> parsed.value
+            is NativeResult.Failure -> {
+                Log.w(TAG, "the self test failed: ${parsed.message}")
+                null
+            }
+        }
+    }
+
+    /** Refresh the torrents and the diagnostics. */
+    suspend fun refresh() = withContext(Dispatchers.IO) {
+        if (handle <= 0L) return@withContext
+        val torrents = Parsers.parseTorrents(WhorrentNative.nativeListTorrents(handle))
+        if (torrents is NativeResult.Success) {
+            _torrents.value = torrents.value
+        }
+        val diagnostics = Parsers.parseDiagnostics(WhorrentNative.nativeDiagnostics(handle))
+        if (diagnostics is NativeResult.Success) {
+            _diagnostics.value = diagnostics.value
+        }
+    }
+
+    /** The directory that holds the blinded store. */
+    fun defaultDataDirectory(): String = "${appContext.filesDir}/whorrent"
+
+    private companion object {
+        const val TAG = "WhorrentRepository"
+    }
+}

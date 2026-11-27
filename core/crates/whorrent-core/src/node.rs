@@ -209,9 +209,9 @@ pub struct Node {
     /// Session keys of outgoing requests.
     sessions: Mutex<HashMap<u64, [u8; 32]>>,
     /// Directory role: published route blobs.
-    directory_routes: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    pub directory_routes: Mutex<HashMap<[u8; 32], Vec<u8>>>,
     /// Directory role: known nodes.
-    directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
+    pub directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
     /// Application handler.
     handler: Mutex<Option<Arc<dyn RequestHandler>>>,
     /// Random source.

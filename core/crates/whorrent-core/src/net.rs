@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::transport::NodeAddr;
 
 /// A packet transport.
-pub trait Net: Send {
+pub trait Net: Send + Sync {
     /// The address of this node.
     fn my_addr(&self) -> NodeAddr;
     /// Send a packet to a peer.
@@ -248,7 +248,7 @@ impl Net for SimHandle {
 pub struct UdpNet {
     socket: UdpSocket,
     addr: NodeAddr,
-    inbound: Receiver<(NodeAddr, Vec<u8>)>,
+    inbound: Mutex<Receiver<(NodeAddr, Vec<u8>)>>,
     outbound: Sender<(NodeAddr, Vec<u8>)>,
     start: std::time::Instant,
 }
@@ -284,7 +284,7 @@ impl UdpNet {
         Ok(UdpNet {
             socket,
             addr,
-            inbound: rx,
+            inbound: Mutex::new(rx),
             outbound: out_tx,
             start: std::time::Instant::now(),
         })
@@ -307,7 +307,11 @@ impl Net for UdpNet {
     }
 
     fn poll(&self, timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
-        self.inbound.recv_timeout(timeout).ok()
+        self.inbound
+            .lock()
+            .expect("inbound poisoned")
+            .recv_timeout(timeout)
+            .ok()
     }
 
     fn now_ms(&self) -> u64 {

@@ -42,7 +42,7 @@ jobs:
           set -o pipefail
           cargo build --workspace --all-targets 2>&1 | tee /tmp/build.log || {
             echo "::error title=cargo build failed::see the compiler diagnostics below"
-            grep -E '^(error|warning)' /tmp/build.log | head -60 | while IFS= read -r line; do
+            grep -A 12 -E '^(error|warning: unused)' /tmp/build.log | head -180 | while IFS= read -r line; do
               echo "::error title=compiler::${line//'%'/%25}"
             done
             exit 1

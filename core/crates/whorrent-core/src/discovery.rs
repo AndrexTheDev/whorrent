@@ -541,7 +541,14 @@ mod tests {
         let mut keyword_map = HashMap::new();
         for i in 0..16u32 {
             let magnet = [i as u8; 32];
-            slots.push(IndexSlot::new(magnet, [i as u8; 16], 1024 * i as u64, 0));
+            slots.push(IndexSlot::new(
+                magnet,
+                [i as u8; 16],
+                crate::transport::NodeId::from_public_key(&[i as u8; 32]),
+                [i as u8; 32],
+                1024 * i as u64,
+                0,
+            ));
             keyword_map.insert(format!("file{i}"), i);
         }
         Arc::new(ShardDb::build(slots, &keyword_map))

@@ -1,0 +1,80 @@
+package org.whorrent.app.ui
+
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import org.whorrent.app.ui.screens.AuditScreen
+import org.whorrent.app.ui.screens.PrivacyScreen
+import org.whorrent.app.ui.screens.SearchScreen
+import org.whorrent.app.ui.screens.SettingsScreen
+import org.whorrent.app.ui.screens.TransfersScreen
+import org.whorrent.app.ui.WhorrentViewModel
+
+private enum class Destination(val label: String, val icon: ImageVector) {
+    SEARCH("Search", Icons.Filled.Search),
+    TRANSFERS("Transfers", Icons.Filled.Download),
+    PRIVACY("Privacy", Icons.Filled.Security),
+    AUDIT("Audit", Icons.Filled.VerifiedUser),
+    SETTINGS("Settings", Icons.Filled.Settings)
+}
+
+/** Root composable of the client. */
+@Composable
+fun WhorrentApp() {
+    val context = LocalContext.current
+    val viewModel: WhorrentViewModel = viewModel(
+        factory = WhorrentViewModel.factory(context.applicationContext)
+    )
+    var destination by remember { mutableStateOf(Destination.SEARCH) }
+
+    val status by viewModel.status.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.ensureStarted()
+    }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                Destination.values().forEach { entry ->
+                    NavigationBarItem(
+                        selected = destination == entry,
+                        onClick = { destination = entry },
+                        icon = { Icon(entry.icon, contentDescription = entry.label) },
+                        label = { Text(entry.label) }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        val modifier = Modifier.padding(padding)
+        when (destination) {
+            Destination.SEARCH -> SearchScreen(viewModel, modifier)
+            Destination.TRANSFERS -> TransfersScreen(viewModel, modifier)
+            Destination.PRIVACY -> PrivacyScreen(viewModel, modifier, status)
+            Destination.AUDIT -> AuditScreen(viewModel, modifier)
+            Destination.SETTINGS -> SettingsScreen(viewModel, modifier)
+        }
+    }
+}
