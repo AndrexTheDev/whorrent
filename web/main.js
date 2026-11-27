@@ -247,12 +247,16 @@ async function applySettings() {
     await refreshAll();
 }
 
-async function refreshAll() {
+async function refreshDiagnostics() {
     const payload = parse(state.engine.diagnostics());
     if (payload.ok) {
         renderPrivacy(payload.value);
         window.__whorrentDiagnostics = payload.value;
     }
+}
+
+async function refreshAll() {
+    await refreshDiagnostics();
     await refreshTransfers();
 }
 
@@ -338,6 +342,7 @@ async function boot() {
                 // transfer becomes visible.
                 if (window.__whorrentTicks % 25 === 0) {
                     refreshTransfers();
+                    refreshDiagnostics();
                 }
             } catch (error) {
                 window.__whorrentError = String(error);
