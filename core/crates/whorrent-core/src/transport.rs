@@ -130,7 +130,7 @@ pub struct NodeInfo {
 }
 
 /// A single hop of a route.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct RouteHop {
     /// Node identifier of the hop.
     pub node_id: NodeId,
