@@ -331,6 +331,12 @@ async function boot() {
             try {
                 state.engine.tickMany(1);
                 window.__whorrentTicks += 1;
+                // The transfer worker of the engine runs inside the browser,
+                // the list is refreshed regularly so that the progress of a
+                // transfer becomes visible.
+                if (window.__whorrentTicks % 25 === 0) {
+                    refreshTransfers();
+                }
             } catch (error) {
                 window.__whorrentError = String(error);
                 setEngineState(String(error), 'error');
