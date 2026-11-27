@@ -36,7 +36,7 @@ pub const FRAME_HEADER_LEN: usize = 8;
 pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
 
 /// The stable identifier of a node: `SHA3-512(public key)` truncated to 32 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, PartialOrd, Ord)]
 pub struct NodeId(pub [u8; NODE_ID_LEN]);
 
 impl NodeId {
