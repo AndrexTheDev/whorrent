@@ -364,10 +364,15 @@ impl Node {
         let selected = self.random_hops(hops, &[]);
         let mut route_id = [0u8; 32];
         fill_random(&mut route_id)?;
+        let exit = RouteHop {
+            node_id: self.identity.node_id,
+            public_key: self.identity.keys.public(),
+            addr: self.identity.info.addr.clone(),
+        };
         let route = PrivateRoute {
             hops: selected.clone(),
+            exit,
             route_id,
-            exit_public_key: self.identity.keys.public(),
         };
         // The blob is sealed to the directory, the directory can hand it out
         // but cannot read the route itself.  The public key of the publisher
@@ -376,7 +381,7 @@ impl Node {
         let shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
         let key = derive_key(&shared, b"whorrent-directory-v1");
         let aead = Aead::new(key);
-        let plaintext = serde_json::to_vec(&route.hops)?;
+        let plaintext = serde_json::to_vec(&route)?;
         let sealed = aead.seal(&plaintext, b"route")?;
         let mut blob = Vec::with_capacity(32 + sealed.len());
         blob.extend_from_slice(&self.identity.keys.public());
@@ -423,16 +428,8 @@ impl Node {
         let key = derive_key(&shared, b"whorrent-directory-v1");
         let aead = Aead::new(key);
         let plaintext = aead.open(&blob, b"route")?;
-        let hops: Vec<RouteHop> = serde_json::from_slice(&plaintext)?;
-        let exit_public_key = hops
-            .last()
-            .map(|hop| hop.public_key)
-            .unwrap_or([0u8; 32]);
-        Ok(PrivateRoute {
-            hops,
-            route_id,
-            exit_public_key,
-        })
+        let route: PrivateRoute = serde_json::from_slice(&plaintext)?;
+        Ok(PrivateRoute { route_id, ..route })
     }
 
     /// Ask the directory for a list of known nodes.

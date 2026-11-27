@@ -162,10 +162,10 @@ pub struct SafetyRoute {
 pub struct PrivateRoute {
     /// Relays that forward the traffic to the receiver.
     pub hops: Vec<RouteHop>,
+    /// The receiver itself - the exit of the private route.
+    pub exit: RouteHop,
     /// Identifier under which the route is published in the directory.
     pub route_id: [u8; 32],
-    /// Public key of the receiver (the exit of the private route).
-    pub exit_public_key: [u8; 32],
 }
 
 /// A safety route and a private route combined.
@@ -183,10 +183,13 @@ impl CompiledRoute {
         self.safety.hops.len() + self.private.hops.len()
     }
 
-    /// All hops in the order they are traversed.
+    /// All hops in the order they are traversed, the exit included.
     pub fn hops(&self) -> Vec<RouteHop> {
         let mut hops = self.safety.hops.clone();
         hops.extend(self.private.hops.iter().cloned());
+        if self.private.exit.node_id != NodeId([0u8; NODE_ID_LEN]) {
+            hops.push(self.private.exit.clone());
+        }
         hops
     }
 }
