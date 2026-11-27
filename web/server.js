@@ -7,7 +7,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const root = path.resolve(__dirname, '..');
+// The console lives in this directory (index.html, main.js, styles.css, pkg).
+const root = path.resolve(__dirname);
 const port = Number(process.env.PORT || 8099);
 
 const types = {

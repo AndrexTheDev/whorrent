@@ -144,6 +144,11 @@ jobs:
             if curl -fsS http://127.0.0.1:8099/index.html > /dev/null; then break; fi
             sleep 1
           done
+          curl -fsS http://127.0.0.1:8099/index.html > /dev/null || {
+            echo "::error title=the console server did not start::see /tmp/server.log"
+            cat /tmp/server.log
+            exit 1
+          }
           npx playwright test 2>&1 | tee /tmp/playwright.log || {
             echo "::error title=the browser validation failed::see the log below"
             python3 ../scripts/emit-annotations.py /tmp/playwright.log playwright
