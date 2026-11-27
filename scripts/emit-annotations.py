@@ -17,14 +17,15 @@ with open(log_path, "r", errors="replace") as handle:
 errors = []
 index = 0
 pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:")
+interesting = re.compile(r"(\[FAIL\]|\[PASS\]|panicked|failures:|FAILED)")
 while index < len(lines):
     line = lines[index]
-    if pattern.search(line) and "could not compile" not in line:
+    if (pattern.search(line) or interesting.search(line)) and "could not compile" not in line:
         block = [line.strip()]
         cursor = index + 1
         while cursor < len(lines) and len(block) < 8:
             candidate = lines[cursor]
-            if pattern.search(candidate) and "could not compile" not in candidate:
+            if (pattern.search(candidate) or interesting.search(candidate)) and "could not compile" not in candidate:
                 break
             stripped = candidate.strip()
             if stripped.startswith("-->") or stripped.startswith("help:") or stripped.startswith("note:"):
