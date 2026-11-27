@@ -1,0 +1,25 @@
+# Rust
+core/target/
+**/*.rs.bk
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+*.apk
+*.aab
+*.iml
+
+# Generated native libraries (built by the CI with cargo-ndk)
+android/app/src/main/jniLibs/
+
+# Node (the browser QA console)
+node_modules/
+web/node_modules/
+web/dist/
+
+# Operating system
+.DS_Store

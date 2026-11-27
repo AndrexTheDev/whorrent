@@ -59,7 +59,13 @@ jobs:
       - name: Clippy (advisory)
         working-directory: core
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log || {
+            echo "::error title=clippy reported findings::see the diagnostics below"
+            python3 ../scripts/emit-annotations.py /tmp/clippy.log clippy
+            exit 1
+          }
 
       - name: Run the adversarial self test
         working-directory: core
@@ -80,3 +86,66 @@ jobs:
             python3 ../scripts/emit-annotations.py /tmp/demo.log demo
             exit 1
           }
+
+  android:
+    name: Android application (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Java toolchain
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install the SDK packages
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
+          yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the native core for Android
+        working-directory: core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+        run: |
+          set -o pipefail
+          cargo install cargo-ndk --locked 2>&1 | tee /tmp/cargo-ndk.log
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../android/app/src/main/jniLibs \
+            build -p whorrent-ffi --release 2>&1 | tee /tmp/ndk-build.log || {
+            echo "::error title=the native build failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/ndk-build.log ndk
+            exit 1
+          }
+
+      - name: Build the debug APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee /tmp/gradle.log || {
+            echo "::error title=the Android build failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/gradle.log gradle
+            exit 1
+          }
+
+      - name: Inspect the APK
+        run: |
+          ls -la app/build/outputs/apk/debug/
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E "libwhorrent_ffi|classes.dex" | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whorrent-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
