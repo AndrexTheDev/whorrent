@@ -99,13 +99,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install the Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install the SDK packages
+      - name: Show the build environment
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
-          yes | sdkmanager --licenses > /dev/null || true
+          java -version
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+          ls -la "${ANDROID_HOME:-/usr/local/lib/android/sdk}" || true
+          command -v sdkmanager || true
+
+      - name: Install the Android SDK packages
+        run: |
+          set -o pipefail
+          if ! command -v sdkmanager > /dev/null; then
+            echo "::error title=the Android SDK is missing::sdkmanager was not found on the runner"
+            exit 1
+          fi
+          echo "${ANDROID_HOME}/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          yes | sdkmanager --licenses > /tmp/licenses.log 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" 2>&1 | tee /tmp/sdk.log || {
+            echo "::error title=the Android SDK could not be installed::see the log below"
+            python3 scripts/emit-annotations.py /tmp/sdk.log sdk
+            exit 1
+          }
 
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
