@@ -665,7 +665,7 @@ impl Node {
             &mut self.rng.lock().expect("rng poisoned"),
         );
         if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
+            crate::net::sleep(Duration::from_millis(delay));
         }
         self.net.send(&hops[0].addr, &onion);
         Ok(())

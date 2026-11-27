@@ -331,7 +331,7 @@ impl Engine {
                     handles[index % handles.len()].poll_once();
                     index += 1;
                     if index % 32 == 0 {
-                        std::thread::sleep(Duration::from_millis(1));
+                        crate::net::sleep(Duration::from_millis(1));
                     }
                 }
             });
@@ -401,7 +401,7 @@ impl Engine {
             std::thread::spawn(move || {
                 while !engine.stop.load(Ordering::Relaxed) {
                     engine.pump_transfers();
-                    std::thread::sleep(Duration::from_millis(25));
+                    crate::net::sleep(Duration::from_millis(25));
                 }
             });
         }

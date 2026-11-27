@@ -18,6 +18,23 @@ use crate::crypto::SeededRng;
 use crate::error::{Error, Result};
 use crate::transport::NodeAddr;
 
+/// Sleep for the given duration.
+///
+/// The browser build (`wasm32-unknown-unknown`) has neither threads nor a
+/// clock, `std::thread::sleep` panics there.  The delay is skipped instead:
+/// the simulated network works with a virtual clock, so the timing of the
+/// packets is still deterministic.
+pub fn sleep(duration: Duration) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = duration;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::sleep(duration);
+    }
+}
+
 /// A packet transport.
 pub trait Net: Send + Sync {
     /// The address of this node.
