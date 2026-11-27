@@ -34,17 +34,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/target
-          key: cargo-${{ github.sha }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('core/**/Cargo.toml') }}
 
       - name: Build the workspace
         working-directory: core
         run: |
           set -o pipefail
           cargo build --workspace --all-targets 2>&1 | tee /tmp/build.log || {
-            echo "### cargo build failed" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=cargo build failed::see the compiler diagnostics below"
+            grep -E '^(error|warning)' /tmp/build.log | head -60 | while IFS= read -r line; do
+              echo "::error title=compiler::${line//'%'/%25}"
+            done
             exit 1
           }
 
@@ -53,10 +53,13 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace 2>&1 | tee /tmp/test.log || {
-            echo "### cargo test failed" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat /tmp/test.log >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=cargo test failed::see the test output below"
+            grep -E '^(error|test .* FAILED|failures:)' /tmp/test.log | head -60 | while IFS= read -r line; do
+              echo "::error title=test::${line//'%'/%25}"
+            done
+            tail -40 /tmp/test.log | while IFS= read -r line; do
+              echo "::error title=output::${line//'%'/%25}"
+            done
             exit 1
           }
 
@@ -70,10 +73,10 @@ jobs:
         run: |
           set -o pipefail
           cargo run -p whorrent-node -- selftest 2>&1 | tee /tmp/selftest.log || {
-            echo "### self test failed" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat /tmp/selftest.log >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=self test failed::"
+            tail -40 /tmp/selftest.log | while IFS= read -r line; do
+              echo "::error title=output::${line//'%'/%25}"
+            done
             exit 1
           }
 
@@ -82,9 +85,9 @@ jobs:
         run: |
           set -o pipefail
           cargo run -p whorrent-node -- demo 2>&1 | tee /tmp/demo.log || {
-            echo "### demo failed" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat /tmp/demo.log >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=demo failed::"
+            tail -40 /tmp/demo.log | while IFS= read -r line; do
+              echo "::error title=output::${line//'%'/%25}"
+            done
             exit 1
           }

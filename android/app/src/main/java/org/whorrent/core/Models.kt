@@ -1,0 +1,213 @@
+package org.whorrent.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A hit of the blind search. */
+data class SearchHit(
+    val magnet: String,
+    val magnetUri: String,
+    val descriptorId: String,
+    val size: Long,
+    val source: String
+)
+
+/** The state of a transfer. */
+enum class TransferState {
+    RESOLVING,
+    DOWNLOADING,
+    SEEDING,
+    PAUSED,
+    FAILED;
+
+    companion object {
+        fun parse(value: String?): TransferState = when (value?.lowercase()) {
+            "resolving" -> RESOLVING
+            "downloading" -> DOWNLOADING
+            "seeding" -> SEEDING
+            "paused" -> PAUSED
+            "failed" -> FAILED
+            else -> RESOLVING
+        }
+    }
+}
+
+/** A transfer known to the engine. */
+data class TorrentStatus(
+    val id: String,
+    val magnet: String,
+    val name: String,
+    val size: Long,
+    val chunkCount: Long,
+    val completed: Long,
+    val state: TransferState,
+    val error: String?
+) {
+    /** Progress in percent. */
+    val progress: Float
+        get() = if (chunkCount <= 0L) 0f else (completed.toFloat() / chunkCount.toFloat()).coerceIn(0f, 1f)
+}
+
+/** Result of the forensic audit of the blinded store. */
+data class AuditReport(
+    val clean: Boolean,
+    val filesScanned: Int,
+    val plaintextLeaks: Int,
+    val nameLeaks: Int,
+    val minEntropy: Double,
+    val summary: String
+)
+
+/** Diagnostics of the running engine. */
+data class Diagnostics(
+    val privacy: String,
+    val hops: Int,
+    val frameSize: Int,
+    val midLatency: Boolean,
+    val discoveryMode: String,
+    val indexShards: Int,
+    val indexedKeywords: Int,
+    val routingTable: Int,
+    val packetsSent: Long,
+    val packetsRelayed: Long,
+    val packetsDelivered: Long,
+    val storeBlocks: Int,
+    val storePoolBlocks: Int,
+    val storeBytes: Long,
+    val audit: AuditReport
+)
+
+/** One adversarial scenario of the self test. */
+data class ScenarioResult(
+    val id: String,
+    val title: String,
+    val passed: Boolean,
+    val summary: String,
+    val metrics: Map<String, Any?>
+)
+
+/** Report of the adversarial self test. */
+data class SelfTestReport(
+    val passed: Boolean,
+    val scenarios: List<ScenarioResult>
+)
+
+/** Result of a native call. */
+sealed class NativeResult<out T> {
+    data class Success<T>(val value: T) : NativeResult<T>()
+    data class Failure(val code: String, val message: String) : NativeResult<Nothing>()
+}
+
+/** JSON helpers that translate the native payloads into Kotlin models. */
+object Parsers {
+
+    /** Parse the answer of `nativeSearch`. */
+    fun parseSearch(raw: String): NativeResult<List<SearchHit>> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the search failed")
+            )
+        }
+        val hits = root.optJSONArray("hits") ?: JSONArray()
+        return NativeResult.Success((0 until hits.length()).map { index ->
+            val item = hits.getJSONObject(index)
+            SearchHit(
+                magnet = item.optString("magnet"),
+                magnetUri = item.optString("magnet_uri"),
+                descriptorId = item.optString("descriptor_id"),
+                size = item.optLong("size"),
+                source = item.optString("source")
+            )
+        })
+    }
+
+    /** Parse the answer of `nativeListTorrents`. */
+    fun parseTorrents(raw: String): NativeResult<List<TorrentStatus>> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure("error", root.optString("message", "the request failed"))
+        }
+        val array = root.optJSONArray("torrents") ?: JSONArray()
+        return NativeResult.Success((0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            TorrentStatus(
+                id = item.optString("id"),
+                magnet = item.optString("magnet"),
+                name = item.optString("name"),
+                size = item.optLong("size"),
+                chunkCount = item.optLong("chunk_count"),
+                completed = item.optLong("completed"),
+                state = TransferState.parse(item.optString("state")),
+                error = if (item.isNull("error")) null else item.optString("error")
+            )
+        })
+    }
+
+    /** Parse the answer of `nativeDiagnostics`. */
+    fun parseDiagnostics(raw: String): NativeResult<Diagnostics> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure("error", root.optString("message", "the request failed"))
+        }
+        val item = root.optJSONObject("diagnostics") ?: JSONObject()
+        val store = item.optJSONObject("store") ?: JSONObject()
+        val audit = item.optJSONObject("audit") ?: JSONObject()
+        return NativeResult.Success(
+            Diagnostics(
+                privacy = item.optString("privacy"),
+                hops = item.optInt("hops"),
+                frameSize = item.optInt("frame_size"),
+                midLatency = item.optBoolean("mid_latency"),
+                discoveryMode = item.optString("discovery_mode"),
+                indexShards = item.optInt("index_shards"),
+                indexedKeywords = item.optInt("indexed_keywords"),
+                routingTable = item.optInt("routing_table"),
+                packetsSent = item.optLong("packets_sent"),
+                packetsRelayed = item.optLong("packets_relayed"),
+                packetsDelivered = item.optLong("packets_delivered"),
+                storeBlocks = store.optInt("blocks"),
+                storePoolBlocks = store.optInt("pool_blocks"),
+                storeBytes = store.optLong("total_bytes"),
+                audit = AuditReport(
+                    clean = audit.optBoolean("clean"),
+                    filesScanned = audit.optInt("files_scanned"),
+                    plaintextLeaks = audit.optInt("plaintext_leaks"),
+                    nameLeaks = audit.optInt("name_leaks"),
+                    minEntropy = audit.optDouble("min_entropy"),
+                    summary = audit.optString("summary")
+                )
+            )
+        )
+    }
+
+    /** Parse the answer of `nativeSelftest`. */
+    fun parseSelfTest(raw: String): NativeResult<SelfTestReport> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        val report = root.optJSONObject("report") ?: JSONObject()
+        val array = report.optJSONArray("scenarios") ?: JSONArray()
+        val scenarios = (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            val metrics = mutableMapOf<String, Any?>()
+            val metricObject = item.optJSONObject("metrics")
+            if (metricObject != null) {
+                metricObject.keys().forEach { key -> metrics[key] = metricObject.opt(key) }
+            }
+            ScenarioResult(
+                id = item.optString("id"),
+                title = item.optString("title"),
+                passed = item.optBoolean("passed"),
+                summary = item.optString("summary"),
+                metrics = metrics
+            )
+        }
+        return NativeResult.Success(
+            SelfTestReport(passed = report.optBoolean("passed"), scenarios = scenarios)
+        )
+    }
+}

@@ -1,0 +1,48 @@
+package org.whorrent.core
+
+/**
+ * Thin binding to the Rust core.
+ *
+ * The native library is built by the CI with `cargo-ndk` and packaged as
+ * `libwhorrent_ffi.so` for every supported ABI.  Every call returns a JSON
+ * document so that the Kotlin side stays free of binary parsing rules.
+ */
+object WhorrentNative {
+
+    init {
+        System.loadLibrary("whorrent_ffi")
+    }
+
+    /** Start the engine and return its handle, or `-1` on failure. */
+    external fun nativeStart(configJson: String): Long
+
+    /** Stop the engine. */
+    external fun nativeStop(handle: Long)
+
+    /** Search the index, returns `{ "ok": true, "hits": [ ... ] }`. */
+    external fun nativeSearch(handle: Long, query: String): String
+
+    /** Add a torrent, returns `{ "ok": true, "torrent": { ... } }`. */
+    external fun nativeAddTorrent(handle: Long, magnet: String): String
+
+    /** List the transfers, returns `{ "ok": true, "torrents": [ ... ] }`. */
+    external fun nativeListTorrents(handle: Long): String
+
+    /** Diagnostics of the engine, returns `{ "ok": true, "diagnostics": { ... } }`. */
+    external fun nativeDiagnostics(handle: Long): String
+
+    /** Run the adversarial self test. */
+    external fun nativeSelftest(): String
+
+    /** Pause a transfer. */
+    external fun nativePause(handle: Long, id: String): String
+
+    /** Resume a transfer. */
+    external fun nativeResume(handle: Long, id: String): String
+
+    /** Cancel a transfer and wipe the blinded data. */
+    external fun nativeCancel(handle: Long, id: String): String
+
+    /** Version of the native core. */
+    external fun nativeVersion(): String
+}
