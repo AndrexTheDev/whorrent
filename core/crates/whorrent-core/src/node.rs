@@ -366,7 +366,13 @@ impl Node {
         let directory = self
             .directory()
             .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
-        let selected = self.random_hops(hops, &[]);
+        // The directory is a well known server, it is never used as an
+        // anonymous relay of a private route.
+        let excluded = match self.directory() {
+            Some(info) => vec![info.node_id],
+            None => Vec::new(),
+        };
+        let selected = self.random_hops(hops, &excluded);
         let mut route_id = [0u8; 32];
         fill_random(&mut route_id)?;
         let exit = RouteHop {
