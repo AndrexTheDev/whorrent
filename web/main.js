@@ -238,7 +238,7 @@ function renderAudit(report) {
 
 async function applySettings() {
     state.privacy = $('privacy-level').value;
-    const config = JSON.parse(state.engine.defaultConfig());
+    const config = JSON.parse(WhorrentEngine.defaultConfig());
     config.privacy = state.privacy;
     config.background_threads = false;
     state.engine = WhorrentEngine.start(JSON.stringify(config));
@@ -278,7 +278,7 @@ function connectActions() {
     });
 
     $('audit-button').addEventListener('click', () => {
-        renderAudit(parse(state.engine.selfTest()).value);
+        renderAudit(parse(WhorrentEngine.selfTest()).value);
     });
 
     $('apply-settings').addEventListener('click', () => {
