@@ -194,12 +194,13 @@ impl Net for SimHandle {
             return;
         }
         let extra = state.rng.below((jitter as usize).max(1) + 1) as u64;
-        let deliver_at = state.clock + latency + extra;
+        let now = state.clock;
+        let deliver_at = now + latency + extra;
         state.log.push(PacketRecord {
             from: self.addr.clone(),
             to: to.clone(),
             size: data.len(),
-            at: state.clock,
+            at: now,
         });
         if let Some(inbox) = state.inboxes.get_mut(to) {
             inbox.push_back(SimPacket {

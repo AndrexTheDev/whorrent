@@ -278,8 +278,8 @@ impl Node {
 
     /// Set the directory node.
     pub fn set_directory(&self, directory: NodeInfo) {
+        self.add_node(directory.clone());
         *self.directory.lock().expect("directory poisoned") = Some(directory);
-        self.add_node(directory);
     }
 
     /// The directory node, if known.
@@ -361,7 +361,7 @@ impl Node {
         let directory = self
             .directory()
             .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
-        let mut selected = self.random_hops(hops, &[]);
+        let selected = self.random_hops(hops, &[]);
         let mut route_id = [0u8; 32];
         fill_random(&mut route_id)?;
         let route = PrivateRoute {
@@ -714,9 +714,9 @@ impl Node {
                         .cloned()
                         .ok_or_else(|| Error::NotFound("unknown route id".into()))?
                 };
-                let directory = self
-                    .directory()
-                    .ok_or_else(|| Error::InvalidArgument("this node is not a directory".into()))?;
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
                 let shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
                 let key = derive_key(&shared, b"whorrent-directory-v1");
                 let aead = Aead::new(key);

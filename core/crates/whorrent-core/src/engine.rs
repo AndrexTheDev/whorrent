@@ -366,7 +366,7 @@ impl Engine {
 
         let engine = Arc::new(Engine {
             config,
-            node: client,
+            node: client.clone(),
             discovery,
             store,
             provider: Mutex::new(None),

@@ -126,6 +126,7 @@ impl TestOverlay {
             secret,
         }));
 
+        let provider_node = provider.identity.node_id;
         Ok(TestOverlay {
             network,
             nodes,
@@ -134,7 +135,7 @@ impl TestOverlay {
             client,
             stop,
             provider_route: route.route_id,
-            provider_node: provider.identity.node_id,
+            provider_node,
             descriptor_id,
             descriptor,
         })
