@@ -16,8 +16,8 @@ with open(log_path, "r", errors="replace") as handle:
 
 errors = []
 index = 0
-pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:")
-interesting = re.compile(r"(\[FAIL\]|\[PASS\]|panicked|failures:|FAILED)")
+pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE)
+interesting = re.compile(r"(\[FAIL\]|\[PASS\]|panicked|failures:|FAILED)", re.IGNORECASE)
 while index < len(lines):
     line = lines[index]
     if (pattern.search(line) or interesting.search(line)) and "could not compile" not in line:
@@ -48,3 +48,7 @@ for error in unique[:8]:
 
 if not unique:
     print(f"::error title={title}::no diagnostics found, see the log")
+    for line in lines[-12:]:
+        stripped = line.strip()
+        if stripped:
+            print(f"::error title={title}::{stripped}")
