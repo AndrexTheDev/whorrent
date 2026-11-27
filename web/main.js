@@ -160,6 +160,7 @@ async function refreshTransfers() {
     const payload = parse(state.engine.listTorrents());
     if (payload.ok) {
         renderTransfers(payload.value);
+        window.__whorrentTorrents = payload.value;
     }
 }
 
@@ -250,6 +251,7 @@ async function refreshAll() {
     const payload = parse(state.engine.diagnostics());
     if (payload.ok) {
         renderPrivacy(payload.value);
+        window.__whorrentDiagnostics = payload.value;
     }
     await refreshTransfers();
 }

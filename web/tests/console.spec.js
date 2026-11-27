@@ -74,13 +74,26 @@ test.describe('Whorrent core in the browser', () => {
         // The transfer worker runs in the browser, the console pumps the
         // overlay, so the chunks arrive within a few seconds.
         await expect(transfer).toContainText(/seeding|downloading|completed/, { timeout: 60000 });
+        let lastState = '';
         await expect
             .poll(
                 async () => {
-                    const text = await transfer.locator('p').first().innerText();
-                    return /seeding/.test(text);
+                    lastState = await transfer.locator('p').first().innerText();
+                    return /seeding/.test(lastState);
                 },
-                { timeout: 90000, message: `console: ${pageFailures.join(' | ')}` }
+                {
+                    timeout: 90000,
+                    message: async () => {
+                        const torrents = await page.evaluate(() => window.__whorrentTorrents);
+                        const diagnostics = await page.evaluate(() => window.__whorrentDiagnostics);
+                        return (
+                            `state: ${lastState} | ` +
+                            `console: ${pageFailures.join(' | ')} | ` +
+                            `torrents: ${JSON.stringify(torrents)} | ` +
+                            `diagnostics: ${JSON.stringify(diagnostics)}`
+                        );
+                    },
+                }
             )
             .toBe(true);
 
