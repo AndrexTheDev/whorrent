@@ -61,7 +61,7 @@ impl Magnet {
     /// Only a holder of the magnet link can decrypt the descriptor, so the
     /// title and the file list stay private.
     pub fn descriptor_key(&self) -> [u8; 32] {
-        crate::crypto::derive_key(&self.secret, b"whorrent-descriptor-v1")
+        descriptor_key_from_secret(&self.secret)
     }
 
     /// Serialise into the magnet URI format.
@@ -184,6 +184,14 @@ impl Magnet {
             descriptor_id,
         })
     }
+}
+
+/// Derive the descriptor key from a 20 byte magnet secret.
+///
+/// The secret travels inside the encrypted tunnel (or inside a shared magnet
+/// link), the blind index never learns it.
+pub fn descriptor_key_from_secret(secret: &[u8; 20]) -> [u8; 32] {
+    crate::crypto::derive_key(secret, b"whorrent-descriptor-v1")
 }
 
 /// Minimal percent encoding for magnet parameters.

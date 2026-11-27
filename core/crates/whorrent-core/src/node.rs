@@ -84,6 +84,11 @@ pub enum ResponsePayload {
     Descriptor {
         /// Ciphertext of the descriptor.
         blob: Vec<u8>,
+        /// The magnet secret that unlocks the descriptor.
+        ///
+        /// It is delivered inside the encrypted tunnel, the blind index
+        /// never learns it.
+        secret: Option<[u8; 20]>,
     },
     /// A chunk of the content.
     Chunk {

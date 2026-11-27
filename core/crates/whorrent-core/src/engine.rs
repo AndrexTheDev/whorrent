@@ -459,7 +459,11 @@ impl Engine {
     /// Add a torrent by magnet link and start the transfer.
     pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
         let magnet = Magnet::parse(magnet_uri)?;
-        let storage_key = crate::storage::storage_key(&magnet.secret);
+        // The local store key is derived from the content id, so that it
+        // stays stable even when the magnet secret arrives later.
+        let mut key_material = [0u8; 20];
+        key_material.copy_from_slice(&magnet.info_hash[..20]);
+        let storage_key = crate::storage::storage_key(&key_material);
         let id = hex::encode(&magnet.info_hash[..8]);
 
         // Provider information: either carried by the magnet or looked up in
@@ -646,7 +650,7 @@ impl Engine {
         )?;
         let blob = match response {
             Message::Response {
-                payload: ResponsePayload::Descriptor { blob },
+                payload: ResponsePayload::Descriptor { blob, secret },
                 ..
             } => blob,
             Message::Error { message, .. } => {
@@ -660,8 +664,11 @@ impl Engine {
             _ => return Err(Error::Protocol("unexpected descriptor response".into())),
         };
 
-        // The descriptor is encrypted with the magnet secret.
-        let aead = Aead::new(magnet.descriptor_key());
+        // The descriptor is encrypted with the magnet secret.  A client that
+        // discovered the content blindly receives the secret inside the
+        // encrypted tunnel, a client that got a magnet link already knows it.
+        let secret = secret.unwrap_or(magnet.secret);
+        let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
         let plaintext = aead.open(&blob, b"descriptor")?;
         let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
 
@@ -672,6 +679,7 @@ impl Engine {
                 .find(|item| item.status.id == id)
                 .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
             entry.descriptor = Some(descriptor.clone());
+            entry.magnet.secret = secret;
             entry.status.name = descriptor.name.clone();
             entry.status.size = descriptor.size;
             entry.status.chunk_count = descriptor.chunk_count();
@@ -928,7 +936,10 @@ impl RequestHandler for SeederHandler {
                 let aead = Aead::new(content.magnet.descriptor_key());
                 let plaintext = serde_json::to_vec(&content.descriptor)?;
                 let blob = aead.seal(&plaintext, b"descriptor")?;
-                Ok(ResponsePayload::Descriptor { blob })
+                Ok(ResponsePayload::Descriptor {
+                    blob,
+                    secret: Some(content.magnet.secret),
+                })
             }
             RequestPayload::Chunk { index } => {
                 let chunk_size = content.descriptor.chunk_size as usize;
@@ -977,7 +988,10 @@ impl RequestHandler for EngineHandler {
                 let aead = Aead::new(content.magnet.descriptor_key());
                 let plaintext = serde_json::to_vec(&content.descriptor)?;
                 let blob = aead.seal(&plaintext, b"descriptor")?;
-                Ok(ResponsePayload::Descriptor { blob })
+                Ok(ResponsePayload::Descriptor {
+                    blob,
+                    secret: Some(content.magnet.secret),
+                })
             }
             other => Err(Error::Unsupported(format!(
                 "the client does not handle {other:?}"

@@ -182,9 +182,22 @@ impl TestOverlay {
         )?;
         match response {
             Message::Response {
-                payload: ResponsePayload::Descriptor { blob },
+                payload: ResponsePayload::Descriptor { blob, secret },
                 ..
-            } => Ok(blob),
+            } => {
+                // The descriptor must decrypt with the secret that the
+                // provider delivered inside the tunnel.
+                let secret = secret.ok_or_else(|| {
+                    Error::Protocol("the provider did not deliver the magnet secret".into())
+                })?;
+                let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
+                let plaintext = aead.open(&blob, b"descriptor")?;
+                let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+                if descriptor.chunk_count() == 0 {
+                    return Err(Error::Protocol("the descriptor is empty".into()));
+                }
+                Ok(blob)
+            }
             Message::Error { message, .. } => Err(Error::Protocol(message)),
             _ => Err(Error::Protocol("unexpected response".into())),
         }
@@ -220,7 +233,10 @@ impl RequestHandler for QaProvider {
                 let aead = Aead::new(magnet.descriptor_key());
                 let plaintext = serde_json::to_vec(&self.descriptor)?;
                 let blob = aead.seal(&plaintext, b"descriptor")?;
-                Ok(ResponsePayload::Descriptor { blob })
+                Ok(ResponsePayload::Descriptor {
+                    blob,
+                    secret: Some(magnet.secret),
+                })
             }
             other => Err(Error::Unsupported(format!(
                 "the QA provider does not handle {other:?}"
