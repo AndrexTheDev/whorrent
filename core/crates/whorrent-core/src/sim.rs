@@ -1,0 +1,523 @@
+//! Deterministic adversarial QA.
+//!
+//! Before a single real socket is opened, the whole system is exercised
+//! inside the deterministic simulator.  The four scenarios below are the
+//! machine checkable version of the attack table of the architecture
+//! document:
+//!
+//! | scenario | attack | invariant |
+//! |---|---|---|
+//! | `sybil_eclipse` | 30 % of the nodes drop every packet | a descriptor resolves over at least one disjoint, honest path |
+//! | `disk_forensics` | transfers that end in a crash and a torn write | no file of the store contains a plaintext name or chunk |
+//! | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a private route hop directly |
+//! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::Aead;
+use crate::error::{Error, Result};
+use crate::net::{Net, SimNetwork};
+use crate::node::{Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload};
+use crate::storage::BlindedStore;
+use crate::torrent::{Magnet, TorrentDescriptor};
+use crate::transport::{LatencyPolicy, NodeId, NodeInfo, PaddingPolicy};
+
+/// Result of a single adversarial scenario.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenarioResult {
+    /// Stable identifier of the scenario.
+    pub id: String,
+    /// Human readable title.
+    pub title: String,
+    /// Whether every invariant of the scenario held.
+    pub passed: bool,
+    /// One line summary.
+    pub summary: String,
+    /// Detailed measurements.
+    pub metrics: serde_json::Value,
+}
+
+/// Report of the complete self test.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SelfTestReport {
+    /// Whether all scenarios passed.
+    pub passed: bool,
+    /// The scenarios.
+    pub scenarios: Vec<ScenarioResult>,
+}
+
+/// A small overlay used by the scenarios.
+struct TestOverlay {
+    network: SimNetwork,
+    nodes: Vec<Arc<Node>>,
+    directory: Arc<Node>,
+    provider: Arc<Node>,
+    client: Arc<Node>,
+    stop: Arc<AtomicBool>,
+    provider_route: [u8; 32],
+    provider_node: NodeId,
+    descriptor_id: [u8; 16],
+    descriptor: TorrentDescriptor,
+}
+
+impl TestOverlay {
+    fn build(seed: [u8; 32], node_count: usize, config: NodeConfig) -> Result<TestOverlay> {
+        let network = SimNetwork::new(seed);
+        let mut nodes: Vec<Arc<Node>> = Vec::new();
+        for index in 0..node_count {
+            let handle = network.create_node("127.0.0.1");
+            let addr = handle.my_addr();
+            let mut node_seed = seed;
+            node_seed[0] ^= index as u8;
+            nodes.push(Arc::new(Node::new(
+                Arc::new(handle) as Arc<dyn Net>,
+                addr,
+                config.clone(),
+                node_seed,
+            )?));
+        }
+        let directory = nodes[0].clone();
+        let provider = nodes[1].clone();
+        let client = nodes[nodes.len() - 1].clone();
+        for node in &nodes {
+            node.set_directory(directory.identity.info.clone());
+            for other in &nodes {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+        {
+            let mut table = directory.directory_nodes.lock().expect("nodes poisoned");
+            for node in &nodes {
+                table.insert(node.identity.node_id, node.identity.info.clone());
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            // The scenarios run single threaded: while a request is pending
+            // the pump drives the network of the sibling nodes.
+            let handles = nodes.clone();
+            let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                for node in &handles {
+                    node.poll_once();
+                }
+            });
+            for node in &nodes {
+                node.set_pump(pump.clone());
+            }
+        }
+
+        // The provider publishes a private route and serves a descriptor.
+        let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("Confidential Documentary", &payload, 16 * 1024);
+        let mut secret = [0u8; 20];
+        secret.copy_from_slice(&crate::crypto::sha3_256(b"qa")[..20]);
+        let mut descriptor_id = [0u8; 16];
+        descriptor_id.copy_from_slice(&crate::crypto::sha3_256(b"qa-descriptor")[..16]);
+        let route = provider.publish_private_route(config.private_hops)?;
+        provider.set_handler(Arc::new(QaProvider {
+            descriptor: descriptor.clone(),
+            descriptor_id,
+            secret,
+        }));
+
+        Ok(TestOverlay {
+            network,
+            nodes,
+            directory,
+            provider,
+            client,
+            stop,
+            provider_route: route.route_id,
+            provider_node: provider.identity.node_id,
+            descriptor_id,
+            descriptor,
+        })
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for node in &self.nodes {
+            node.stop();
+        }
+    }
+
+    /// Fetch the descriptor of the QA content over a private route.
+    fn fetch_descriptor(&self, node: &Node, hops_override: Option<Vec<crate::transport::RouteHop>>) -> Result<Vec<u8>> {
+        let private = node.fetch_private_route(self.provider_route)?;
+        let compiled = node.build_compiled_route(&private);
+        let hops = hops_override.unwrap_or_else(|| compiled.hops());
+        let response = node.request(
+            &hops,
+            RequestPayload::Descriptor {
+                descriptor_id: self.descriptor_id,
+            },
+            Duration::from_secs(4),
+        )?;
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Descriptor { blob },
+                ..
+            } => Ok(blob),
+            Message::Error { message, .. } => Err(Error::Protocol(message)),
+            _ => Err(Error::Protocol("unexpected response".into())),
+        }
+    }
+}
+
+impl Drop for TestOverlay {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Provider used by the QA scenarios.
+struct QaProvider {
+    descriptor: TorrentDescriptor,
+    descriptor_id: [u8; 16],
+    secret: [u8; 20],
+}
+
+impl RequestHandler for QaProvider {
+    fn handle(
+        &self,
+        _node: &Node,
+        _session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                if *descriptor_id != self.descriptor_id {
+                    return Err(Error::NotFound("unknown descriptor".into()));
+                }
+                let magnet = Magnet::new([0u8; 32], self.secret, None);
+                let aead = Aead::new(magnet.descriptor_key());
+                let plaintext = serde_json::to_vec(&self.descriptor)?;
+                let blob = aead.seal(&plaintext, b"descriptor")?;
+                Ok(ResponsePayload::Descriptor { blob })
+            }
+            other => Err(Error::Unsupported(format!(
+                "the QA provider does not handle {other:?}"
+            ))),
+        }
+    }
+}
+
+fn qa_config(padded: bool) -> NodeConfig {
+    NodeConfig {
+        padding: if padded {
+            PaddingPolicy::Fixed(crate::transport::DEFAULT_FRAME_SIZE)
+        } else {
+            PaddingPolicy::None
+        },
+        latency: LatencyPolicy::Immediate,
+        safety_hops: 2,
+        private_hops: 1,
+        request_timeout: Duration::from_secs(4),
+    }
+}
+
+/// Scenario 1: Sybil and eclipse resistance.
+pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([11u8; 32], 10, qa_config(true))?;
+    // 30 % of the nodes are sybil nodes that swallow every packet.
+    let mut malicious: HashSet<NodeId> = HashSet::new();
+    let mut index = 0usize;
+    for node in &overlay.nodes {
+        if index % 10 < 3 && node.identity.node_id != overlay.directory.identity.node_id {
+            overlay.network.set_endpoint(
+                &node.identity.info.addr,
+                crate::net::EndpointState {
+                    alive: false,
+                    ..Default::default()
+                },
+            );
+            malicious.insert(node.identity.node_id);
+        }
+        index += 1;
+    }
+
+    let mut attempts = 0usize;
+    let mut successes = 0usize;
+    let mut used_hops: HashSet<NodeId> = HashSet::new();
+    let mut honest_success = false;
+    // The client tries several *disjoint* candidate paths, exactly like the
+    // disjoint lookup paths of a hardened DHT.
+    for _ in 0..5 {
+        attempts += 1;
+        let private = overlay.client.fetch_private_route(overlay.provider_route)?;
+        let mut safety = Vec::new();
+        let mut rng = crate::crypto::SeededRng::from_seed([attempts as u8; 32]);
+        let candidates = overlay.client.routing_table();
+        let mut pool: Vec<NodeInfo> = candidates
+            .into_iter()
+            .filter(|info| !used_hops.contains(&info.node_id))
+            .filter(|info| info.node_id != overlay.directory.identity.node_id)
+            .collect();
+        rng.shuffle(&mut pool);
+        for info in pool.into_iter().take(2) {
+            used_hops.insert(info.node_id);
+            safety.push(crate::transport::RouteHop::from(&info));
+        }
+        let mut hops = safety;
+        hops.extend(private.hops.iter().cloned());
+        hops.push(crate::transport::RouteHop {
+            node_id: overlay.provider.identity.node_id,
+            public_key: overlay.provider.identity.keys.public(),
+            addr: overlay.provider.identity.info.addr.clone(),
+        });
+        match overlay.fetch_descriptor(&overlay.client, Some(hops.clone())) {
+            Ok(_) => {
+                successes += 1;
+                if !hops
+                    .iter()
+                    .any(|hop| malicious.contains(&hop.node_id))
+                {
+                    honest_success = true;
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
+    let passed = successes > 0 && honest_success;
+    Ok(ScenarioResult {
+        id: "sybil_eclipse".into(),
+        title: "Sybil and eclipse resistance".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the descriptor was resolved over {successes} of {attempts} disjoint paths, at least one of them contained only honest nodes"
+            )
+        } else {
+            format!(
+                "the descriptor could not be resolved over an honest path ({successes}/{attempts})"
+            )
+        },
+        metrics: serde_json::json!({
+            "malicious_nodes": malicious.len(),
+            "attempts": attempts,
+            "successful_paths": successes,
+            "honest_path_found": honest_success,
+        }),
+    })
+}
+
+/// Scenario 2: disk forensics audit.
+pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
+    let directory = std::env::temp_dir().join(format!("whorrent-qa-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let store = BlindedStore::open(&directory, [23u8; 32])?;
+    let key = crate::storage::storage_key(&[7u8; 20]);
+
+    let secret_title = "Whorrent Confidential Documentary 2026".to_string();
+    let mut payload = Vec::with_capacity(40 * 1024);
+    let mut block = crate::crypto::sha3_256(b"qa-payload");
+    while payload.len() < 40 * 1024 {
+        payload.extend_from_slice(&block);
+        block = crate::crypto::sha3_256(&block);
+    }
+    payload.truncate(40 * 1024);
+    let chunk_size = 8 * 1024usize;
+    let mut hashes = Vec::new();
+    let mut entries = Vec::new();
+    for (index, chunk) in payload.chunks(chunk_size).enumerate() {
+        let entry = store.put_chunk(&key, index as u64, chunk)?;
+        hashes.push(entry.hash);
+        entries.push(entry);
+    }
+
+    // Simulate a crash with a torn write: the last block file is truncated.
+    let torn = store.root().join(&entries.last().expect("chunks").block.path);
+    let data = std::fs::read(&torn)?;
+    std::fs::write(&torn, &data[..data.len() / 2])?;
+
+    let report = store.audit(&hashes, &[secret_title.clone()])?;
+    // The torn write must be detected by the integrity check.
+    let restored = store.get_chunk(entries.last().expect("chunks"))?;
+    let torn_detected = crate::crypto::sha3_256(&restored) != *hashes.last().expect("hashes");
+
+    let passed = report.clean && torn_detected;
+    let _ = std::fs::remove_dir_all(&directory);
+    Ok(ScenarioResult {
+        id: "disk_forensics".into(),
+        title: "Disk forensics audit".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "{} files scanned, no plaintext chunk and no readable name on disk, the torn write was detected",
+                report.files_scanned
+            )
+        } else {
+            format!(
+                "the audit found {} plaintext leaks and {} name leaks",
+                report.plaintext_leaks, report.name_leaks
+            )
+        },
+        metrics: serde_json::json!({
+            "files_scanned": report.files_scanned,
+            "plaintext_leaks": report.plaintext_leaks,
+            "name_leaks": report.name_leaks,
+            "min_entropy_bits_per_byte": report.min_entropy,
+            "torn_write_detected": torn_detected,
+        }),
+    })
+}
+
+/// Scenario 3: liveness ping leak.
+pub fn scenario_liveness_leak() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([31u8; 32], 8, qa_config(true))?;
+    overlay.network.clear_log();
+
+    let private = overlay
+        .client
+        .fetch_private_route(overlay.provider_route)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+    let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()))?;
+
+    let log = overlay.network.log();
+    let client_addr = overlay.client.identity.info.addr.clone();
+    let private_hop_addrs: Vec<_> = private
+        .hops
+        .iter()
+        .map(|hop| hop.addr.clone())
+        .collect();
+    let destination_addr = overlay.provider.identity.info.addr.clone();
+
+    let mut direct_to_private_hop = 0usize;
+    let mut direct_to_destination = 0usize;
+    for record in &log {
+        if record.from != client_addr {
+            continue;
+        }
+        if private_hop_addrs.contains(&record.to) {
+            direct_to_private_hop += 1;
+        }
+        if record.to == destination_addr {
+            direct_to_destination += 1;
+        }
+    }
+    // The client may only talk to the first hop of the safety route.
+    let safety_first_hop = compiled
+        .safety
+        .hops
+        .first()
+        .map(|hop| hop.addr.clone())
+        .unwrap_or_default();
+
+    let passed = direct_to_private_hop == 0 && direct_to_destination == 0;
+    Ok(ScenarioResult {
+        id: "liveness_leak".into(),
+        title: "Liveness ping leak".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the client contacted {} packets, none of them directly towards a private route hop or the destination",
+                log.iter().filter(|record| record.from == client_addr).count()
+            )
+        } else {
+            format!(
+                "{direct_to_private_hop} direct packets to a private route hop and {direct_to_destination} to the destination"
+            )
+        },
+        metrics: serde_json::json!({
+            "packets_observed": log.len(),
+            "direct_packets_to_private_hops": direct_to_private_hop,
+            "direct_packets_to_destination": direct_to_destination,
+            "safety_route_first_hop": safety_first_hop.to_string(),
+        }),
+    })
+}
+
+/// Scenario 4: padding and frame inspection.
+pub fn scenario_padding_frames() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([41u8; 32], 8, qa_config(true))?;
+    overlay.network.clear_log();
+
+    // Transfers of very different sizes.
+    let private = overlay
+        .client
+        .fetch_private_route(overlay.provider_route)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+    for _ in 0..3 {
+        let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()))?;
+    }
+
+    let mut sizes: Vec<usize> = Vec::new();
+    for node in &overlay.nodes {
+        for size in node.stats().emitted_frame_sizes {
+            sizes.push(size);
+        }
+    }
+    let distinct: HashSet<usize> = sizes.iter().copied().collect();
+    let packets: HashSet<usize> = overlay.network.log().iter().map(|record| record.size).collect();
+
+    let constant = distinct.len() == 1;
+    let expected = crate::transport::DEFAULT_FRAME_SIZE;
+    let passed = constant && distinct.contains(&expected);
+    Ok(ScenarioResult {
+        id: "padding_frames".into(),
+        title: "Padding and frame inspection".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "all {} tunnel frames have exactly {expected} bytes, {} distinct packet sizes on the wire",
+                sizes.len(),
+                packets.len()
+            )
+        } else {
+            format!(
+                "the tunnel produced {} distinct frame sizes: {:?}",
+                distinct.len(),
+                distinct
+            )
+        },
+        metrics: serde_json::json!({
+            "frames_inspected": sizes.len(),
+            "distinct_frame_sizes": distinct.len(),
+            "expected_frame_size": expected,
+            "distinct_packet_sizes": packets.len(),
+        }),
+    })
+}
+
+/// Run every adversarial scenario.
+pub fn run_self_test() -> SelfTestReport {
+    let mut scenarios = Vec::new();
+    for scenario in [
+        scenario_sybil_eclipse,
+        scenario_disk_forensics,
+        scenario_liveness_leak,
+        scenario_padding_frames,
+    ] {
+        let result = match scenario() {
+            Ok(result) => result,
+            Err(error) => ScenarioResult {
+                id: "unknown".into(),
+                title: "unknown".into(),
+                passed: false,
+                summary: format!("the scenario failed: {error}"),
+                metrics: serde_json::json!({}),
+            },
+        };
+        scenarios.push(result);
+    }
+    let passed = scenarios.iter().all(|scenario| scenario.passed);
+    SelfTestReport { passed, scenarios }
+}
+
+/// Helper for the CLI: the number of scenarios.
+pub fn scenario_count() -> usize {
+    4
+}
+
+/// Guard against unused imports in release builds.
+#[allow(dead_code)]
+fn _unused(_: &Mutex<u8>) {}

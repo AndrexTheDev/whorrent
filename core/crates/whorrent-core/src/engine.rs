@@ -1,0 +1,1009 @@
+//! The engine ties the four layers together.
+//!
+//! * layer 1 - [`crate::discovery`] resolves a keyword into a content id
+//!   without telling the index operator what was searched,
+//! * layer 2 - [`crate::node`] delivers the descriptor and the chunks over a
+//!   compiled private route,
+//! * layer 3 - [`crate::storage`] keeps every received byte XOR blinded,
+//! * layer 4 - the transport pads all frames and adds mid latency jitter.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::Aead;
+use crate::discovery::{
+    DiscoveryClient, DiscoveryMode, IndexSlot, InProcessShard, KeywordDirectory, PirBackend,
+    SearchHit, ShardDb,
+};
+use crate::error::{Error, Result};
+use crate::net::{Net, SimNetwork};
+use crate::node::{Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload};
+use crate::storage::{BlindedStore, ChunkEntry, ForensicsReport, StoreStats, StoredTorrent};
+use crate::torrent::{Magnet, TorrentDescriptor, DEFAULT_CHUNK_SIZE};
+use crate::transport::{CompiledRoute, LatencyPolicy, NodeId, NodeInfo, PaddingPolicy, PrivateRoute};
+
+/// Privacy level of the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyLevel {
+    /// Fast: no padding, no jitter, one hop.
+    Standard,
+    /// Balanced: padding, jitter and three hops.
+    Balanced,
+    /// Paranoid: padding, jitter and five hops.
+    Paranoid,
+}
+
+impl PrivacyLevel {
+    /// Parse a level from its textual representation.
+    pub fn parse(text: &str) -> PrivacyLevel {
+        match text.trim().to_lowercase().as_str() {
+            "standard" => PrivacyLevel::Standard,
+            "paranoid" => PrivacyLevel::Paranoid,
+            _ => PrivacyLevel::Balanced,
+        }
+    }
+
+    /// Textual representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PrivacyLevel::Standard => "standard",
+            PrivacyLevel::Balanced => "balanced",
+            PrivacyLevel::Paranoid => "paranoid",
+        }
+    }
+
+    /// Number of safety hops.
+    pub fn safety_hops(&self) -> usize {
+        match self {
+            PrivacyLevel::Standard => 1,
+            PrivacyLevel::Balanced => 2,
+            PrivacyLevel::Paranoid => 3,
+        }
+    }
+
+    /// Number of private hops.
+    pub fn private_hops(&self) -> usize {
+        match self {
+            PrivacyLevel::Standard => 1,
+            PrivacyLevel::Balanced => 1,
+            PrivacyLevel::Paranoid => 2,
+        }
+    }
+
+    /// Whether frames are padded.
+    pub fn padding(&self) -> bool {
+        !matches!(self, PrivacyLevel::Standard)
+    }
+
+    /// Whether mid latency shaping is active.
+    pub fn mid_latency(&self) -> bool {
+        !matches!(self, PrivacyLevel::Standard)
+    }
+}
+
+/// Configuration of the engine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineConfig {
+    /// Directory of the blinded store.
+    pub data_dir: String,
+    /// Privacy level.
+    pub privacy: PrivacyLevel,
+    /// Frame size used for padding.
+    pub frame_size: usize,
+    /// Messages per second of the mid latency shaping.
+    pub jitter_rate: f64,
+    /// Discovery mode.
+    pub discovery_mode: DiscoveryMode,
+    /// Number of index shards (at least two for the split PIR).
+    pub index_shards: usize,
+    /// Seed of the deterministic generator.
+    pub seed: u64,
+    /// Whether the in process overlay (directory + seeder) is started.
+    pub overlay: bool,
+    /// Number of nodes in the overlay.
+    pub overlay_nodes: usize,
+    /// Whether the engine runs its own background workers.
+    ///
+    /// The browser build of the core (`wasm32-unknown-unknown`) cannot spawn
+    /// threads, there the caller drives the engine with [`Engine::tick`].
+    pub background_threads: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            data_dir: "whorrent-data".to_string(),
+            privacy: PrivacyLevel::Balanced,
+            frame_size: crate::transport::DEFAULT_FRAME_SIZE,
+            jitter_rate: 6.0,
+            discovery_mode: DiscoveryMode::SplitPir,
+            index_shards: 2,
+            seed: 0xC0FFEE,
+            overlay: true,
+            overlay_nodes: 6,
+            background_threads: true,
+        }
+    }
+}
+
+/// State of a torrent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentStateKind {
+    /// Metadata is being fetched.
+    Resolving,
+    /// Chunks are being transferred.
+    Downloading,
+    /// All chunks are available.
+    Seeding,
+    /// The transfer was paused by the user.
+    Paused,
+    /// The transfer failed.
+    Failed,
+}
+
+/// A torrent known to the engine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TorrentStatus {
+    /// Stable identifier.
+    pub id: String,
+    /// Magnet link of the content.
+    pub magnet: String,
+    /// Display name (empty until the descriptor was fetched).
+    pub name: String,
+    /// Total size in bytes.
+    pub size: u64,
+    /// Number of chunks.
+    pub chunk_count: u64,
+    /// Number of chunks that are already stored.
+    pub completed: u64,
+    /// State of the transfer.
+    pub state: TorrentStateKind,
+    /// Last error message.
+    pub error: Option<String>,
+}
+
+/// Aggregated diagnostics of the running engine.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Diagnostics {
+    /// Privacy level.
+    pub privacy: String,
+    /// Number of hops of a compiled route.
+    pub hops: usize,
+    /// Padded frame size in bytes (0 when padding is disabled).
+    pub frame_size: usize,
+    /// Whether mid latency shaping is active.
+    pub mid_latency: bool,
+    /// Discovery mode.
+    pub discovery_mode: String,
+    /// Number of index shards.
+    pub index_shards: usize,
+    /// Number of indexed keywords.
+    pub indexed_keywords: usize,
+    /// Size of the local routing table.
+    pub routing_table: usize,
+    /// Packets sent by this node.
+    pub packets_sent: u64,
+    /// Packets relayed by this node.
+    pub packets_relayed: u64,
+    /// Packets delivered to the application.
+    pub packets_delivered: u64,
+    /// Statistics of the blinded store.
+    pub store: StoreStats,
+    /// Result of the last forensic audit.
+    pub audit: ForensicsReport,
+}
+
+/// Content that this node serves to other peers.
+#[derive(Clone)]
+pub struct ProviderContent {
+    /// Magnet of the content.
+    pub magnet: Magnet,
+    /// Descriptor of the content.
+    pub descriptor: TorrentDescriptor,
+    /// The plaintext payload (only present on a seeding node).
+    pub data: Vec<u8>,
+}
+
+/// Internal state of a torrent.
+struct TorrentEntry {
+    status: TorrentStatus,
+    magnet: Magnet,
+    storage_key: [u8; 32],
+    descriptor: Option<TorrentDescriptor>,
+    completed: BTreeSet<u64>,
+    chunks: Vec<ChunkEntry>,
+    route: Option<CompiledRoute>,
+}
+
+/// The engine.
+pub struct Engine {
+    /// Configuration.
+    pub config: EngineConfig,
+    /// The private routing node of this client.
+    pub node: Arc<Node>,
+    /// Discovery client.
+    pub discovery: Arc<DiscoveryClient>,
+    /// The blinded store.
+    pub store: Arc<BlindedStore>,
+    /// Content served by this node.
+    provider: Mutex<Option<ProviderContent>>,
+    /// Known torrents.
+    torrents: Mutex<Vec<TorrentEntry>>,
+    /// Cache of search results (content id -> slot).
+    search_cache: Mutex<HashMap<[u8; 32], IndexSlot>>,
+    /// The nodes of the overlay (used by [`Engine::tick`]).
+    overlay_nodes: Vec<Arc<Node>>,
+    /// Stop flag.
+    stop: Arc<AtomicBool>,
+}
+
+impl Engine {
+    /// Create an engine with the in process overlay (directory, seeder and the
+    /// client itself).
+    pub fn new(config: EngineConfig) -> Result<Arc<Engine>> {
+        let mut seed_bytes = [0u8; 32];
+        seed_bytes[..8].copy_from_slice(&config.seed.to_be_bytes());
+        let seed_bytes = crate::crypto::sha3_256(&seed_bytes);
+
+        let network = SimNetwork::new(seed_bytes);
+        let node_config = NodeConfig {
+            padding: if config.privacy.padding() {
+                PaddingPolicy::Fixed(config.frame_size)
+            } else {
+                PaddingPolicy::None
+            },
+            latency: if config.privacy.mid_latency() {
+                LatencyPolicy::MidLatency {
+                    rate: config.jitter_rate,
+                }
+            } else {
+                LatencyPolicy::Immediate
+            },
+            safety_hops: config.privacy.safety_hops(),
+            private_hops: config.privacy.private_hops(),
+            request_timeout: Duration::from_secs(8),
+        };
+
+        // The overlay: one directory, one seeder and a couple of relays.
+        let overlay_nodes = config.overlay_nodes.max(3);
+        let mut nodes: Vec<Arc<Node>> = Vec::new();
+        for index in 0..overlay_nodes {
+            let handle = network.create_node("127.0.0.1");
+            let addr = handle.my_addr();
+            let mut node_seed = seed_bytes;
+            node_seed[0] ^= index as u8;
+            let node = Arc::new(Node::new(
+                Arc::new(handle) as Arc<dyn Net>,
+                addr,
+                node_config.clone(),
+                node_seed,
+            )?);
+            nodes.push(node);
+        }
+        let directory = nodes[0].clone();
+        let provider = nodes[1].clone();
+        let client = nodes[nodes.len() - 1].clone();
+
+        // Everybody knows the directory and the other overlay nodes.
+        for node in &nodes {
+            node.set_directory(directory.identity.info.clone());
+            for other in &nodes {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+        {
+            let mut table = directory.directory_nodes.lock().expect("nodes poisoned");
+            for node in &nodes {
+                table.insert(node.identity.node_id, node.identity.info.clone());
+            }
+        }
+
+        // The stop flag is shared with the background workers.
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Without threads the caller drives the network with `tick`; the pump
+        // below makes the blocking requests work in that mode as well.
+        if !config.background_threads {
+            let handles: Vec<Arc<Node>> = nodes.clone();
+            let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                for node in &handles {
+                    node.poll_once();
+                }
+            });
+            for node in &nodes {
+                node.set_pump(pump.clone());
+            }
+        }
+
+        // The polling worker has to run before the first blocking request.
+        if config.background_threads {
+            let engine_flag = stop.clone();
+            let handles: Vec<Arc<Node>> = nodes.clone();
+            std::thread::spawn(move || {
+                let mut index = 0usize;
+                while !engine_flag.load(Ordering::Relaxed) {
+                    handles[index % handles.len()].poll_once();
+                    index += 1;
+                    if index % 32 == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+        }
+
+        // The seeder publishes its private route.
+        let provider_route = provider.publish_private_route(node_config.private_hops)?;
+        // The client refreshes its routing table from the directory.
+        client.refresh_routing_table()?;
+
+        // Index shards: two independent in process operators.
+        let (shards, catalogue) = build_demo_catalogue(
+            &seed_bytes,
+            config.index_shards.max(2),
+            provider.identity.node_id,
+            provider_route.route_id,
+        );
+        let backend: Vec<Arc<dyn PirBackend>> = shards
+            .into_iter()
+            .map(|shard| Arc::new(shard) as Arc<dyn PirBackend>)
+            .collect();
+        let discovery = Arc::new(DiscoveryClient::new(
+            config.discovery_mode,
+            backend,
+            seed_bytes,
+        )?);
+
+        let store = Arc::new(BlindedStore::open(
+            std::path::Path::new(&config.data_dir).join("store"),
+            seed_bytes,
+        )?);
+
+        let engine = Arc::new(Engine {
+            config,
+            node: client,
+            discovery,
+            store,
+            provider: Mutex::new(None),
+            torrents: Mutex::new(Vec::new()),
+            search_cache: Mutex::new(HashMap::new()),
+            overlay_nodes: nodes.clone(),
+            stop,
+        });
+
+        // The seeder serves the demo catalogue.
+        if let Some(content) = catalogue {
+            *engine.provider.lock().expect("provider poisoned") = Some(content.clone());
+            provider.set_handler(Arc::new(SeederHandler {
+                content: Mutex::new(Some(content)),
+            }));
+        }
+
+        // The client answers requests as well (it is a normal node).
+        client.set_handler(Arc::new(EngineHandler {
+            engine: engine.clone(),
+        }));
+
+        // The transfer worker requests the missing chunks.
+        {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                while !engine.stop.load(Ordering::Relaxed) {
+                    engine.pump_transfers();
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+        }
+        Ok(engine)
+    }
+
+    /// Stop all background workers.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.node.stop();
+    }
+
+    /// Drive the engine manually.
+    ///
+    /// The browser build has no threads, there the caller pumps the engine
+    /// from its event loop.  Returns `true` when something happened.
+    pub fn tick(&self) -> bool {
+        let mut progressed = false;
+        for node in &self.overlay_nodes {
+            progressed |= node.poll_once();
+        }
+        self.pump_transfers();
+        progressed
+    }
+
+    /// Search the index for a keyword.
+    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let keyword = crate::discovery::normalise_keyword(query);
+        if keyword.is_empty() {
+            return Err(Error::InvalidArgument("empty search query".into()));
+        }
+        let mut hits = Vec::new();
+        let slot = match self.discovery.resolve_keyword(&keyword) {
+            Ok(slot) => slot,
+            Err(Error::NotFound(_)) => return Ok(hits),
+            Err(error) => return Err(error),
+        };
+        self.search_cache
+            .lock()
+            .expect("cache poisoned")
+            .insert(slot.magnet, slot);
+        let magnet = Magnet {
+            info_hash: slot.magnet,
+            secret: [0u8; 20],
+            name: None,
+            seeds: Vec::new(),
+            provider_node: Some(slot.provider_node),
+            provider_route: Some(slot.provider_route),
+            descriptor_id: Some(slot.descriptor_id),
+        };
+        hits.push(SearchHit {
+            magnet: hex::encode(slot.magnet),
+            magnet_uri: magnet.to_uri(),
+            descriptor_id: hex::encode(slot.descriptor_id),
+            size: slot.size,
+            source: format!("{:?}", self.discovery.mode()).to_lowercase(),
+        });
+        Ok(hits)
+    }
+
+    /// Add a torrent by magnet link and start the transfer.
+    pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
+        let magnet = Magnet::parse(magnet_uri)?;
+        let storage_key = crate::storage::storage_key(&magnet.secret);
+        let id = hex::encode(&magnet.info_hash[..8]);
+
+        // Provider information: either carried by the magnet or looked up in
+        // the cache of the last search.
+        let (provider_node, provider_route, descriptor_id) = match magnet_provider(&magnet) {
+            Some(info) => info,
+            None => {
+                let slot = self
+                    .search_cache
+                    .lock()
+                    .expect("cache poisoned")
+                    .get(&magnet.info_hash)
+                    .copied();
+                match slot {
+                    Some(slot) => (
+                        Some(slot.provider_node),
+                        Some(slot.provider_route),
+                        Some(slot.descriptor_id),
+                    ),
+                    None => (None, None, None),
+                }
+            }
+        };
+
+        {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            if torrents.iter().any(|item| item.status.id == id) {
+                return Err(Error::InvalidArgument("torrent is already known".into()));
+            }
+            torrents.push(TorrentEntry {
+                status: TorrentStatus {
+                    id: id.clone(),
+                    magnet: magnet.to_uri(),
+                    name: magnet.name.clone().unwrap_or_default(),
+                    size: 0,
+                    chunk_count: 0,
+                    completed: 0,
+                    state: TorrentStateKind::Resolving,
+                    error: None,
+                },
+                magnet: magnet.clone(),
+                storage_key,
+                descriptor: None,
+                completed: BTreeSet::new(),
+                chunks: Vec::new(),
+                route: None,
+            });
+        }
+        // The provider information is stored inside the magnet of the entry.
+        {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                entry.magnet.provider_node = provider_node;
+                entry.magnet.provider_route = provider_route;
+                entry.magnet.descriptor_id = descriptor_id;
+            }
+        }
+        self.resolve_descriptor(&id)
+    }
+
+    /// Pause a running transfer.
+    pub fn pause(&self, id: &str) -> Result<TorrentStatus> {
+        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let entry = torrents
+            .iter_mut()
+            .find(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        entry.status.state = TorrentStateKind::Paused;
+        Ok(entry.status.clone())
+    }
+
+    /// Resume a paused transfer.
+    pub fn resume(&self, id: &str) -> Result<TorrentStatus> {
+        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let entry = torrents
+            .iter_mut()
+            .find(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        entry.status.state = if entry.descriptor.is_some() {
+            TorrentStateKind::Downloading
+        } else {
+            TorrentStateKind::Resolving
+        };
+        Ok(entry.status.clone())
+    }
+
+    /// Remove a torrent and wipe its blinded data.
+    pub fn cancel(&self, id: &str) -> Result<TorrentStatus> {
+        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let index = torrents
+            .iter()
+            .position(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        let entry = torrents.remove(index);
+        self.store.forget(&entry.storage_key)?;
+        Ok(entry.status)
+    }
+
+    /// All known torrents.
+    pub fn list_torrents(&self) -> Vec<TorrentStatus> {
+        self.torrents
+            .lock()
+            .expect("torrents poisoned")
+            .iter()
+            .map(|item| item.status.clone())
+            .collect()
+    }
+
+    /// Diagnostics of the running engine.
+    pub fn diagnostics(&self) -> Diagnostics {
+        let stats = self.node.stats();
+        let mut known_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            for entry in torrents.iter() {
+                if let Some(descriptor) = &entry.descriptor {
+                    names.push(descriptor.name.clone());
+                    for chunk in &descriptor.chunks {
+                        known_hashes.push(chunk.hash);
+                    }
+                }
+            }
+        }
+        let audit = self
+            .store
+            .audit(&known_hashes, &names)
+            .unwrap_or_else(|_| ForensicsReport {
+                clean: false,
+                files_scanned: 0,
+                plaintext_leaks: 0,
+                leaking_files: Vec::new(),
+                min_entropy: 0.0,
+                name_leaks: 0,
+                summary: "the audit could not be executed".into(),
+            });
+        Diagnostics {
+            privacy: self.config.privacy.as_str().to_string(),
+            hops: self.config.privacy.safety_hops() + self.config.privacy.private_hops() + 1,
+            frame_size: if self.config.privacy.padding() {
+                self.config.frame_size
+            } else {
+                0
+            },
+            mid_latency: self.config.privacy.mid_latency(),
+            discovery_mode: format!("{:?}", self.discovery.mode()).to_lowercase(),
+            index_shards: self.discovery.shard_count(),
+            indexed_keywords: self.discovery.keyword_count(),
+            routing_table: self.node.routing_table().len(),
+            packets_sent: stats.packets_sent,
+            packets_relayed: stats.packets_relayed,
+            packets_delivered: stats.packets_delivered,
+            store: self.store.stats().unwrap_or_default(),
+            audit,
+        }
+    }
+
+    /// Fetch the descriptor of a torrent and prepare the transfer.
+    fn resolve_descriptor(&self, id: &str) -> Result<TorrentStatus> {
+        let (magnet, provider_route, descriptor_id) = {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter()
+                .find(|item| item.status.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            (
+                entry.magnet.clone(),
+                entry.magnet.provider_route,
+                entry.magnet.descriptor_id,
+            )
+        };
+        let route_id = provider_route
+            .ok_or_else(|| Error::InvalidArgument("the magnet carries no provider route".into()))?;
+        let descriptor_id = descriptor_id
+            .ok_or_else(|| Error::InvalidArgument("the magnet carries no descriptor id".into()))?;
+
+        let private_route = self.node.fetch_private_route(route_id)?;
+        let compiled = self.node.build_compiled_route(&private_route);
+        let hops = compiled.hops();
+        let response = self.node.request(
+            &hops,
+            RequestPayload::Descriptor { descriptor_id },
+            self.node.config.request_timeout,
+        )?;
+        let blob = match response {
+            Message::Response {
+                payload: ResponsePayload::Descriptor { blob },
+                ..
+            } => blob,
+            Message::Error { message, .. } => {
+                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                    entry.status.state = TorrentStateKind::Failed;
+                    entry.status.error = Some(message.clone());
+                }
+                return Err(Error::Protocol(message));
+            }
+            _ => return Err(Error::Protocol("unexpected descriptor response".into())),
+        };
+
+        // The descriptor is encrypted with the magnet secret.
+        let aead = Aead::new(magnet.descriptor_key());
+        let plaintext = aead.open(&blob, b"descriptor")?;
+        let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+
+        {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            entry.descriptor = Some(descriptor.clone());
+            entry.status.name = descriptor.name.clone();
+            entry.status.size = descriptor.size;
+            entry.status.chunk_count = descriptor.chunk_count();
+            entry.status.state = TorrentStateKind::Downloading;
+            entry.route = Some(compiled);
+        }
+        self.list_torrents()
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))
+    }
+
+    /// Request the next missing chunks of every running transfer.
+    fn pump_transfers(&self) {
+        let candidates: Vec<(String, u64, u64, Option<CompiledRoute>)> = {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            torrents
+                .iter()
+                .filter(|item| item.status.state == TorrentStateKind::Downloading)
+                .map(|item| {
+                    let next = item
+                        .descriptor
+                        .as_ref()
+                        .map(|descriptor| {
+                            let mut index = 0u64;
+                            while index < descriptor.chunk_count()
+                                && item.completed.contains(&index)
+                            {
+                                index += 1;
+                            }
+                            index
+                        })
+                        .unwrap_or(0);
+                    (
+                        item.status.id.clone(),
+                        index,
+                        item.descriptor
+                            .as_ref()
+                            .map(|descriptor| descriptor.chunk_count())
+                            .unwrap_or(0),
+                        item.route.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (id, index, count, route) in candidates {
+            if index >= count {
+                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                    entry.status.state = TorrentStateKind::Seeding;
+                }
+                continue;
+            }
+            let route = match route {
+                Some(route) => route,
+                None => continue,
+            };
+            let hops = route.hops();
+            let response = self.node.request(
+                &hops,
+                RequestPayload::Chunk { index },
+                self.node.config.request_timeout,
+            );
+            let data = match response {
+                Ok(Message::Response {
+                    payload: ResponsePayload::Chunk { data, .. },
+                    ..
+                }) => data,
+                _ => continue,
+            };
+            self.store_chunk(&id, index, &data);
+        }
+    }
+
+    fn store_chunk(&self, id: &str, index: u64, data: &[u8]) {
+        let (storage_key, descriptor) = {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = match torrents.iter().find(|item| item.status.id == id) {
+                Some(entry) => entry,
+                None => return,
+            };
+            let descriptor = match &entry.descriptor {
+                Some(descriptor) => descriptor.clone(),
+                None => return,
+            };
+            (entry.storage_key, descriptor)
+        };
+        let chunk_entry = match self.store.put_chunk(&storage_key, index, data) {
+            Ok(entry) => entry,
+            Err(_) => return,
+        };
+        let stored = {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+                Some(entry) => entry,
+                None => return,
+            };
+            entry.completed.insert(index);
+            entry.status.completed = entry.completed.len() as u64;
+            if !entry.chunks.iter().any(|item| item.index == index) {
+                entry.chunks.push(chunk_entry);
+            }
+            StoredTorrent {
+                descriptor: descriptor.clone(),
+                chunks: entry.chunks.clone(),
+            }
+        };
+        let _ = self.store.store_descriptor(&storage_key, &stored);
+    }
+
+    /// Reconstruct a finished torrent into a file.
+    ///
+    /// This is the single documented place where cleartext is written to disk.
+    pub fn export(&self, id: &str, target: &std::path::Path) -> Result<u64> {
+        let (storage_key, descriptor, completed) = {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter()
+                .find(|item| item.status.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            let descriptor = entry
+                .descriptor
+                .clone()
+                .ok_or_else(|| Error::NotFound("the descriptor was not fetched yet".into()))?;
+            (entry.storage_key, descriptor, entry.completed.clone())
+        };
+        if (completed.len() as u64) < descriptor.chunk_count() {
+            return Err(Error::InvalidArgument("the transfer is not complete".into()));
+        }
+        let stored = self.store.load_descriptor(&storage_key)?;
+        let mut output = Vec::with_capacity(descriptor.size as usize);
+        for chunk in &descriptor.chunks {
+            let entry = stored
+                .chunks
+                .iter()
+                .find(|item| item.index == chunk.index)
+                .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
+            let mut data = self.store.get_chunk(entry)?;
+            let digest = crate::crypto::sha3_256(&data);
+            if digest != chunk.hash {
+                return Err(Error::Crypto("chunk integrity check failed".into()));
+            }
+            data.truncate(chunk.len as usize);
+            output.extend_from_slice(&data);
+        }
+        std::fs::write(target, &output)?;
+        Ok(output.len() as u64)
+    }
+}
+
+/// Provider information carried by a magnet link.
+fn magnet_provider(
+    magnet: &Magnet,
+) -> Option<(Option<NodeId>, Option<[u8; 32]>, Option<[u8; 16]>)> {
+    if magnet.provider_node.is_none() && magnet.provider_route.is_none() {
+        return None;
+    }
+    Some((
+        magnet.provider_node,
+        magnet.provider_route,
+        magnet.descriptor_id,
+    ))
+}
+
+/// Build the demo catalogue and the matching index shards.
+fn build_demo_catalogue(
+    seed: &[u8; 32],
+    shard_count: usize,
+    provider_node: NodeId,
+    provider_route: [u8; 32],
+) -> (Vec<InProcessShard>, Option<ProviderContent>) {
+    let titles = [
+        ("ubuntu-24.04-desktop.iso", "Ubuntu 24.04 LTS Desktop Image"),
+        ("debian-12-netinst.iso", "Debian 12 Netboot Installer"),
+        ("whorrent-demo-archive.bin", "Whorrent Demonstration Archive"),
+        ("fedora-40-workstation.iso", "Fedora 40 Workstation Image"),
+        ("arch-linux-latest.iso", "Arch Linux Latest Installation Image"),
+    ];
+    let mut slots = Vec::new();
+    let mut keyword_map: HashMap<String, u32> = HashMap::new();
+    let mut content = None;
+    for (index, (file_name, title)) in titles.iter().enumerate() {
+        let mut payload = Vec::with_capacity(96 * 1024);
+        let mut block = crate::crypto::sha3_256(&[seed.as_slice(), file_name.as_bytes()].concat());
+        while payload.len() < 96 * 1024 {
+            payload.extend_from_slice(&block);
+            block = crate::crypto::sha3_256(&block);
+        }
+        payload.truncate(96 * 1024);
+        let descriptor = TorrentDescriptor::from_bytes(title, &payload, DEFAULT_CHUNK_SIZE);
+        let mut secret = [0u8; 20];
+        secret.copy_from_slice(&crate::crypto::sha3_256(file_name.as_bytes())[..20]);
+        let mut descriptor_id = [0u8; 16];
+        descriptor_id.copy_from_slice(&crate::crypto::sha3_256(file_name.as_bytes())[..16]);
+        let mut magnet = Magnet::new(descriptor.info_hash, secret, Some(title.to_string()));
+        magnet.provider_node = Some(provider_node);
+        magnet.provider_route = Some(provider_route);
+        magnet.descriptor_id = Some(descriptor_id);
+        slots.push(IndexSlot::new(
+            magnet.info_hash,
+            descriptor_id,
+            provider_node,
+            provider_route,
+            descriptor.size,
+            0,
+        ));
+        keyword_map.insert(crate::discovery::normalise_keyword(title), index as u32);
+        for token in title.split_whitespace() {
+            keyword_map
+                .entry(crate::discovery::normalise_keyword(token))
+                .or_insert(index as u32);
+        }
+        keyword_map.insert(crate::discovery::normalise_keyword(file_name), index as u32);
+        if index == 2 {
+            content = Some(ProviderContent {
+                magnet,
+                descriptor,
+                data: payload,
+            });
+        }
+    }
+    let db = Arc::new(ShardDb::build(slots, &keyword_map));
+    let shards = (0..shard_count.max(2))
+        .map(|_| InProcessShard::new(db.clone()))
+        .collect();
+    (shards, content)
+}
+
+/// Handler that answers chunk and descriptor requests of the seeder.
+struct SeederHandler {
+    content: Mutex<Option<ProviderContent>>,
+}
+
+impl RequestHandler for SeederHandler {
+    fn handle(
+        &self,
+        _node: &Node,
+        _session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        let content = self.content.lock().expect("content poisoned");
+        let content = content
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
+        match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                let expected = content
+                    .magnet
+                    .descriptor_id
+                    .ok_or_else(|| Error::NotFound("the magnet has no descriptor id".into()))?;
+                if expected != *descriptor_id {
+                    return Err(Error::NotFound("unknown descriptor".into()));
+                }
+                let aead = Aead::new(content.magnet.descriptor_key());
+                let plaintext = serde_json::to_vec(&content.descriptor)?;
+                let blob = aead.seal(&plaintext, b"descriptor")?;
+                Ok(ResponsePayload::Descriptor { blob })
+            }
+            RequestPayload::Chunk { index } => {
+                let chunk_size = content.descriptor.chunk_size as usize;
+                let start = (*index as usize) * chunk_size;
+                if start >= content.data.len() {
+                    return Err(Error::NotFound("chunk index out of range".into()));
+                }
+                let end = (start + chunk_size).min(content.data.len());
+                Ok(ResponsePayload::Chunk {
+                    index: *index,
+                    data: content.data[start..end].to_vec(),
+                })
+            }
+            other => Err(Error::Unsupported(format!(
+                "the seeder does not handle {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Handler of the client node.
+struct EngineHandler {
+    engine: Arc<Engine>,
+}
+
+impl RequestHandler for EngineHandler {
+    fn handle(
+        &self,
+        _node: &Node,
+        _session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                let provider = self.engine.provider.lock().expect("provider poisoned");
+                let content = provider
+                    .as_ref()
+                    .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
+                let expected = content
+                    .magnet
+                    .descriptor_id
+                    .ok_or_else(|| Error::NotFound("the magnet has no descriptor id".into()))?;
+                if expected != *descriptor_id {
+                    return Err(Error::NotFound("unknown descriptor".into()));
+                }
+                let aead = Aead::new(content.magnet.descriptor_key());
+                let plaintext = serde_json::to_vec(&content.descriptor)?;
+                let blob = aead.seal(&plaintext, b"descriptor")?;
+                Ok(ResponsePayload::Descriptor { blob })
+            }
+            other => Err(Error::Unsupported(format!(
+                "the client does not handle {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Helper used by the UI: the keyword directory of the index.
+pub fn keyword_directory(engine: &Engine) -> KeywordDirectory {
+    let raw = engine.discovery.keyword_directory().unwrap_or_default();
+    KeywordDirectory::parse(&raw).unwrap_or_default()
+}
+
+/// Helper for the QA console: the private route of the local node.
+pub fn local_private_route(engine: &Engine) -> Option<PrivateRoute> {
+    engine.node.private_route()
+}
+
+/// Helper for the QA console: the compiled route of the local node.
+pub fn local_compiled_route(engine: &Engine) -> Option<CompiledRoute> {
+    let private = engine.node.private_route()?;
+    Some(engine.node.build_compiled_route(&private))
+}
+
+/// Helper for the QA console: the node info of the local node.
+pub fn local_node_info(engine: &Engine) -> NodeInfo {
+    engine.node.identity.info.clone()
+}

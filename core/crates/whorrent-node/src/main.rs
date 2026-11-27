@@ -1,0 +1,294 @@
+//! Command line front end of the Whorrent core.
+//!
+//! ```text
+//! whorrent-node demo                 run the full loopback demonstration
+//! whorrent-node selftest             run the four adversarial QA scenarios
+//! whorrent-node search <query>       query a split PIR index (two shards)
+//! whorrent-node index --port 9000    run an index shard
+//! whorrent-node info                 print version information
+//! ```
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use whorrent_core::discovery::{
+    DiscoveryClient, DiscoveryMode, IndexSlot, PirBackend, ShardDb,
+};
+use whorrent_core::engine::{Engine, EngineConfig, PrivacyLevel};
+use whorrent_core::sim;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
+    let result = match command.as_str() {
+        "demo" => demo(),
+        "selftest" => selftest(),
+        "search" => search(&args[1..]),
+        "index" => index_server(&args[1..]),
+        "info" => {
+            println!("whorrent-node {}", whorrent_core::VERSION);
+            println!("layers:");
+            println!("  1. zero knowledge discovery plane (split PIR over two shards)");
+            println!("  2. embedded private transport plane (safety + private routes)");
+            println!("  3. plausible deniability storage plane (XOR blinding)");
+            println!("  4. adaptive mid latency mode (frame padding + jitter)");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown command '{other}' (try demo, selftest, search, index, info)"
+        )),
+    };
+    if let Err(error) = result {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Run the loopback demonstration: search, download, audit.
+fn demo() -> Result<(), String> {
+    let data_dir = std::env::temp_dir().join("whorrent-demo");
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let config = EngineConfig {
+        data_dir: data_dir.to_string_lossy().to_string(),
+        privacy: PrivacyLevel::Balanced,
+        background_threads: true,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::new(config).map_err(|error| error.to_string())?;
+    println!("== whorrent demo ==");
+    println!("node id      : {}", engine.node.identity.node_id);
+    println!(
+        "private route: {} hops",
+        engine
+            .node
+            .private_route()
+            .map(|route| route.hops.len())
+            .unwrap_or(0)
+    );
+
+    println!("\n-- blind search (the index never learns the keyword) --");
+    for query in ["ubuntu", "debian", "whorrent"] {
+        match engine.search(query) {
+            Ok(hits) => {
+                for hit in hits {
+                    println!(
+                        "  '{query}' -> {} ({} bytes) via {}",
+                        &hit.magnet[..16],
+                        hit.size,
+                        hit.source
+                    );
+                }
+            }
+            Err(error) => println!("  '{query}' -> {error}"),
+        }
+    }
+
+    println!("\n-- transfer over a compiled private route --");
+    let hits = engine
+        .search("whorrent")
+        .map_err(|error| error.to_string())?;
+    if let Some(hit) = hits.first() {
+        let status = engine
+            .add_torrent(&hit.magnet_uri)
+            .map_err(|error| error.to_string())?;
+        println!("  added {} ({} bytes)", status.name, status.size);
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let torrents = engine.list_torrents();
+            if let Some(current) = torrents.first() {
+                if current.state == whorrent_core::engine::TorrentStateKind::Seeding {
+                    break;
+                }
+            }
+        }
+        for torrent in engine.list_torrents() {
+            println!(
+                "  {} -> {}/{} chunks ({:?})",
+                torrent.name, torrent.completed, torrent.chunk_count, torrent.state
+            );
+        }
+    }
+
+    println!("\n-- forensic audit of the blinded store --");
+    let diagnostics = engine.diagnostics();
+    println!("  {}", diagnostics.audit.summary);
+    println!(
+        "  {} blinded blocks, {} pool blocks, {} bytes on disk",
+        diagnostics.store.blocks, diagnostics.store.pool_blocks, diagnostics.store.total_bytes
+    );
+    engine.shutdown();
+    Ok(())
+}
+
+/// Run the adversarial QA scenarios.
+fn selftest() -> Result<(), String> {
+    let report = sim::run_self_test();
+    println!("== adversarial self test ==");
+    for scenario in &report.scenarios {
+        println!(
+            "  [{}] {:<32} {}",
+            if scenario.passed { "PASS" } else { "FAIL" },
+            scenario.id,
+            scenario.summary
+        );
+    }
+    println!(
+        "\nresult: {}",
+        if report.passed {
+            "all invariants hold"
+        } else {
+            "at least one invariant was violated"
+        }
+    );
+    if report.passed {
+        Ok(())
+    } else {
+        Err("the self test failed".into())
+    }
+}
+
+/// Query a split PIR index.
+fn search(args: &[String]) -> Result<(), String> {
+    let mut shards: Vec<String> = Vec::new();
+    let mut query = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--shard" => {
+                index += 1;
+                shards.push(args.get(index).cloned().unwrap_or_default());
+            }
+            other => query = Some(other.to_string()),
+        }
+        index += 1;
+    }
+    if shards.len() < 2 {
+        return Err("the split PIR needs at least two shards (--shard host:port)".into());
+    }
+    let query = query.ok_or_else(|| "a search query is required".into())?;
+    let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
+        .iter()
+        .map(|address| {
+            std::sync::Arc::new(whorrent_core::discovery::TcpShard::new(address.clone()))
+                as std::sync::Arc<dyn PirBackend>
+        })
+        .collect();
+    let client = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, [1u8; 32])
+        .map_err(|error| error.to_string())?;
+    match client.resolve_keyword(&query) {
+        Ok(slot) => {
+            println!("content id : {}", hex_encode(&slot.magnet));
+            println!("descriptor : {}", hex_encode(&slot.descriptor_id));
+            println!("size       : {} bytes", slot.size);
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Run an index shard that speaks the shard protocol over TCP.
+fn index_server(args: &[String]) -> Result<(), String> {
+    let mut port = 9000u16;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--port" {
+            index += 1;
+            port = args
+                .get(index)
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| "invalid port".to_string())?;
+        }
+        index += 1;
+    }
+    let db = demo_shard_db();
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    println!(
+        "index shard listening on 127.0.0.1:{port} with {} slots",
+        db.slot_count()
+    );
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let _ = handle_shard_client(stream, db);
+        });
+    }
+    Ok(())
+}
+
+fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> std::io::Result<()> {
+    let mut header = [0u8; 9];
+    stream.read_exact(&mut header)?;
+    if &header[0..4] != b"WPIR" {
+        return Ok(());
+    }
+    let opcode = header[4];
+    let len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload)?;
+    let body = match opcode {
+        0x01 => (db.slot_count() as u32).to_le_bytes().to_vec(),
+        0x02 => db.answer(&payload).unwrap_or_default(),
+        0x03 => db.keyword_directory(),
+        0x04 => {
+            let mut hash = [0u8; 16];
+            if payload.len() == 16 {
+                hash.copy_from_slice(&payload);
+            }
+            match db
+                .keywords
+                .binary_search_by(|entry| entry.0.cmp(&hash))
+            {
+                Ok(index) => db.slots[db.keywords[index].1 as usize].to_bytes().to_vec(),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let mut response = Vec::with_capacity(9 + body.len());
+    response.extend_from_slice(b"WPIR");
+    response.push(opcode);
+    response.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    response.extend_from_slice(&body);
+    stream.write_all(&response)?;
+    stream.flush()
+}
+
+fn demo_shard_db() -> std::sync::Arc<ShardDb> {
+    let entries = [
+        ("ubuntu-24.04-desktop.iso", "Ubuntu 24.04 LTS Desktop Image"),
+        ("debian-12-netinst.iso", "Debian 12 Netboot Installer"),
+        ("whorrent-demo-archive.bin", "Whorrent Demonstration Archive"),
+    ];
+    let mut slots: Vec<IndexSlot> = Vec::new();
+    let mut keywords: HashMap<String, u32> = HashMap::new();
+    for (index, (file_name, title)) in entries.iter().enumerate() {
+        let digest = whorrent_core::crypto::sha3_256(file_name.as_bytes());
+        let mut magnet = [0u8; 32];
+        magnet.copy_from_slice(&digest);
+        let mut descriptor_id = [0u8; 16];
+        descriptor_id.copy_from_slice(&digest[..16]);
+        slots.push(IndexSlot::new(
+            magnet,
+            descriptor_id,
+            whorrent_core::transport::NodeId::from_public_key(&[index as u8; 32]),
+            [index as u8; 32],
+            1024 * 1024 * (index as u64 + 1),
+            0,
+        ));
+        keywords.insert(title.to_lowercase(), index as u32);
+    }
+    std::sync::Arc::new(ShardDb::build(slots, &keywords))
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for byte in data {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}

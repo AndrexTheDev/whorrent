@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/whorrent-core",
+    "crates/whorrent-ffi",
+    "crates/whorrent-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AndrexTheDev/whorrent"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,784 @@
+//! The private routing node.
+//!
+//! This module implements the actual *Veilid style* routing behaviour:
+//!
+//! * a node publishes a **private route** (a chain of relays that ends in the
+//!   node itself) in the directory,
+//! * a sender allocates a **safety route** (a chain of random relays) and
+//!   combines both into a **compiled route**,
+//! * the payload is wrapped in an onion with one encrypted layer per hop,
+//! * every request carries the reply path, so the answer travels back through
+//!   relays and the receiver never learns the address of the sender.
+//!
+//! The node is deliberately transport agnostic: it only needs a [`Net`]
+//! implementation, which makes it usable with the deterministic simulator as
+//! well as with real UDP sockets.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{derive_key, fill_random, Aead, KeyPair, SeededRng};
+use crate::error::{Error, Result};
+use crate::net::Net;
+use crate::transport::{
+    wrap_onion, unwrap_onion, CompiledRoute, Frame, FrameKind, LatencyPolicy, Mux, NodeAddr,
+    NodeId, NodeInfo, PaddingPolicy, PrivateRoute, RouteHop, SafetyRoute, DEFAULT_FRAME_SIZE,
+};
+
+/// Channel used for control frames.
+pub const CONTROL_CHANNEL: u16 = 1;
+
+/// Request payloads exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RequestPayload {
+    /// Ask the directory for a published private route.
+    FetchRoute {
+        /// Route identifier.
+        route_id: [u8; 32],
+        /// Ephemeral public key of the requester.
+        ephemeral_pub: [u8; 32],
+    },
+    /// Publish a private route in the directory.
+    PublishRoute {
+        /// Route identifier.
+        route_id: [u8; 32],
+        /// Route blob, sealed to the directory.
+        blob: Vec<u8>,
+    },
+    /// Ask the directory for known nodes (bootstrap of the routing table).
+    NodeList,
+    /// Request an encrypted descriptor.
+    Descriptor {
+        /// Identifier of the descriptor.
+        descriptor_id: [u8; 16],
+    },
+    /// Request a single chunk.
+    Chunk {
+        /// Index of the chunk.
+        index: u64,
+    },
+    /// Ping used for liveness checks of the *directory* only (never towards a
+    /// private route hop, see the QA scenario "liveness ping leak").
+    DirectoryPing,
+}
+
+/// Response payloads exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ResponsePayload {
+    /// The requested private route.
+    Route {
+        /// Sealed route blob.
+        blob: Vec<u8>,
+    },
+    /// A list of known nodes.
+    Nodes {
+        /// Node descriptions.
+        nodes: Vec<NodeInfo>,
+    },
+    /// An encrypted descriptor blob.
+    Descriptor {
+        /// Ciphertext of the descriptor.
+        blob: Vec<u8>,
+    },
+    /// A chunk of the content.
+    Chunk {
+        /// Index of the chunk.
+        index: u64,
+        /// Chunk payload.
+        data: Vec<u8>,
+    },
+    /// Acknowledgement.
+    Ok,
+}
+
+/// A message exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Message {
+    /// A request including the reply path.
+    Request {
+        /// Ephemeral public key of the requester.
+        session_pub: [u8; 32],
+        /// Relays plus the final destination of the reply.
+        reply_path: Vec<NodeInfo>,
+        /// Correlation identifier.
+        request_id: u64,
+        /// The actual payload.
+        payload: RequestPayload,
+    },
+    /// A response to a request.
+    Response {
+        /// Correlation identifier.
+        request_id: u64,
+        /// The actual payload.
+        payload: ResponsePayload,
+    },
+    /// An error response.
+    Error {
+        /// Correlation identifier.
+        request_id: u64,
+        /// Human readable reason.
+        message: String,
+    },
+}
+
+/// Handler that answers the requests of a node.
+pub trait RequestHandler: Send + Sync {
+    /// Produce a response for the given payload.
+    fn handle(
+        &self,
+        node: &Node,
+        session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload>;
+}
+
+/// Statistics of a node.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NodeStats {
+    /// Packets sent by this node.
+    pub packets_sent: u64,
+    /// Packets received by this node.
+    pub packets_received: u64,
+    /// Packets that were relayed for other nodes.
+    pub packets_relayed: u64,
+    /// Packets that were delivered to the local application.
+    pub packets_delivered: u64,
+    /// Sizes of the frames this node emitted (used by the padding invariant).
+    pub emitted_frame_sizes: Vec<usize>,
+}
+
+/// Configuration of a node.
+#[derive(Clone, Debug)]
+pub struct NodeConfig {
+    /// Padding policy of the tunnel.
+    pub padding: PaddingPolicy,
+    /// Latency policy of the tunnel.
+    pub latency: LatencyPolicy,
+    /// Number of safety hops.
+    pub safety_hops: usize,
+    /// Number of private hops the receiver publishes.
+    pub private_hops: usize,
+    /// Timeout for requests.
+    pub request_timeout: Duration,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        NodeConfig {
+            padding: PaddingPolicy::Fixed(DEFAULT_FRAME_SIZE),
+            latency: LatencyPolicy::Immediate,
+            safety_hops: 1,
+            private_hops: 1,
+            request_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The identity of a node.
+#[derive(Clone)]
+pub struct NodeIdentity {
+    /// Key pair of the node.
+    pub keys: KeyPair,
+    /// Node identifier.
+    pub node_id: NodeId,
+    /// Public description of the node.
+    pub info: NodeInfo,
+}
+
+/// A node of the private routing network.
+pub struct Node {
+    /// Identity of the node.
+    pub identity: NodeIdentity,
+    /// The transport.
+    pub net: Arc<dyn Net>,
+    /// Configuration.
+    pub config: NodeConfig,
+    /// Known nodes.
+    routing: Mutex<Vec<NodeInfo>>,
+    /// The directory node (if this node knows one).
+    directory: Mutex<Option<NodeInfo>>,
+    /// Published routes of this node.
+    private_route: Mutex<Option<PrivateRoute>>,
+    /// Pending requests.
+    pending: Mutex<HashMap<u64, Sender<Message>>>,
+    /// Session keys of outgoing requests.
+    sessions: Mutex<HashMap<u64, [u8; 32]>>,
+    /// Directory role: published route blobs.
+    directory_routes: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    /// Directory role: known nodes.
+    directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
+    /// Application handler.
+    handler: Mutex<Option<Arc<dyn RequestHandler>>>,
+    /// Random source.
+    rng: Mutex<SeededRng>,
+    /// Multiplexer state.
+    mux: Mutex<Mux>,
+    /// Statistics.
+    stats: Mutex<NodeStats>,
+    /// Stop flag of the background loop.
+    stop: AtomicBool,
+    /// Next request id.
+    next_request: Mutex<u64>,
+    /// Optional callback that drives the network while a request is pending.
+    ///
+    /// On a platform with threads a background worker polls the network; the
+    /// browser build (`wasm32-unknown-unknown`) has no threads, there the
+    /// caller installs a pump that polls the sibling nodes instead.
+    pump: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Node {
+    /// Create a node.
+    pub fn new(net: Arc<dyn Net>, addr: NodeAddr, config: NodeConfig, seed: [u8; 32]) -> Result<Self> {
+        let keys = KeyPair::generate()?;
+        let node_id = NodeId::from_public_key(&keys.public());
+        let info = NodeInfo {
+            node_id,
+            public_key: keys.public(),
+            addr,
+        };
+        Ok(Node {
+            identity: NodeIdentity { keys, node_id, info },
+            net,
+            config,
+            routing: Mutex::new(Vec::new()),
+            directory: Mutex::new(None),
+            private_route: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            directory_routes: Mutex::new(HashMap::new()),
+            directory_nodes: Mutex::new(HashMap::new()),
+            handler: Mutex::new(None),
+            rng: Mutex::new(SeededRng::from_seed(seed)),
+            mux: Mutex::new(Mux::new()),
+            stats: Mutex::new(NodeStats::default()),
+            stop: AtomicBool::new(false),
+            next_request: Mutex::new(1),
+            pump: Mutex::new(None),
+        })
+    }
+
+    /// Install a callback that is invoked while a request is pending.
+    ///
+    /// The callback has to make progress on the network (for example by
+    /// polling the sibling nodes), otherwise the request would time out.
+    pub fn set_pump(&self, pump: Arc<dyn Fn() + Send + Sync>) {
+        *self.pump.lock().expect("pump poisoned") = Some(pump);
+    }
+
+    /// Install the application handler.
+    pub fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
+        *self.handler.lock().expect("handler poisoned") = Some(handler);
+    }
+
+    /// Set the directory node.
+    pub fn set_directory(&self, directory: NodeInfo) {
+        *self.directory.lock().expect("directory poisoned") = Some(directory);
+        self.add_node(directory);
+    }
+
+    /// The directory node, if known.
+    pub fn directory(&self) -> Option<NodeInfo> {
+        self.directory.lock().expect("directory poisoned").clone()
+    }
+
+    /// Remember a node in the routing table.
+    pub fn add_node(&self, info: NodeInfo) {
+        let mut routing = self.routing.lock().expect("routing poisoned");
+        if routing.iter().any(|entry| entry.node_id == info.node_id) {
+            return;
+        }
+        routing.push(info);
+    }
+
+    /// Known nodes.
+    pub fn routing_table(&self) -> Vec<NodeInfo> {
+        self.routing.lock().expect("routing poisoned").clone()
+    }
+
+    /// Statistics of this node.
+    pub fn stats(&self) -> NodeStats {
+        self.stats.lock().expect("stats poisoned").clone()
+    }
+
+    /// Our published private route.
+    pub fn private_route(&self) -> Option<PrivateRoute> {
+        self.private_route.lock().expect("route poisoned").clone()
+    }
+
+    fn pad_size(&self) -> Option<usize> {
+        match self.config.padding {
+            PaddingPolicy::None => None,
+            PaddingPolicy::Fixed(size) => Some(size),
+        }
+    }
+
+    fn allocate_request_id(&self) -> u64 {
+        let mut counter = self.next_request.lock().expect("counter poisoned");
+        let id = *counter;
+        *counter = counter.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Pick `count` random hops from the routing table.
+    fn random_hops(&self, count: usize, exclude: &[NodeId]) -> Vec<RouteHop> {
+        let routing = self.routing.lock().expect("routing poisoned").clone();
+        let mut candidates: Vec<NodeInfo> = routing
+            .into_iter()
+            .filter(|info| !exclude.contains(&info.node_id))
+            .collect();
+        let mut rng = self.rng.lock().expect("rng poisoned");
+        rng.shuffle(&mut candidates);
+        candidates
+            .into_iter()
+            .take(count)
+            .map(|info| RouteHop::from(&info))
+            .collect()
+    }
+
+    /// Build a reply path: `count` random relays ending in this node.
+    pub fn build_reply_path(&self, count: usize) -> Vec<NodeInfo> {
+        let mut path: Vec<NodeInfo> = self
+            .random_hops(count, &[])
+            .into_iter()
+            .map(|hop| NodeInfo {
+                node_id: hop.node_id,
+                public_key: hop.public_key,
+                addr: hop.addr,
+            })
+            .collect();
+        path.push(self.identity.info.clone());
+        path
+    }
+
+    /// Publish a private route for this node in the directory.
+    pub fn publish_private_route(&self, hops: usize) -> Result<PrivateRoute> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let mut selected = self.random_hops(hops, &[]);
+        let mut route_id = [0u8; 32];
+        fill_random(&mut route_id)?;
+        let route = PrivateRoute {
+            hops: selected.clone(),
+            route_id,
+            exit_public_key: self.identity.keys.public(),
+        };
+        // The blob is sealed to the directory, the directory can hand it out
+        // but cannot read the route itself.
+        let shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
+        let key = derive_key(&shared, b"whorrent-directory-v1");
+        let aead = Aead::new(key);
+        let plaintext = serde_json::to_vec(&route.hops)?;
+        let blob = aead.seal(&plaintext, b"route")?;
+
+        let request = RequestPayload::PublishRoute {
+            route_id,
+            blob: blob.clone(),
+        };
+        let hops = self.hops_to_node(&directory);
+        self.request(&hops, request, self.config.request_timeout)?;
+        *self.private_route.lock().expect("route poisoned") = Some(route.clone());
+        Ok(route)
+    }
+
+    /// Fetch a published private route from the directory.
+    pub fn fetch_private_route(&self, route_id: [u8; 32]) -> Result<PrivateRoute> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let mut ephemeral = [0u8; 32];
+        fill_random(&mut ephemeral)?;
+        let request = RequestPayload::FetchRoute {
+            route_id,
+            ephemeral_pub: ephemeral,
+        };
+        let hops = self.hops_to_node(&directory);
+        let response = self.request(&hops, request, self.config.request_timeout)?;
+        let blob = match response {
+            Message::Response {
+                payload: ResponsePayload::Route { blob },
+                ..
+            } => blob,
+            Message::Error { message, .. } => {
+                return Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            _ => return Err(Error::Protocol("unexpected directory response".into())),
+        };
+        // The directory re-sealed the blob to our ephemeral key.
+        let ephemeral_secret = KeyPair::from_secret(ephemeral);
+        let shared = ephemeral_secret.diffie_hellman(&directory.public_key)?;
+        let key = derive_key(&shared, b"whorrent-directory-v1");
+        let aead = Aead::new(key);
+        let plaintext = aead.open(&blob, b"route")?;
+        let hops: Vec<RouteHop> = serde_json::from_slice(&plaintext)?;
+        let exit_public_key = hops
+            .last()
+            .map(|hop| hop.public_key)
+            .unwrap_or([0u8; 32]);
+        Ok(PrivateRoute {
+            hops,
+            route_id,
+            exit_public_key,
+        })
+    }
+
+    /// Ask the directory for a list of known nodes.
+    pub fn refresh_routing_table(&self) -> Result<usize> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let hops = self.hops_to_node(&directory);
+        let response = self.request(
+            &hops,
+            RequestPayload::NodeList,
+            self.config.request_timeout,
+        )?;
+        let nodes = match response {
+            Message::Response {
+                payload: ResponsePayload::Nodes { nodes },
+                ..
+            } => nodes,
+            _ => return Err(Error::Protocol("unexpected node list response".into())),
+        };
+        let count = nodes.len();
+        for node in nodes {
+            self.add_node(node);
+        }
+        Ok(count)
+    }
+
+    fn hops_to_node(&self, info: &NodeInfo) -> Vec<RouteHop> {
+        vec![RouteHop::from(info)]
+    }
+
+    /// Build a compiled route towards a receiver.
+    ///
+    /// The safety route is chosen locally, the private route is the one the
+    /// receiver published.  Neither half knows the complete path.
+    pub fn build_compiled_route(&self, private_route: &PrivateRoute) -> CompiledRoute {
+        let safety_hops = self.random_hops(self.config.safety_hops, &[]);
+        CompiledRoute {
+            safety: SafetyRoute {
+                hops: safety_hops,
+            },
+            private: private_route.clone(),
+        }
+    }
+
+    /// Send a request and wait for the response.
+    pub fn request(
+        &self,
+        hops: &[RouteHop],
+        payload: RequestPayload,
+        timeout: Duration,
+    ) -> Result<Message> {
+        if hops.is_empty() {
+            return Err(Error::InvalidArgument("a request needs at least one hop".into()));
+        }
+        let request_id = self.allocate_request_id();
+        let ephemeral = KeyPair::generate()?;
+        let destination_public = hops.last().expect("non empty").public_key;
+        let shared = ephemeral.diffie_hellman(&destination_public)?;
+        let session_key = derive_key(&shared, b"whorrent-session-v1");
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .insert(request_id, session_key);
+
+        let reply_path = self.build_reply_path(self.config.private_hops);
+        let envelope = Message::Request {
+            session_pub: ephemeral.public(),
+            reply_path,
+            request_id,
+            payload,
+        };
+        let (tx, rx) = channel();
+        self.pending
+            .lock()
+            .expect("pending poisoned")
+            .insert(request_id, tx);
+        if let Err(error) = self.send_message(hops, &envelope) {
+            self.pending
+                .lock()
+                .expect("pending poisoned")
+                .remove(&request_id);
+            self.sessions
+                .lock()
+                .expect("sessions poisoned")
+                .remove(&request_id);
+            return Err(error);
+        }
+        let result = self.wait_for_response(&rx, timeout);
+        self.pending
+            .lock()
+            .expect("pending poisoned")
+            .remove(&request_id);
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .remove(&request_id);
+        result
+    }
+
+    fn wait_for_response(
+        &self,
+        rx: &Receiver<Message>,
+        timeout: Duration,
+    ) -> Result<Message> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(message) => return Ok(message),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::NotFound("the request channel was closed".into()))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let pump = self.pump.lock().expect("pump poisoned").clone();
+                    if let Some(pump) = pump {
+                        pump();
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::NotFound("the request timed out".into()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_message(&self, hops: &[RouteHop], message: &Message) -> Result<()> {
+        let payload = serde_json::to_vec(message)?;
+        let frame = Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload,
+        };
+        let padded = self.mux.lock().expect("mux poisoned").encode(
+            frame.channel,
+            frame.kind,
+            &frame.payload,
+            self.pad_size(),
+        )?;
+        let onion = wrap_onion(hops, &padded)?;
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.packets_sent += 1;
+            stats.emitted_frame_sizes.push(padded.len());
+        }
+        // The latency policy delays the emission of the packet.
+        let delay = crate::transport::latency_delay(
+            &self.config.latency,
+            &mut self.rng.lock().expect("rng poisoned"),
+        );
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        self.net.send(&hops[0].addr, &onion);
+        Ok(())
+    }
+
+    /// Process one inbound packet.  Returns `true` when a packet was handled.
+    pub fn poll_once(&self) -> bool {
+        let packet = self.net.poll(Duration::from_millis(1));
+        match packet {
+            Some((from, data)) => {
+                {
+                    let mut stats = self.stats.lock().expect("stats poisoned");
+                    stats.packets_received += 1;
+                }
+                let _ = self.handle_packet(&from, &data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run the node event loop until [`Node::stop`] is called.
+    pub fn run(&self) {
+        while !self.stop.load(Ordering::Relaxed) {
+            self.poll_once();
+        }
+    }
+
+    /// Stop the event loop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn handle_packet(&self, from: &NodeAddr, data: &[u8]) -> Result<()> {
+        let (next_addr, inner, is_final) =
+            match unwrap_onion(&self.identity.keys.secret_bytes(), self.identity.node_id, data) {
+                Ok((addr, payload)) => {
+                    // A layer that still contains another onion means that we
+                    // are a relay.
+                    let is_final = payload.len() < 4 || &payload[0..4] != crate::transport::ONION_MAGIC;
+                    (addr, payload, is_final)
+                }
+                Err(_) => return Ok(()),
+            };
+        if !is_final {
+            // Relay: forward the inner layer unchanged to the next hop.
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_relayed += 1;
+            }
+            self.net.send(&next_addr, &inner);
+            return Ok(());
+        }
+        // We are the destination: the payload is a frame.
+        let (frame, _consumed) = crate::transport::decode_frame(&inner)?;
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.packets_delivered += 1;
+        }
+        let _ = from;
+        self.handle_frame(&frame)
+    }
+
+    fn handle_frame(&self, frame: &Frame) -> Result<()> {
+        if frame.payload.len() >= 8 {
+            // Responses are prefixed with the cleartext request id so that the
+            // node can find the session key without decrypting first.
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&frame.payload[0..8]);
+            let request_id = u64::from_be_bytes(id_bytes);
+            let session = self
+                .sessions
+                .lock()
+                .expect("sessions poisoned")
+                .get(&request_id)
+                .copied();
+            if let Some(session_key) = session {
+                let aead = Aead::new(session_key);
+                let plaintext = aead.open(&frame.payload[8..], &request_id.to_be_bytes())?;
+                let message: Message = serde_json::from_slice(&plaintext)?;
+                let sender = self
+                    .pending
+                    .lock()
+                    .expect("pending poisoned")
+                    .remove(&request_id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(message);
+                    return Ok(());
+                }
+            }
+        }
+        let message: Message = serde_json::from_slice(&frame.payload)?;
+        match message {
+            Message::Request {
+                session_pub,
+                reply_path,
+                request_id,
+                payload,
+            } => {
+                let shared = self.identity.keys.diffie_hellman(&session_pub)?;
+                let session_key = derive_key(&shared, b"whorrent-session-v1");
+                let response = self.handle_request(&session_key, payload);
+                let reply = match response {
+                    Ok(payload) => Message::Response {
+                        request_id,
+                        payload,
+                    },
+                    Err(error) => Message::Error {
+                        request_id,
+                        message: error.to_string(),
+                    },
+                };
+                self.send_response(&reply_path, &reply, &session_key, request_id)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn handle_request(&self, session_key: &[u8; 32], payload: RequestPayload) -> Result<ResponsePayload> {
+        match &payload {
+            RequestPayload::PublishRoute { route_id, blob } => {
+                let mut routes = self.directory_routes.lock().expect("routes poisoned");
+                routes.insert(*route_id, blob.clone());
+                Ok(ResponsePayload::Ok)
+            }
+            RequestPayload::FetchRoute {
+                route_id,
+                ephemeral_pub,
+            } => {
+                let blob = {
+                    let routes = self.directory_routes.lock().expect("routes poisoned");
+                    routes
+                        .get(route_id)
+                        .cloned()
+                        .ok_or_else(|| Error::NotFound("unknown route id".into()))?
+                };
+                let directory = self
+                    .directory()
+                    .ok_or_else(|| Error::InvalidArgument("this node is not a directory".into()))?;
+                let shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
+                let key = derive_key(&shared, b"whorrent-directory-v1");
+                let aead = Aead::new(key);
+                let plaintext = aead.open(&blob, b"route")?;
+                let sealed = aead.seal(&plaintext, b"route")?;
+                Ok(ResponsePayload::Route { blob: sealed })
+            }
+            RequestPayload::NodeList => {
+                let nodes = {
+                    let table = self.directory_nodes.lock().expect("nodes poisoned");
+                    table.values().cloned().collect::<Vec<NodeInfo>>()
+                };
+                Ok(ResponsePayload::Nodes { nodes })
+            }
+            RequestPayload::DirectoryPing => Ok(ResponsePayload::Ok),
+            other => {
+                let handler = self.handler.lock().expect("handler poisoned").clone();
+                match handler {
+                    Some(handler) => handler.handle(self, session_key, other),
+                    None => Err(Error::Unsupported("no handler installed".into())),
+                }
+            }
+        }
+    }
+
+    fn send_response(
+        &self,
+        reply_path: &[NodeInfo],
+        message: &Message,
+        session_key: &[u8; 32],
+        request_id: u64,
+    ) -> Result<()> {
+        if reply_path.is_empty() {
+            return Err(Error::Protocol("reply path is empty".into()));
+        }
+        let plaintext = serde_json::to_vec(message)?;
+        let aead = Aead::new(*session_key);
+        let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
+        let mut payload = Vec::with_capacity(8 + sealed.len());
+        payload.extend_from_slice(&request_id.to_be_bytes());
+        payload.extend_from_slice(&sealed);
+        let padded = self.mux.lock().expect("mux poisoned").encode(
+            CONTROL_CHANNEL,
+            FrameKind::Control,
+            &payload,
+            self.pad_size(),
+        )?;
+        let hops: Vec<RouteHop> = reply_path
+            .iter()
+            .map(|info| RouteHop {
+                node_id: info.node_id,
+                public_key: info.public_key,
+                addr: info.addr.clone(),
+            })
+            .collect();
+        let onion = wrap_onion(&hops, &padded)?;
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.packets_sent += 1;
+            stats.emitted_frame_sizes.push(padded.len());
+        }
+        self.net.send(&hops[0].addr, &onion);
+        Ok(())
+    }
+}

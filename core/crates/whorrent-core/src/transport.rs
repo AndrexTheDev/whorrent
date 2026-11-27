@@ -1,0 +1,566 @@
+//! Layer 2 - embedded private transport plane.
+//!
+//! The transport implements the *dual sided private routing* model of Veilid:
+//!
+//! * a **safety route** is allocated by the sender and hides the sender,
+//! * a **private route** is published by the receiver and hides the receiver,
+//! * both are combined into a **compiled route** that is used for the actual
+//!   traffic.
+//!
+//! Every hop only ever learns its immediate successor.  The payload is
+//! protected by per hop key agreement (X25519) and per hop AEAD
+//! (ChaCha20-Poly1305), so a relay can neither read nor modify the traffic.
+//!
+//! On top of the compiled route runs a small multiplexer.  In *paranoid* mode
+//! every frame is padded to exactly the same size and filled with random
+//! bytes, which defeats traffic analysis based on packet sizes.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{derive_key, fill_random, sha3_512, Aead, KeyPair};
+use crate::error::{Error, Result};
+
+/// Length of a node id in bytes.
+pub const NODE_ID_LEN: usize = 32;
+/// Magic bytes of the onion envelope.
+pub const ONION_MAGIC: &[u8; 4] = b"WON1";
+/// Magic bytes of a multiplexed frame.
+pub const FRAME_MAGIC: &[u8; 2] = b"WF";
+/// Header size of a multiplexed frame.
+pub const FRAME_HEADER_LEN: usize = 8;
+/// Default padded frame size (10 KiB, comfortably below the 32 KiB payload
+/// limit of the underlying app-call channel).
+pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
+
+/// The stable identifier of a node: `SHA3-512(public key)` truncated to 32 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct NodeId(pub [u8; NODE_ID_LEN]);
+
+impl NodeId {
+    /// Derive the node id from an X25519 public key.
+    pub fn from_public_key(public_key: &[u8; 32]) -> Self {
+        let digest = sha3_512(public_key);
+        let mut id = [0u8; NODE_ID_LEN];
+        id.copy_from_slice(&digest[..NODE_ID_LEN]);
+        NodeId(id)
+    }
+
+    /// Raw bytes.
+    pub fn as_bytes(&self) -> &[u8; NODE_ID_LEN] {
+        &self.0
+    }
+
+    /// Hex representation.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_hex())
+    }
+}
+
+impl Serialize for NodeId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let raw = hex::decode(text).map_err(serde::de::Error::custom)?;
+        if raw.len() != NODE_ID_LEN {
+            return Err(serde::de::Error::custom("node id must be 32 bytes"));
+        }
+        let mut id = [0u8; NODE_ID_LEN];
+        id.copy_from_slice(&raw);
+        Ok(NodeId(id))
+    }
+}
+
+/// A network address of a node.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NodeAddr {
+    /// Host name or IP address.
+    pub host: String,
+    /// UDP port.
+    pub port: u16,
+}
+
+impl NodeAddr {
+    /// Create an address.
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        NodeAddr {
+            host: host.into(),
+            port,
+        }
+    }
+}
+
+impl fmt::Display for NodeAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+/// Public information about a node.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NodeInfo {
+    /// Node identifier.
+    pub node_id: NodeId,
+    /// X25519 public key.
+    pub public_key: [u8; 32],
+    /// Network address.
+    pub addr: NodeAddr,
+}
+
+/// A single hop of a route.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RouteHop {
+    /// Node identifier of the hop.
+    pub node_id: NodeId,
+    /// Public key of the hop (used to seal the onion layer).
+    pub public_key: [u8; 32],
+    /// Address of the hop.
+    pub addr: NodeAddr,
+}
+
+impl From<&NodeInfo> for RouteHop {
+    fn from(info: &NodeInfo) -> Self {
+        RouteHop {
+            node_id: info.node_id,
+            public_key: info.public_key,
+            addr: info.addr.clone(),
+        }
+    }
+}
+
+/// The sender allocated half of a compiled route.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SafetyRoute {
+    /// Hops chosen by the sender, the last one hands over to the private route.
+    pub hops: Vec<RouteHop>,
+}
+
+/// The receiver published half of a compiled route.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PrivateRoute {
+    /// Relays that forward the traffic to the receiver.
+    pub hops: Vec<RouteHop>,
+    /// Identifier under which the route is published in the directory.
+    pub route_id: [u8; 32],
+    /// Public key of the receiver (the exit of the private route).
+    pub exit_public_key: [u8; 32],
+}
+
+/// A safety route and a private route combined.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompiledRoute {
+    /// Sender side of the route.
+    pub safety: SafetyRoute,
+    /// Receiver side of the route.
+    pub private: PrivateRoute,
+}
+
+impl CompiledRoute {
+    /// Total number of hops (safety + private, the exit excluded).
+    pub fn hop_count(&self) -> usize {
+        self.safety.hops.len() + self.private.hops.len()
+    }
+
+    /// All hops in the order they are traversed.
+    pub fn hops(&self) -> Vec<RouteHop> {
+        let mut hops = self.safety.hops.clone();
+        hops.extend(self.private.hops.iter().cloned());
+        hops
+    }
+}
+
+/// Header of an onion layer (also used as associated data).
+///
+/// The header has a **constant size** so that every onion layer - and with it
+/// every packet on the wire - has exactly the same length in the paranoid
+/// mode.  This is what makes traffic analysis based on packet sizes useless.
+#[derive(Clone, Debug)]
+struct OnionHeader {
+    next_addr: NodeAddr,
+    next_node_id: NodeId,
+    ephemeral_public: [u8; 32],
+    salt: [u8; 16],
+}
+
+/// Maximum length of the host part of a next hop address.
+pub const ONION_HOST_LEN: usize = 64;
+/// Constant size of an onion header.
+pub const ONION_HEADER_LEN: usize = 1 + ONION_HOST_LEN + 2 + NODE_ID_LEN + 32 + 16;
+
+impl OnionHeader {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ONION_HEADER_LEN);
+        let host = self.next_addr.host.as_bytes();
+        out.push(host.len() as u8);
+        let mut padded = [0u8; ONION_HOST_LEN];
+        let copy = host.len().min(ONION_HOST_LEN);
+        padded[..copy].copy_from_slice(&host[..copy]);
+        out.extend_from_slice(&padded);
+        out.extend_from_slice(&self.next_addr.port.to_be_bytes());
+        out.extend_from_slice(&self.next_node_id.0);
+        out.extend_from_slice(&self.ephemeral_public);
+        out.extend_from_slice(&self.salt);
+        out
+    }
+
+    fn parse(raw: &[u8]) -> Result<(OnionHeader, &[u8])> {
+        if raw.len() < ONION_HEADER_LEN {
+            return Err(Error::Protocol("onion header too short".into()));
+        }
+        let host_len = raw[0] as usize;
+        if host_len > ONION_HOST_LEN {
+            return Err(Error::Protocol("onion host field is too long".into()));
+        }
+        let host = std::str::from_utf8(&raw[1..1 + host_len])
+            .map_err(|_| Error::Protocol("onion address is not utf-8".into()))?
+            .to_string();
+        let port = u16::from_be_bytes([raw[1 + ONION_HOST_LEN], raw[2 + ONION_HOST_LEN]]);
+        let mut next_node_id = [0u8; NODE_ID_LEN];
+        let base = 3 + ONION_HOST_LEN;
+        next_node_id.copy_from_slice(&raw[base..base + NODE_ID_LEN]);
+        let mut ephemeral_public = [0u8; 32];
+        ephemeral_public.copy_from_slice(&raw[base + NODE_ID_LEN..base + NODE_ID_LEN + 32]);
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&raw[base + NODE_ID_LEN + 32..base + NODE_ID_LEN + 48]);
+        let rest = &raw[base + NODE_ID_LEN + 48..];
+        Ok((
+            OnionHeader {
+                next_addr: NodeAddr::new(host, port),
+                next_node_id: NodeId(next_node_id),
+                ephemeral_public,
+                salt,
+            },
+            rest,
+        ))
+    }
+}
+
+/// Parse a `host:port` address.
+pub fn parse_addr(text: &str) -> Result<NodeAddr> {
+    let (host, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| Error::InvalidArgument(format!("malformed address '{text}'")))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| Error::InvalidArgument(format!("malformed port in '{text}'")))?;
+    Ok(NodeAddr::new(host, port))
+}
+
+/// Wrap a payload into an onion addressed to the given hops.
+///
+/// The hops are traversed in order; the last hop is the receiver itself.
+pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
+    if hops.is_empty() {
+        return Err(Error::InvalidArgument("an onion needs at least one hop".into()));
+    }
+    let mut current = payload.to_vec();
+    for index in (0..hops.len()).rev() {
+        let hop = &hops[index];
+        let ephemeral = KeyPair::generate()?;
+        let shared = ephemeral.diffie_hellman(&hop.public_key)?;
+        let mut label = b"whorrent-onion-v1".to_vec();
+        label.extend_from_slice(hop.node_id.as_bytes());
+        let key = derive_key(&shared, &label);
+        let aead = Aead::new(key);
+
+        let (next_addr, next_node_id) = if index + 1 < hops.len() {
+            (
+                hops[index + 1].addr.clone(),
+                hops[index + 1].node_id,
+            )
+        } else {
+            (hop.addr.clone(), hop.node_id)
+        };
+        let mut salt = [0u8; 16];
+        fill_random(&mut salt)?;
+        let header = OnionHeader {
+            next_addr,
+            next_node_id,
+            ephemeral_public: ephemeral.public(),
+            salt,
+        };
+        let aad = header.to_bytes();
+        let ciphertext = aead.seal(&current, &aad)?;
+        let mut layer = Vec::with_capacity(aad.len() + ciphertext.len() + 4);
+        layer.extend_from_slice(ONION_MAGIC);
+        layer.extend_from_slice(&aad);
+        layer.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+        layer.extend_from_slice(&ciphertext);
+        current = layer;
+    }
+    Ok(current)
+}
+
+/// Unwrap one onion layer with the local node key.
+///
+/// Returns the address of the next hop and the inner payload.
+pub fn unwrap_onion(secret: &[u8; 32], node_id: NodeId, layer: &[u8]) -> Result<(NodeAddr, Vec<u8>)> {
+    if layer.len() < 8 || &layer[0..4] != ONION_MAGIC {
+        return Err(Error::Protocol("not an onion layer".into()));
+    }
+    let (header, rest) = OnionHeader::parse(&layer[4..])?;
+    if rest.len() < 4 {
+        return Err(Error::Protocol("onion layer truncated".into()));
+    }
+    let cipher_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    if rest.len() < 4 + cipher_len {
+        return Err(Error::Protocol("onion ciphertext truncated".into()));
+    }
+    let ciphertext = &rest[4..4 + cipher_len];
+    let peer = KeyPair::from_secret(*secret);
+    let shared = peer.diffie_hellman(&header.ephemeral_public)?;
+    let mut label = b"whorrent-onion-v1".to_vec();
+    label.extend_from_slice(node_id.as_bytes());
+    let key = derive_key(&shared, &label);
+    let aead = Aead::new(key);
+    let plaintext = aead.open(ciphertext, &header.to_bytes())?;
+    Ok((header.next_addr, plaintext))
+}
+
+/// Kind of a multiplexed frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// Control frame (hello, acknowledgements, ...).
+    Control = 0,
+    /// Payload frame carrying application data.
+    Data = 1,
+}
+
+impl FrameKind {
+    fn from_u8(value: u8) -> Result<FrameKind> {
+        match value {
+            0 => Ok(FrameKind::Control),
+            1 => Ok(FrameKind::Data),
+            other => Err(Error::Protocol(format!("unknown frame kind {other}"))),
+        }
+    }
+}
+
+/// One multiplexed frame.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    /// Logical channel the frame belongs to.
+    pub channel: u16,
+    /// Frame kind.
+    pub kind: FrameKind,
+    /// Payload.
+    pub payload: Vec<u8>,
+}
+
+/// Encode a frame, optionally padding it to a fixed size.
+///
+/// Padding bytes are random, so a padded frame carries no length signal.
+pub fn encode_frame(frame: &Frame, pad_to: Option<usize>) -> Result<Vec<u8>> {
+    if frame.payload.len() > u16::MAX as usize {
+        return Err(Error::InvalidArgument("frame payload too large".into()));
+    }
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
+    out.extend_from_slice(FRAME_MAGIC);
+    out.extend_from_slice(&frame.channel.to_be_bytes());
+    out.push(frame.kind as u8);
+    out.push(0);
+    out.extend_from_slice(&(frame.payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&frame.payload);
+    if let Some(size) = pad_to {
+        if size < FRAME_HEADER_LEN + frame.payload.len() {
+            return Err(Error::InvalidArgument(
+                "padded frame size is smaller than the payload".into(),
+            ));
+        }
+        let mut padding = vec![0u8; size - FRAME_HEADER_LEN - frame.payload.len()];
+        fill_random(&mut padding)?;
+        out.extend_from_slice(&padding);
+    }
+    Ok(out)
+}
+
+/// Decode a frame and report how many bytes were consumed.
+pub fn decode_frame(buffer: &[u8]) -> Result<(Frame, usize)> {
+    if buffer.len() < FRAME_HEADER_LEN {
+        return Err(Error::Protocol("frame header truncated".into()));
+    }
+    if &buffer[0..2] != FRAME_MAGIC {
+        return Err(Error::Protocol("unknown frame magic".into()));
+    }
+    let channel = u16::from_be_bytes([buffer[2], buffer[3]]);
+    let kind = FrameKind::from_u8(buffer[4])?;
+    let payload_len = u16::from_be_bytes([buffer[6], buffer[7]]) as usize;
+    if buffer.len() < FRAME_HEADER_LEN + payload_len {
+        return Err(Error::Protocol("frame payload truncated".into()));
+    }
+    let payload = buffer[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload_len].to_vec();
+    Ok((
+        Frame {
+            channel,
+            kind,
+            payload,
+        },
+        FRAME_HEADER_LEN + payload_len,
+    ))
+}
+
+/// A very small multiplexer over a compiled route.
+#[derive(Debug, Default)]
+pub struct Mux {
+    channels: HashMap<u16, u64>,
+    next_channel: u16,
+}
+
+impl Mux {
+    /// Create an empty multiplexer.
+    pub fn new() -> Self {
+        Mux {
+            channels: HashMap::new(),
+            next_channel: 1,
+        }
+    }
+
+    /// Open a new logical channel.
+    pub fn open_channel(&mut self) -> u16 {
+        let id = self.next_channel;
+        self.next_channel = self.next_channel.wrapping_add(1).max(1);
+        self.channels.insert(id, 0);
+        id
+    }
+
+    /// Remember an inbound channel.
+    pub fn accept_channel(&mut self, id: u16) {
+        self.channels.entry(id).or_insert(0);
+    }
+
+    /// Number of known channels.
+    pub fn channel_count(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Encode an outbound frame.
+    pub fn encode(&self, channel: u16, kind: FrameKind, payload: &[u8], pad_to: Option<usize>) -> Result<Vec<u8>> {
+        encode_frame(
+            &Frame {
+                channel,
+                kind,
+                payload: payload.to_vec(),
+            },
+            pad_to,
+        )
+    }
+}
+
+/// Padding policy of the transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaddingPolicy {
+    /// Frames are sent with their natural size.
+    None,
+    /// Every frame is padded to the configured size.
+    Fixed(usize),
+}
+
+/// Latency shaping policy of the transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyPolicy {
+    /// Send immediately.
+    Immediate,
+    /// Add exponentially distributed delays (Poisson style).
+    MidLatency {
+        /// Messages per second.
+        rate: f64,
+    },
+}
+
+/// Compute the delay for the next outbound packet according to the policy.
+pub fn latency_delay(policy: &LatencyPolicy, rng: &mut crate::crypto::SeededRng) -> u64 {
+    match policy {
+        LatencyPolicy::Immediate => 0,
+        LatencyPolicy::MidLatency { rate } => {
+            let rate = if *rate <= 0.0 { 0.1 } else { *rate };
+            // Exponential distribution with mean 1/rate seconds.
+            let u: f64 = (rng.below(1_000_000) as f64 + 1.0) / 1_000_000.0;
+            let seconds = -((1.0 - u).ln()) / rate;
+            (seconds * 1000.0).min(250.0) as u64
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hop(secret: [u8; 32]) -> (RouteHop, [u8; 32]) {
+        let pair = KeyPair::from_secret(secret);
+        let info = NodeInfo {
+            node_id: NodeId::from_public_key(&pair.public()),
+            public_key: pair.public(),
+            addr: NodeAddr::new("127.0.0.1", 1234),
+        };
+        (RouteHop::from(&info), secret)
+    }
+
+    #[test]
+    fn onion_is_unwrappable_hop_by_hop() {
+        let (hop_a, secret_a) = hop([1u8; 32]);
+        let (hop_b, secret_b) = hop([2u8; 32]);
+        let payload = b"hello onion".to_vec();
+        let wrapped = wrap_onion(&[hop_a.clone(), hop_b.clone()], &payload).unwrap();
+
+        let (next_addr, layer) = unwrap_onion(&secret_a, hop_a.node_id, &wrapped).unwrap();
+        assert_eq!(next_addr, hop_b.addr);
+        let (_, inner) = unwrap_onion(&secret_b, hop_b.node_id, &layer).unwrap();
+        assert_eq!(inner, payload);
+    }
+
+    #[test]
+    fn onion_tampering_is_detected() {
+        let (hop_a, secret_a) = hop([3u8; 32]);
+        let mut wrapped = wrap_onion(&[hop_a.clone()], b"payload").unwrap();
+        let last = wrapped.len() - 1;
+        wrapped[last] ^= 0xff;
+        assert!(unwrap_onion(&secret_a, hop_a.node_id, &wrapped).is_err());
+    }
+
+    #[test]
+    fn padded_frames_have_a_constant_size() {
+        let frame = Frame {
+            channel: 1,
+            kind: FrameKind::Data,
+            payload: vec![7u8; 100],
+        };
+        let a = encode_frame(&frame, Some(DEFAULT_FRAME_SIZE)).unwrap();
+        let b = encode_frame(
+            &Frame {
+                channel: 1,
+                kind: FrameKind::Data,
+                payload: vec![9u8; 9000],
+            },
+            Some(DEFAULT_FRAME_SIZE),
+        )
+        .unwrap();
+        assert_eq!(a.len(), DEFAULT_FRAME_SIZE);
+        assert_eq!(b.len(), DEFAULT_FRAME_SIZE);
+        let (decoded, consumed) = decode_frame(&a).unwrap();
+        assert_eq!(decoded.payload.len(), 100);
+        assert_eq!(consumed, FRAME_HEADER_LEN + 100);
+    }
+
+    #[test]
+    fn node_id_is_derived_from_the_public_key() {
+        let pair = KeyPair::from_secret([9u8; 32]);
+        let id = NodeId::from_public_key(&pair.public());
+        assert_eq!(id, NodeId::from_public_key(&pair.public()));
+        assert_ne!(id, NodeId::from_public_key(&[0u8; 32]));
+    }
+}
