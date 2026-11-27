@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
 use crate::node::{Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload};
 use crate::storage::{BlindedStore, ChunkEntry, ForensicsReport, StoreStats, StoredTorrent};
-use crate::torrent::{Magnet, TorrentDescriptor, DEFAULT_CHUNK_SIZE};
+use crate::torrent::{Magnet, TorrentDescriptor};
 use crate::transport::{CompiledRoute, LatencyPolicy, NodeId, NodeInfo, PaddingPolicy, PrivateRoute};
 
 /// Privacy level of the client.
