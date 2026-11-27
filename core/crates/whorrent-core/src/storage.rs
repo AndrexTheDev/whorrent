@@ -24,11 +24,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{derive_key, fill_random, sha3_256, Aead, SeededRng};
+use crate::crypto::{derive_key, fill_random, sha3_256, Aead};
 use crate::error::{Error, Result};
 use crate::torrent::TorrentDescriptor;
 
@@ -108,7 +107,6 @@ pub struct ForensicsReport {
 /// The blinded store.
 pub struct BlindedStore {
     root: PathBuf,
-    rng: Mutex<SeededRng>,
 }
 
 impl BlindedStore {
@@ -118,10 +116,8 @@ impl BlindedStore {
         std::fs::create_dir_all(root.join("blocks"))?;
         std::fs::create_dir_all(root.join("pool"))?;
         std::fs::create_dir_all(root.join("meta"))?;
-        Ok(BlindedStore {
-            root,
-            rng: Mutex::new(SeededRng::from_seed(seed)),
-        })
+        let _ = seed;
+        Ok(BlindedStore { root })
     }
 
     /// Root directory of the store.

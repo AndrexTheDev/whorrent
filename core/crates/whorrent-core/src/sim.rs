@@ -60,9 +60,7 @@ struct TestOverlay {
     client: Arc<Node>,
     stop: Arc<AtomicBool>,
     provider_route: [u8; 32],
-    provider_node: NodeId,
     descriptor_id: [u8; 16],
-    descriptor: TorrentDescriptor,
 }
 
 impl TestOverlay {
@@ -126,7 +124,6 @@ impl TestOverlay {
             secret,
         }));
 
-        let provider_node = provider.identity.node_id;
         Ok(TestOverlay {
             network,
             nodes,
@@ -135,9 +132,7 @@ impl TestOverlay {
             client,
             stop,
             provider_route: route.route_id,
-            provider_node,
             descriptor_id,
-            descriptor,
         })
     }
 

@@ -166,7 +166,7 @@ fn search(args: &[String]) -> Result<(), String> {
     if shards.len() < 2 {
         return Err("the split PIR needs at least two shards (--shard host:port)".into());
     }
-    let query = query.ok_or_else(|| "a search query is required".into())?;
+    let query = query.ok_or_else(|| "a search query is required".to_string())?;
     let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
         .iter()
         .map(|address| {
