@@ -756,32 +756,35 @@ impl Engine {
                 }) => data,
                 _ => continue,
             };
-            self.store_chunk(&id, index, &data);
+            if let Err(error) = self.store_chunk(&id, index, &data) {
+                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                    entry.status.state = TorrentStateKind::Failed;
+                    entry.status.error = Some(error.to_string());
+                }
+            }
         }
     }
 
-    fn store_chunk(&self, id: &str, index: u64, data: &[u8]) {
+    fn store_chunk(&self, id: &str, index: u64, data: &[u8]) -> Result<()> {
         let (storage_key, descriptor) = {
             let torrents = self.torrents.lock().expect("torrents poisoned");
             let entry = match torrents.iter().find(|item| item.status.id == id) {
                 Some(entry) => entry,
-                None => return,
+                None => return Ok(()),
             };
             let descriptor = match &entry.descriptor {
                 Some(descriptor) => descriptor.clone(),
-                None => return,
+                None => return Ok(()),
             };
             (entry.storage_key, descriptor)
         };
-        let chunk_entry = match self.store.put_chunk(&storage_key, index, data) {
-            Ok(entry) => entry,
-            Err(_) => return,
-        };
+        let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
         let stored = {
             let mut torrents = self.torrents.lock().expect("torrents poisoned");
             let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
                 Some(entry) => entry,
-                None => return,
+                None => return Ok(()),
             };
             entry.completed.insert(index);
             entry.status.completed = entry.completed.len() as u64;
@@ -794,6 +797,7 @@ impl Engine {
             }
         };
         let _ = self.store.store_descriptor(&storage_key, &stored);
+        Ok(())
     }
 
     /// Reconstruct a finished torrent into a file.
@@ -875,7 +879,9 @@ fn build_demo_catalogue(
             block = crate::crypto::sha3_256(&block);
         }
         payload.truncate(96 * 1024);
-        let descriptor = TorrentDescriptor::from_bytes(title, &payload, DEFAULT_CHUNK_SIZE);
+        // The chunk size has to stay below the size of a mask block of the
+        // blinded store (64 KiB), otherwise a chunk could not be stored.
+        let descriptor = TorrentDescriptor::from_bytes(title, &payload, 32 * 1024);
         let mut secret = [0u8; 20];
         secret.copy_from_slice(&crate::crypto::sha3_256(file_name.as_bytes())[..20]);
         let mut descriptor_id = [0u8; 16];
