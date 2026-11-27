@@ -343,9 +343,13 @@ impl Node {
     }
 
     /// Build a reply path: `count` random relays ending in this node.
-    pub fn build_reply_path(&self, count: usize) -> Vec<NodeInfo> {
+    ///
+    /// The relays of the reply path must not be part of the forward path:
+    /// a node that sees both directions would learn the address of the
+    /// sender *and* the address of the receiver.
+    pub fn build_reply_path(&self, count: usize, exclude: &[NodeId]) -> Vec<NodeInfo> {
         let mut path: Vec<NodeInfo> = self
-            .random_hops(count, &[])
+            .random_hops(count, exclude)
             .into_iter()
             .map(|hop| NodeInfo {
                 node_id: hop.node_id,
@@ -430,6 +434,14 @@ impl Node {
         let aead = Aead::new(key);
         let plaintext = aead.open(&blob, b"route")?;
         let route: PrivateRoute = serde_json::from_slice(&plaintext)?;
+        // The receiver chooses the relays and may accidentally pick the
+        // sender.  Such a hop is removed when the compiled route is built,
+        // the sender must never relay its own traffic.
+        if route.exit.node_id == self.identity.node_id {
+            return Err(Error::Protocol(
+                "the published private route points at the requester".into(),
+            ));
+        }
         Ok(PrivateRoute { route_id, ..route })
     }
 
@@ -467,10 +479,36 @@ impl Node {
     /// The safety route is chosen locally, the private route is the one the
     /// receiver published.  Neither half knows the complete path.
     pub fn build_compiled_route(&self, private_route: &PrivateRoute) -> CompiledRoute {
-        let safety_hops = self.random_hops(
-            self.config.safety_hops,
-            &[self.identity.node_id, private_route.exit.node_id],
-        );
+        // The two halves of the compiled route are disjoint: a node of the
+        // private route must never learn the address of the sender.
+        let mut excluded = vec![self.identity.node_id, private_route.exit.node_id];
+        excluded.extend(private_route.hops.iter().map(|hop| hop.node_id));
+        let safety_hops = self.random_hops(self.config.safety_hops, &excluded);
+        self.build_compiled_route_with_safety(private_route, safety_hops)
+    }
+
+    /// Build a compiled route with an explicitly chosen safety route.
+    ///
+    /// The sender uses this variant to retry a request over a *different*
+    /// safety route when a relay of the previous attempt did not answer.
+    pub fn build_compiled_route_with_safety(
+        &self,
+        private_route: &PrivateRoute,
+        safety_hops: Vec<RouteHop>,
+    ) -> CompiledRoute {
+        // A safety hop must not be the receiver and must not be a relay of
+        // the private route.
+        let safety_hops: Vec<RouteHop> = safety_hops
+            .into_iter()
+            .filter(|hop| hop.node_id != private_route.exit.node_id)
+            .filter(|hop| {
+                !private_route
+                    .hops
+                    .iter()
+                    .any(|private| private.node_id == hop.node_id)
+            })
+            .filter(|hop| hop.node_id != self.identity.node_id)
+            .collect();
         // A published private route may contain this node (the publisher
         // picked it as a relay).  Using ourselves as a relay would expose the
         // sender, so such hops are dropped.
@@ -521,7 +559,10 @@ impl Node {
         let slice = timeout / attempts;
         let mut last_error = Error::NotFound("the request timed out".into());
         for attempt in 0..attempts {
-            let reply_path = self.build_reply_path(self.config.private_hops);
+            // A relay of the forward path must never be used for the reply
+            // path, it would learn both endpoints of the connection.
+            let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
+            let reply_path = self.build_reply_path(self.config.private_hops, &forward);
             let envelope = Message::Request {
                 session_pub: ephemeral.public(),
                 reply_path,

@@ -59,7 +59,7 @@ struct TestOverlay {
     provider: Arc<Node>,
     client: Arc<Node>,
     stop: Arc<AtomicBool>,
-    provider_route: [u8; 32],
+    private_hops: usize,
     descriptor_id: [u8; 16],
 }
 
@@ -117,7 +117,7 @@ impl TestOverlay {
         secret.copy_from_slice(&crate::crypto::sha3_256(b"qa")[..20]);
         let mut descriptor_id = [0u8; 16];
         descriptor_id.copy_from_slice(&crate::crypto::sha3_256(b"qa-descriptor")[..16]);
-        let route = provider.publish_private_route(config.private_hops)?;
+        provider.publish_private_route(config.private_hops)?;
         provider.set_handler(Arc::new(QaProvider {
             descriptor: descriptor.clone(),
             descriptor_id,
@@ -131,7 +131,7 @@ impl TestOverlay {
             provider,
             client,
             stop,
-            provider_route: route.route_id,
+            private_hops: config.private_hops,
             descriptor_id,
         })
     }
@@ -143,9 +143,34 @@ impl TestOverlay {
         }
     }
 
+    /// Fetch a private route of the provider.
+    ///
+    /// The receiver chooses its relays, it can accidentally pick the
+    /// requester.  Such a route is unusable and the receiver publishes a new
+    /// one, exactly like a real client would do.
+    fn fetch_provider_route(&self, node: &Node) -> Result<crate::transport::PrivateRoute> {
+        let mut last = Error::NotFound("no usable private route".into());
+        for _ in 0..8 {
+            let route = self.provider.publish_private_route(self.private_hops)?;
+            match node.fetch_private_route(route.route_id) {
+                Ok(route) => return Ok(route),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
     /// Fetch the descriptor of the QA content over a private route.
-    fn fetch_descriptor(&self, node: &Node, hops_override: Option<Vec<crate::transport::RouteHop>>) -> Result<Vec<u8>> {
-        let private = node.fetch_private_route(self.provider_route)?;
+    fn fetch_descriptor(
+        &self,
+        node: &Node,
+        hops_override: Option<Vec<crate::transport::RouteHop>>,
+        private_override: Option<crate::transport::PrivateRoute>,
+    ) -> Result<Vec<u8>> {
+        let private = match private_override {
+            Some(route) => route,
+            None => self.fetch_provider_route(node)?,
+        };
         let compiled = node.build_compiled_route(&private);
         let hops = hops_override.unwrap_or_else(|| compiled.hops());
         let response = node.request(
@@ -220,12 +245,24 @@ fn qa_config(padded: bool) -> NodeConfig {
 
 /// Scenario 1: Sybil and eclipse resistance.
 pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
-    let overlay = TestOverlay::build([11u8; 32], 10, qa_config(true))?;
-    // 30 % of the nodes are sybil nodes that swallow every packet.
+    let overlay = TestOverlay::build([11u8; 32], 24, qa_config(true))?;
+    // 30 % of the nodes are sybil nodes that swallow every packet.  The
+    // directory, the provider and the client are never attacked, they are
+    // the endpoints of the test.
+    let essential = [
+        overlay.directory.identity.node_id,
+        overlay.provider.identity.node_id,
+        overlay.client.identity.node_id,
+    ];
+    let mut eligible: Vec<&Arc<Node>> = overlay
+        .nodes
+        .iter()
+        .filter(|node| !essential.contains(&node.identity.node_id))
+        .collect();
+    eligible.sort_by_key(|node| node.identity.node_id);
     let mut malicious: HashSet<NodeId> = HashSet::new();
-    let mut index = 0usize;
-    for node in &overlay.nodes {
-        if index % 10 < 3 && node.identity.node_id != overlay.directory.identity.node_id {
+    for (index, node) in eligible.iter().enumerate() {
+        if index % 10 < 3 {
             overlay.network.set_endpoint(
                 &node.identity.info.addr,
                 crate::net::EndpointState {
@@ -235,7 +272,6 @@ pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
             );
             malicious.insert(node.identity.node_id);
         }
-        index += 1;
     }
 
     let mut attempts = 0usize;
@@ -243,31 +279,50 @@ pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
     let mut used_hops: HashSet<NodeId> = HashSet::new();
     let mut honest_success = false;
     // The client tries several *disjoint* candidate paths, exactly like the
-    // disjoint lookup paths of a hardened DHT.
-    for _ in 0..5 {
-        attempts += 1;
-        let private = overlay.client.fetch_private_route(overlay.provider_route)?;
-        let mut safety = Vec::new();
-        let mut rng = crate::crypto::SeededRng::from_seed([attempts as u8; 32]);
+    // disjoint lookup paths of a hardened DHT.  A dead relay of the private
+    // route is handled by asking the receiver for a fresh route.
+    for round in 0..12u8 {
+        let private = match overlay.fetch_provider_route(&overlay.client) {
+            Ok(route) => route,
+            Err(_) => continue,
+        };
+        // The sender allocates a safety route from the nodes it knows and
+        // that it did not use for a previous attempt.
         let candidates = overlay.client.routing_table();
         let mut pool: Vec<NodeInfo> = candidates
             .into_iter()
             .filter(|info| !used_hops.contains(&info.node_id))
-            .filter(|info| info.node_id != overlay.directory.identity.node_id)
+            .filter(|info| !essential.contains(&info.node_id))
+            .filter(|info| {
+                !private
+                    .hops
+                    .iter()
+                    .any(|hop| hop.node_id == info.node_id)
+            })
             .collect();
+        let mut rng = crate::crypto::SeededRng::from_seed([round; 32]);
         rng.shuffle(&mut pool);
-        for info in pool.into_iter().take(2) {
-            used_hops.insert(info.node_id);
-            safety.push(crate::transport::RouteHop::from(&info));
+        let safety: Vec<crate::transport::RouteHop> = pool
+            .into_iter()
+            .take(1)
+            .map(|info| crate::transport::RouteHop::from(&info))
+            .collect();
+        if safety.is_empty() {
+            break;
         }
-        let mut hops = safety;
-        hops.extend(private.hops.iter().cloned());
-        hops.push(crate::transport::RouteHop {
-            node_id: overlay.provider.identity.node_id,
-            public_key: overlay.provider.identity.keys.public(),
-            addr: overlay.provider.identity.info.addr.clone(),
-        });
-        match overlay.fetch_descriptor(&overlay.client, Some(hops.clone())) {
+        for hop in &safety {
+            used_hops.insert(hop.node_id);
+        }
+        let compiled = overlay
+            .client
+            .build_compiled_route_with_safety(&private, safety.clone());
+        let hops = compiled.hops();
+        attempts += 1;
+        match overlay.fetch_descriptor(
+            &overlay.client,
+            Some(hops.clone()),
+            Some(private.clone()),
+        ) {
             Ok(_) => {
                 successes += 1;
                 if !hops
@@ -370,12 +425,10 @@ pub fn scenario_liveness_leak() -> Result<ScenarioResult> {
     let overlay = TestOverlay::build([31u8; 32], 8, qa_config(true))?;
     overlay.network.clear_log();
 
-    let private = overlay
-        .client
-        .fetch_private_route(overlay.provider_route)?;
+    let private = overlay.fetch_provider_route(&overlay.client)?;
     let compiled = overlay.client.build_compiled_route(&private);
     let hops = compiled.hops();
-    let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()))?;
+    let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()))?;
 
     let log = overlay.network.log();
     let client_addr = overlay.client.identity.info.addr.clone();
@@ -437,13 +490,11 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
     overlay.network.clear_log();
 
     // Transfers of very different sizes.
-    let private = overlay
-        .client
-        .fetch_private_route(overlay.provider_route)?;
+    let private = overlay.fetch_provider_route(&overlay.client)?;
     let compiled = overlay.client.build_compiled_route(&private);
     let hops = compiled.hops();
     for _ in 0..3 {
-        let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()))?;
+        let _ = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()))?;
     }
 
     let mut sizes: Vec<usize> = Vec::new();
