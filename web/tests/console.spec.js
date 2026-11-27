@@ -90,8 +90,9 @@ test.describe('Whorrent core in the browser', () => {
                 torrents: window.__whorrentTorrents,
                 diagnostics: window.__whorrentDiagnostics,
             }));
+            const inner = String(error.message).replace(/\s+/g, ' ');
             throw new Error(
-                `the transfer did not finish: ${error.message} | state: ${lastState} | ` +
+                `the transfer did not finish: ${inner} | state: ${lastState} | ` +
                 `torrents: ${JSON.stringify(snapshot.torrents)} | ` +
                 `diagnostics: ${JSON.stringify(snapshot.diagnostics)} | ` +
                 `console: ${pageFailures.join(' | ')}`
