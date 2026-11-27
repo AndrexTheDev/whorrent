@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
 
 jobs:
@@ -38,11 +38,27 @@ jobs:
 
       - name: Build the workspace
         working-directory: core
-        run: cargo build --workspace --all-targets
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-targets 2>&1 | tee /tmp/build.log || {
+            echo "### cargo build failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/build.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
       - name: Run the unit and integration tests
         working-directory: core
-        run: cargo test --workspace -- --nocapture
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/test.log || {
+            echo "### cargo test failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/test.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
       - name: Clippy (advisory)
         working-directory: core
@@ -51,8 +67,24 @@ jobs:
 
       - name: Run the adversarial self test
         working-directory: core
-        run: cargo run -p whorrent-node -- selftest
+        run: |
+          set -o pipefail
+          cargo run -p whorrent-node -- selftest 2>&1 | tee /tmp/selftest.log || {
+            echo "### self test failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/selftest.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
       - name: Run the loopback demonstration
         working-directory: core
-        run: cargo run -p whorrent-node -- demo
+        run: |
+          set -o pipefail
+          cargo run -p whorrent-node -- demo 2>&1 | tee /tmp/demo.log || {
+            echo "### demo failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/demo.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
