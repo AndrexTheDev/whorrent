@@ -646,6 +646,29 @@ mod tests {
     }
 
     #[test]
+    fn large_messages_are_fragmented_and_reassembled() {
+        let mux = Mux::new();
+        let payload: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
+        let frames = mux
+            .encode_frames(7, FrameKind::Data, &payload, Some(DEFAULT_FRAME_SIZE))
+            .unwrap();
+        assert!(frames.len() > 1);
+        // Every fragment is padded to the very same size.
+        for frame in &frames {
+            assert_eq!(frame.len(), DEFAULT_FRAME_SIZE);
+        }
+        let mut receiver = Mux::new();
+        let mut complete = None;
+        for encoded in &frames {
+            let (frame, _) = decode_frame(encoded).unwrap();
+            if let Some(message) = receiver.accept(&frame).unwrap() {
+                complete = Some(message);
+            }
+        }
+        assert_eq!(complete.expect("the message was not reassembled"), payload);
+    }
+
+    #[test]
     fn padded_frames_have_a_constant_size() {
         let frame = Frame {
             channel: 1,
