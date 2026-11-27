@@ -260,7 +260,7 @@ impl UdpNet {
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         let local = socket.local_addr()?;
         let addr = NodeAddr::new(host, local.port());
-        let (tx, rx) = channel();
+        let (tx, rx) = channel::<(NodeAddr, Vec<u8>)>();
         let reader = socket.try_clone()?;
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; 65_535];
@@ -270,7 +270,7 @@ impl UdpNet {
                 }
             }
         });
-        let (out_tx, out_rx) = channel();
+        let (out_tx, out_rx) = channel::<(NodeAddr, Vec<u8>)>();
         let writer = socket.try_clone()?;
         std::thread::spawn(move || {
             while let Ok((to, data)) = out_rx.recv() {

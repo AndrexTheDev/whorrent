@@ -103,6 +103,15 @@ impl NodeAddr {
     }
 }
 
+impl Default for NodeAddr {
+    fn default() -> Self {
+        NodeAddr {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        }
+    }
+}
+
 impl fmt::Display for NodeAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.host, self.port)
@@ -470,7 +479,7 @@ pub enum PaddingPolicy {
 }
 
 /// Latency shaping policy of the transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LatencyPolicy {
     /// Send immediately.

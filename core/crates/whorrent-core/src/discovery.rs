@@ -408,7 +408,7 @@ pub struct DiscoveryClient {
     mode: DiscoveryMode,
     shards: Vec<Arc<dyn PirBackend>>,
     directory: KeywordDirectory,
-    rng: SeededRng,
+    rng: std::sync::Mutex<SeededRng>,
 }
 
 impl DiscoveryClient {
@@ -428,7 +428,7 @@ impl DiscoveryClient {
             mode,
             shards,
             directory,
-            rng: SeededRng::from_seed(seed),
+            rng: std::sync::Mutex::new(SeededRng::from_seed(seed)),
         })
     }
 
@@ -493,13 +493,14 @@ impl DiscoveryClient {
     fn resolve_slot_split(&self, slot_index: u32, count: usize) -> Result<IndexSlot> {
         // Pick two distinct shards at random for every query so that the
         // operator cannot correlate queries by shard selection.
-        let first = self.rng.below(self.shards.len());
-        let mut second = self.rng.below(self.shards.len());
+        let mut rng = self.rng.lock().expect("rng poisoned");
+        let first = rng.below(self.shards.len());
+        let mut second = rng.below(self.shards.len());
         if second == first {
             second = (first + 1) % self.shards.len();
         }
         let mut scalars_a = vec![0u8; count];
-        self.rng.fill_bytes(&mut scalars_a);
+        rng.fill_bytes(&mut scalars_a);
         let mut scalars_b = scalars_a.clone();
         scalars_b[slot_index as usize] ^= 0x01;
 

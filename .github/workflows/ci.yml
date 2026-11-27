@@ -42,9 +42,7 @@ jobs:
           set -o pipefail
           cargo build --workspace --all-targets --message-format=short 2>&1 | tee /tmp/build.log || {
             echo "::error title=cargo build failed::see the compiler diagnostics below"
-            grep -E 'error(\[E[0-9]+\])?:' /tmp/build.log | head -40 | while IFS= read -r line; do
-              echo "::error title=compiler::${line//'%'/%25}"
-            done
+            python3 ../scripts/emit-annotations.py /tmp/build.log compiler
             exit 1
           }
 
@@ -54,12 +52,7 @@ jobs:
           set -o pipefail
           cargo test --workspace 2>&1 | tee /tmp/test.log || {
             echo "::error title=cargo test failed::see the test output below"
-            grep -E '^(error|test .* FAILED|failures:)' /tmp/test.log | head -60 | while IFS= read -r line; do
-              echo "::error title=test::${line//'%'/%25}"
-            done
-            tail -40 /tmp/test.log | while IFS= read -r line; do
-              echo "::error title=output::${line//'%'/%25}"
-            done
+            python3 ../scripts/emit-annotations.py /tmp/test.log test
             exit 1
           }
 
@@ -74,9 +67,7 @@ jobs:
           set -o pipefail
           cargo run -p whorrent-node -- selftest 2>&1 | tee /tmp/selftest.log || {
             echo "::error title=self test failed::"
-            tail -40 /tmp/selftest.log | while IFS= read -r line; do
-              echo "::error title=output::${line//'%'/%25}"
-            done
+            python3 ../scripts/emit-annotations.py /tmp/selftest.log selftest
             exit 1
           }
 
@@ -86,8 +77,6 @@ jobs:
           set -o pipefail
           cargo run -p whorrent-node -- demo 2>&1 | tee /tmp/demo.log || {
             echo "::error title=demo failed::"
-            tail -40 /tmp/demo.log | while IFS= read -r line; do
-              echo "::error title=output::${line//'%'/%25}"
-            done
+            python3 ../scripts/emit-annotations.py /tmp/demo.log demo
             exit 1
           }
