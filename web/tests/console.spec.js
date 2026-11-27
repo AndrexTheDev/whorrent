@@ -75,27 +75,28 @@ test.describe('Whorrent core in the browser', () => {
         // overlay, so the chunks arrive within a few seconds.
         await expect(transfer).toContainText(/seeding|downloading|completed/, { timeout: 60000 });
         let lastState = '';
-        await expect
-            .poll(
-                async () => {
-                    lastState = await transfer.locator('p').first().innerText();
-                    return /seeding/.test(lastState);
-                },
-                {
-                    timeout: 90000,
-                    message: async () => {
-                        const torrents = await page.evaluate(() => window.__whorrentTorrents);
-                        const diagnostics = await page.evaluate(() => window.__whorrentDiagnostics);
-                        return (
-                            `state: ${lastState} | ` +
-                            `console: ${pageFailures.join(' | ')} | ` +
-                            `torrents: ${JSON.stringify(torrents)} | ` +
-                            `diagnostics: ${JSON.stringify(diagnostics)}`
-                        );
+        try {
+            await expect
+                .poll(
+                    async () => {
+                        lastState = await transfer.locator('p').first().innerText();
+                        return /seeding/.test(lastState);
                     },
-                }
-            )
-            .toBe(true);
+                    { timeout: 90000, message: () => `state: ${lastState}` }
+                )
+                .toBe(true);
+        } catch (error) {
+            const snapshot = await page.evaluate(() => ({
+                torrents: window.__whorrentTorrents,
+                diagnostics: window.__whorrentDiagnostics,
+            }));
+            throw new Error(
+                `the transfer did not finish: ${error.message} | state: ${lastState} | ` +
+                `torrents: ${JSON.stringify(snapshot.torrents)} | ` +
+                `diagnostics: ${JSON.stringify(snapshot.diagnostics)} | ` +
+                `console: ${pageFailures.join(' | ')}`
+            );
+        }
 
         await page.locator('.tab[data-tab="privacy"]').click();
         await expect(page.locator('#privacy-storage')).toContainText('Blinded blocks');
