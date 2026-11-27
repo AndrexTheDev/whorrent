@@ -3,6 +3,7 @@ package org.whorrent.app
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -54,6 +55,8 @@ class WhorrentRepository(context: Context) {
 
     private var handle: Long = -1L
 
+    private var refreshJob: Job? = null
+
     private val _torrents = MutableStateFlow<List<TorrentStatus>>(emptyList())
     val torrents: StateFlow<List<TorrentStatus>> = _torrents.asStateFlow()
 
@@ -84,7 +87,14 @@ class WhorrentRepository(context: Context) {
             put("overlay_nodes", 6)
             put("background_threads", true)
         }
-        val started = WhorrentNative.nativeStart(config.toString())
+        val started = try {
+            WhorrentNative.nativeStart(config.toString())
+        } catch (error: UnsatisfiedLinkError) {
+            _status.value = "the native core is missing"
+            _lastError.value =
+                "libwhorrent_ffi.so was not found, build the native core with cargo-ndk"
+            return@withContext false
+        }
         if (started <= 0L) {
             _status.value = "the engine could not be started"
             _lastError.value = "the native engine refused to start"
@@ -93,7 +103,8 @@ class WhorrentRepository(context: Context) {
         handle = started
         _status.value = "connected"
         refresh()
-        scope.launch {
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
             while (true) {
                 refresh()
                 delay(1000)
@@ -104,20 +115,36 @@ class WhorrentRepository(context: Context) {
 
     /** Stop the native engine. */
     fun stop() {
+        refreshJob?.cancel()
+        refreshJob = null
         if (handle > 0L) {
-            WhorrentNative.nativeStop(handle)
+            try {
+                WhorrentNative.nativeStop(handle)
+            } catch (error: UnsatisfiedLinkError) {
+                Log.w(TAG, "the native core could not be stopped: ${error.message}")
+            }
             handle = -1L
         }
     }
 
     /** The version of the native core. */
-    fun nativeVersion(): String = WhorrentNative.nativeVersion()
+    fun nativeVersion(): String = try {
+        WhorrentNative.nativeVersion()
+    } catch (error: UnsatisfiedLinkError) {
+        "unavailable"
+    }
 
     /** Run a blind search. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
         if (handle <= 0L) return@withContext emptyList()
         _status.value = "searching"
-        val raw = WhorrentNative.nativeSearch(handle, query)
+        val raw = try {
+            WhorrentNative.nativeSearch(handle, query)
+        } catch (error: UnsatisfiedLinkError) {
+            _status.value = "idle"
+            _lastError.value = "the native core is not available"
+            return@withContext emptyList()
+        }
         when (val parsed = Parsers.parseSearch(raw)) {
             is NativeResult.Success -> {
                 _status.value = "idle"
@@ -136,7 +163,12 @@ class WhorrentRepository(context: Context) {
     /** Add a torrent and start the transfer. */
     suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
         if (handle <= 0L) return@withContext false
-        val raw = WhorrentNative.nativeAddTorrent(handle, magnet)
+        val raw = try {
+            WhorrentNative.nativeAddTorrent(handle, magnet)
+        } catch (error: UnsatisfiedLinkError) {
+            _lastError.value = "the native core is not available"
+            return@withContext false
+        }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root != null && root.optBoolean("ok", false)) {
             refresh()
@@ -167,7 +199,12 @@ class WhorrentRepository(context: Context) {
 
     /** Run the adversarial self test. */
     suspend fun selfTest(): SelfTestReport? = withContext(Dispatchers.IO) {
-        val raw = WhorrentNative.nativeSelftest()
+        val raw = try {
+            WhorrentNative.nativeSelftest()
+        } catch (error: UnsatisfiedLinkError) {
+            _lastError.value = "the native core is not available"
+            return@withContext null
+        }
         when (val parsed = Parsers.parseSelfTest(raw)) {
             is NativeResult.Success -> parsed.value
             is NativeResult.Failure -> {
@@ -180,13 +217,17 @@ class WhorrentRepository(context: Context) {
     /** Refresh the torrents and the diagnostics. */
     suspend fun refresh() = withContext(Dispatchers.IO) {
         if (handle <= 0L) return@withContext
-        val torrents = Parsers.parseTorrents(WhorrentNative.nativeListTorrents(handle))
-        if (torrents is NativeResult.Success) {
-            _torrents.value = torrents.value
-        }
-        val diagnostics = Parsers.parseDiagnostics(WhorrentNative.nativeDiagnostics(handle))
-        if (diagnostics is NativeResult.Success) {
-            _diagnostics.value = diagnostics.value
+        try {
+            val torrents = Parsers.parseTorrents(WhorrentNative.nativeListTorrents(handle))
+            if (torrents is NativeResult.Success) {
+                _torrents.value = torrents.value
+            }
+            val diagnostics = Parsers.parseDiagnostics(WhorrentNative.nativeDiagnostics(handle))
+            if (diagnostics is NativeResult.Success) {
+                _diagnostics.value = diagnostics.value
+            }
+        } catch (error: UnsatisfiedLinkError) {
+            _lastError.value = "the native core is not available"
         }
     }
 

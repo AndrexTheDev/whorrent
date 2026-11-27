@@ -4,8 +4,8 @@ const port = Number(process.env.PORT || 8099);
 
 module.exports = defineConfig({
     testDir: './tests',
-    timeout: 180000,
-    expect: { timeout: 30000 },
+    timeout: 90000,
+    expect: { timeout: 20000 },
     fullyParallel: false,
     workers: 1,
     reporter: [['list'], ['html', { outputFolder: 'playwright-report', open: 'never' }]],

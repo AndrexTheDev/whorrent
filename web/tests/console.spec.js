@@ -14,11 +14,20 @@ test.describe('Whorrent core in the browser', () => {
             if (message.type() === 'error') failures.push(message.text());
         });
         await page.goto('/index.html');
-        await page.waitForFunction(
-            () => window.__whorrentReady === true || window.__whorrentError !== undefined,
-            null,
-            { timeout: 60000 }
-        );
+        try {
+            await page.waitForFunction(
+                () => window.__whorrentReady === true || window.__whorrentError !== undefined,
+                null,
+                { timeout: 45000 }
+            );
+        } catch (error) {
+            const bootError = await page.evaluate(() => window.__whorrentError);
+            throw new Error(
+                `the console did not boot: ${error.message}\n` +
+                `boot error: ${bootError}\n` +
+                `console: ${failures.join(' | ')}`
+            );
+        }
         const bootError = await page.evaluate(() => window.__whorrentError);
         expect(bootError).toBeUndefined();
         expect(failures).toEqual([]);

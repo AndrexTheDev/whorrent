@@ -113,9 +113,14 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          wasm-pack build crates/whorrent-wasm --target web --out-dir ../web/pkg --release 2>&1 | tee /tmp/wasm.log || {
+          wasm-pack build crates/whorrent-wasm --target web --out-dir "${GITHUB_WORKSPACE}/web/pkg" --release 2>&1 | tee /tmp/wasm.log || {
             echo "::error title=the WebAssembly build failed::see the log below"
             python3 ../scripts/emit-annotations.py /tmp/wasm.log wasm
+            exit 1
+          }
+          ls -la "${GITHUB_WORKSPACE}/web/pkg"
+          test -f "${GITHUB_WORKSPACE}/web/pkg/whorrent_wasm.js" || {
+            echo "::error title=the WebAssembly bundle is incomplete::whorrent_wasm.js is missing"
             exit 1
           }
 
