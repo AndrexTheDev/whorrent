@@ -377,9 +377,18 @@ pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
 
 /// Scenario 2: disk forensics audit.
 pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
-    let directory = std::env::temp_dir().join(format!("whorrent-qa-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let store = BlindedStore::open(&directory, [23u8; 32])?;
+    // The browser build has no file system (`std::env::temp_dir` panics
+    // there), the store keeps its bytes in memory instead.  The blinding
+    // invariants are the same in both cases.
+    #[cfg(target_arch = "wasm32")]
+    let (store, directory): (BlindedStore, Option<std::path::PathBuf>) =
+        (BlindedStore::in_memory([23u8; 32])?, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (store, directory): (BlindedStore, Option<std::path::PathBuf>) = {
+        let directory = std::env::temp_dir().join(format!("whorrent-qa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
+    };
     let key = crate::storage::storage_key(&[7u8; 20]);
 
     let secret_title = "Whorrent Confidential Documentary 2026".to_string();
@@ -410,7 +419,9 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     let torn_detected = crate::crypto::sha3_256(&restored) != *hashes.last().expect("hashes");
 
     let passed = report.clean && torn_detected;
-    let _ = std::fs::remove_dir_all(&directory);
+    if let Some(directory) = directory {
+        let _ = std::fs::remove_dir_all(directory);
+    }
     Ok(ScenarioResult {
         id: "disk_forensics".into(),
         title: "Disk forensics audit".into(),

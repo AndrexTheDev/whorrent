@@ -31,6 +31,10 @@ pub const ONION_MAGIC: &[u8; 4] = b"WON1";
 pub const FRAME_MAGIC: &[u8; 2] = b"WF";
 /// Header size of a multiplexed frame.
 pub const FRAME_HEADER_LEN: usize = 8;
+/// Header size of a fragment (total length + offset).
+pub const FRAGMENT_HEADER_LEN: usize = 8;
+/// Largest message that may be reassembled (16 MiB).
+pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 /// Default padded frame size (10 KiB, comfortably below the 32 KiB payload
 /// limit of the underlying app-call channel).
 pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
@@ -349,6 +353,8 @@ pub enum FrameKind {
     Control = 0,
     /// Payload frame carrying application data.
     Data = 1,
+    /// One fragment of a message that does not fit into a single frame.
+    Fragment = 2,
 }
 
 impl FrameKind {
@@ -356,6 +362,7 @@ impl FrameKind {
         match value {
             0 => Ok(FrameKind::Control),
             1 => Ok(FrameKind::Data),
+            2 => Ok(FrameKind::Fragment),
             other => Err(Error::Protocol(format!("unknown frame kind {other}"))),
         }
     }
@@ -425,10 +432,15 @@ pub fn decode_frame(buffer: &[u8]) -> Result<(Frame, usize)> {
 }
 
 /// A very small multiplexer over a compiled route.
+///
+/// A message that does not fit into a single frame is split into *fragments*.
+/// Every fragment is a frame of its own and is padded like every other frame,
+/// so the fragmentation does not become observable on the wire.
 #[derive(Debug, Default)]
 pub struct Mux {
     channels: HashMap<u16, u64>,
     next_channel: u16,
+    inbound: HashMap<u16, Vec<u8>>,
 }
 
 impl Mux {
@@ -468,6 +480,95 @@ impl Mux {
             },
             pad_to,
         )
+    }
+
+    /// Encode a message into one or more frames.
+    ///
+    /// Small messages become a single frame, larger ones are split into
+    /// fragments that carry the total length and the offset of the fragment.
+    pub fn encode_frames(
+        &self,
+        channel: u16,
+        kind: FrameKind,
+        payload: &[u8],
+        pad_to: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if payload.len() > MAX_MESSAGE_LEN {
+            return Err(Error::InvalidArgument("the message is too large".into()));
+        }
+        let capacity = match pad_to {
+            Some(size) => size.saturating_sub(FRAME_HEADER_LEN + FRAGMENT_HEADER_LEN),
+            None => (u16::MAX as usize).saturating_sub(FRAGMENT_HEADER_LEN),
+        };
+        if capacity == 0 {
+            return Err(Error::InvalidArgument(
+                "the frame size is too small for the fragment header".into(),
+            ));
+        }
+        if payload.len() <= capacity {
+            return Ok(vec![self.encode(channel, kind, payload, pad_to)?]);
+        }
+        let total = payload.len() as u32;
+        let mut frames = Vec::new();
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + capacity).min(payload.len());
+            let mut body = Vec::with_capacity(FRAGMENT_HEADER_LEN + (end - offset));
+            body.extend_from_slice(&total.to_be_bytes());
+            body.extend_from_slice(&(offset as u32).to_be_bytes());
+            body.extend_from_slice(&payload[offset..end]);
+            frames.push(encode_frame(
+                &Frame {
+                    channel,
+                    kind: FrameKind::Fragment,
+                    payload: body,
+                },
+                pad_to,
+            )?);
+            offset = end;
+        }
+        Ok(frames)
+    }
+
+    /// Accept an inbound frame and return the complete message.
+    ///
+    /// `None` means that the message is not complete yet and that more
+    /// fragments are expected.
+    pub fn accept(&mut self, frame: &Frame) -> Result<Option<Vec<u8>>> {
+        if frame.kind != FrameKind::Fragment {
+            return Ok(Some(frame.payload.clone()));
+        }
+        if frame.payload.len() < FRAGMENT_HEADER_LEN {
+            return Err(Error::Protocol("the fragment header is truncated".into()));
+        }
+        let total = u32::from_be_bytes([
+            frame.payload[0],
+            frame.payload[1],
+            frame.payload[2],
+            frame.payload[3],
+        ]) as usize;
+        let offset = u32::from_be_bytes([
+            frame.payload[4],
+            frame.payload[5],
+            frame.payload[6],
+            frame.payload[7],
+        ]) as usize;
+        if total > MAX_MESSAGE_LEN {
+            return Err(Error::Protocol("the message is too large".into()));
+        }
+        let buffer = self.inbound.entry(frame.channel).or_default();
+        if offset == 0 {
+            buffer.clear();
+        }
+        if buffer.len() != offset {
+            return Err(Error::Protocol("the fragments arrived out of order".into()));
+        }
+        buffer.extend_from_slice(&frame.payload[FRAGMENT_HEADER_LEN..]);
+        if buffer.len() >= total {
+            let complete = std::mem::take(buffer);
+            return Ok(Some(complete));
+        }
+        Ok(None)
     }
 }
 

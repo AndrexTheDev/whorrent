@@ -670,18 +670,14 @@ impl Node {
             kind: FrameKind::Control,
             payload,
         };
-        let padded = self.mux.lock().expect("mux poisoned").encode(
+        // A message that does not fit into a single frame is split into
+        // fragments, every fragment is padded like every other frame.
+        let frames = self.mux.lock().expect("mux poisoned").encode_frames(
             frame.channel,
             frame.kind,
             &frame.payload,
             self.pad_size(),
         )?;
-        let onion = wrap_onion(hops, &padded)?;
-        {
-            let mut stats = self.stats.lock().expect("stats poisoned");
-            stats.packets_sent += 1;
-            stats.emitted_frame_sizes.push(padded.len());
-        }
         // The latency policy delays the emission of the packet.
         let delay = crate::transport::latency_delay(
             &self.config.latency,
@@ -690,7 +686,15 @@ impl Node {
         if delay > 0 {
             crate::net::sleep(Duration::from_millis(delay));
         }
-        self.net.send(&hops[0].addr, &onion);
+        for padded in frames {
+            let onion = wrap_onion(hops, &padded)?;
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_sent += 1;
+                stats.emitted_frame_sizes.push(padded.len());
+            }
+            self.net.send(&hops[0].addr, &onion);
+        }
         Ok(())
     }
 
@@ -753,11 +757,21 @@ impl Node {
     }
 
     fn handle_frame(&self, frame: &Frame) -> Result<()> {
-        if frame.payload.len() >= 8 {
+        // Fragments are reassembled before the message is parsed.
+        let payload = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.accept(frame)?
+        };
+        let payload = match payload {
+            Some(payload) => payload,
+            // The message is not complete yet, more fragments will follow.
+            None => return Ok(()),
+        };
+        if payload.len() >= 8 {
             // Responses are prefixed with the cleartext request id so that the
             // node can find the session key without decrypting first.
             let mut id_bytes = [0u8; 8];
-            id_bytes.copy_from_slice(&frame.payload[0..8]);
+            id_bytes.copy_from_slice(&payload[0..8]);
             let request_id = u64::from_be_bytes(id_bytes);
             let session = self
                 .sessions
@@ -767,7 +781,7 @@ impl Node {
                 .copied();
             if let Some(session_key) = session {
                 let aead = Aead::new(session_key);
-                let plaintext = aead.open(&frame.payload[8..], &request_id.to_be_bytes())?;
+                let plaintext = aead.open(&payload[8..], &request_id.to_be_bytes())?;
                 let message: Message = serde_json::from_slice(&plaintext)?;
                 let sender = self
                     .pending
@@ -780,7 +794,7 @@ impl Node {
                 }
             }
         }
-        let message: Message = serde_json::from_slice(&frame.payload)?;
+        let message: Message = serde_json::from_slice(&payload)?;
         match message {
             Message::Request {
                 session_pub,
@@ -882,7 +896,7 @@ impl Node {
         let mut payload = Vec::with_capacity(8 + sealed.len());
         payload.extend_from_slice(&request_id.to_be_bytes());
         payload.extend_from_slice(&sealed);
-        let padded = self.mux.lock().expect("mux poisoned").encode(
+        let frames = self.mux.lock().expect("mux poisoned").encode_frames(
             CONTROL_CHANNEL,
             FrameKind::Control,
             &payload,
@@ -896,13 +910,15 @@ impl Node {
                 addr: info.addr.clone(),
             })
             .collect();
-        let onion = wrap_onion(&hops, &padded)?;
-        {
-            let mut stats = self.stats.lock().expect("stats poisoned");
-            stats.packets_sent += 1;
-            stats.emitted_frame_sizes.push(padded.len());
+        for padded in frames {
+            let onion = wrap_onion(&hops, &padded)?;
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_sent += 1;
+                stats.emitted_frame_sizes.push(padded.len());
+            }
+            self.net.send(&hops[0].addr, &onion);
         }
-        self.net.send(&hops[0].addr, &onion);
         Ok(())
     }
 }
