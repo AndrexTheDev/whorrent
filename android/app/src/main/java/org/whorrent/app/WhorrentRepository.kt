@@ -191,9 +191,27 @@ class WhorrentRepository(context: Context) {
         refresh()
     }
 
-    /** Cancel a transfer. */
+    /**
+     * Cancel a transfer and wipe its blinded data.
+     *
+     * The cancellation removes the blinded files of the content first.  If
+     * that fails the torrent stays in the list, so that the cancellation can
+     * be tried again instead of leaving files behind that nobody knows
+     * about.  The reason is shown to the user.
+     */
     suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
-        if (handle > 0L) WhorrentNative.nativeCancel(handle, id)
+        if (handle <= 0L) return@withContext
+        val raw = try {
+            WhorrentNative.nativeCancel(handle, id)
+        } catch (error: UnsatisfiedLinkError) {
+            _lastError.value = "the native core is not available"
+            return@withContext
+        }
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+        if (root == null || !root.optBoolean("ok", false)) {
+            _lastError.value = root?.optString("message")
+                ?: "the blinded data of the torrent could not be removed"
+        }
         refresh()
     }
 

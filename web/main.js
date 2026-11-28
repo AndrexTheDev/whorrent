@@ -308,7 +308,15 @@ function connectActions() {
             const id = target.dataset.torrent;
             if (action === 'pause') state.engine.pause(id);
             if (action === 'resume') state.engine.resume(id);
-            if (action === 'cancel') state.engine.cancel(id);
+            if (action === 'cancel') {
+                // A cancellation that could not remove the blinded data keeps
+                // the torrent in the list, the reason is shown to the user.
+                const payload = parse(state.engine.cancel(id));
+                if (!payload.ok) {
+                    setEngineState(describeError(payload), 'error');
+                    return;
+                }
+            }
             refreshTransfers();
         }
     });

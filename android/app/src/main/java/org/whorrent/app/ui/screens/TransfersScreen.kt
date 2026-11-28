@@ -28,6 +28,7 @@ import org.whorrent.core.TransferState
 @Composable
 fun TransfersScreen(viewModel: WhorrentViewModel, modifier: Modifier = Modifier) {
     val torrents by viewModel.torrents.collectAsStateWithLifecycle()
+    val error by viewModel.lastError.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -44,6 +45,15 @@ fun TransfersScreen(viewModel: WhorrentViewModel, modifier: Modifier = Modifier)
                     text = "No transfers yet - start with a blind search.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            // A cancellation that could not remove the blinded data leaves
+            // the torrent in the list, the reason is shown here.
+            if (error != null) {
+                Text(
+                    text = error!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
         }
