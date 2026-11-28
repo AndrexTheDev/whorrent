@@ -73,10 +73,11 @@ pub struct ChunkEntry {
     /// Nonce that makes the mask of this chunk unique.
     ///
     /// The blocks of the pool are shared between all the chunks, so two
-    /// chunks can pick the same pair of blocks.  Without a nonce a known
-    /// plaintext would reveal the mask of every other chunk that uses the
-    /// same pair.  The nonce is only known to the holder of the secret, it
-    /// lives in the encrypted descriptor.
+    /// chunks can pick the same pair of blocks.  Without a perturbation a
+    /// known plaintext would reveal the mask of every other chunk that uses
+    /// the same pair.  The nonce is only known to the holder of the secret,
+    /// it lives in the encrypted descriptor, and the keystream of the chunk
+    /// is derived from it and from the secret.
     pub nonce: [u8; NONCE_LEN],
     /// Plaintext length.
     pub len: u32,
@@ -534,6 +535,13 @@ impl BlindedStore {
                 "the mask of the chunk is shorter than the chunk".into(),
             ));
         }
+        // A block that was cut on the disk is shorter than the plan of the
+        // chunk: the chunk cannot be rebuilt from it.
+        if (entry.len as usize) > blinded.len() {
+            return Err(Error::Protocol(
+                "the block of the chunk is shorter than the chunk".into(),
+            ));
+        }
         let keystream = chunk_keystream(torrent_key, &entry.nonce, entry.index, blinded.len());
         let mask = Self::effective_mask(&block_a, &block_b, &keystream, blinded.len());
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
@@ -859,9 +867,35 @@ mod tests {
             error.to_string().contains("mask"),
             "unexpected error: {error}"
         );
+        // The block of the pool is shared between the chunks: it is put
+        // back, otherwise the next chunk could pick the broken block and the
+        // test would depend on the order of the blocks.
+        store.write_raw(&entry.mask_a.path, &block).unwrap();
         // The intact chunk is still served.
         let entry = store.put_chunk(&key, 1, &payload).unwrap();
         assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+    }
+
+    #[test]
+    fn a_truncated_chunk_is_not_served() {
+        // A block that was cut on the disk is shorter than the plan of the
+        // chunk: the chunk cannot be rebuilt from it and the store must not
+        // hand out a short piece.
+        let store = temp_store("truncated");
+        let key = [23u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 239) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let raw = store.read_raw(&entry.block.path).unwrap();
+        store
+            .write_raw(&entry.block.path, &raw[..raw.len() / 2])
+            .unwrap();
+        let error = store
+            .get_chunk(&key, &entry)
+            .expect_err("the truncated chunk must not be served");
+        assert!(
+            error.to_string().contains("chunk"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -1000,9 +1034,9 @@ mod tests {
     #[test]
     fn the_mask_of_a_chunk_is_unique() {
         // The blocks of the pool are shared, so two chunks can pick the same
-        // pair of blocks.  The nonce has to make the effective mask of every
-        // chunk different, otherwise a known plaintext would reveal the
-        // mask of every other chunk that uses the same pair.
+        // pair of blocks.  The keystream has to make the effective mask of
+        // every chunk different, otherwise a known plaintext would reveal
+        // the mask of every other chunk that uses the same pair.
         let store = temp_store("unique-mask");
         let key = [21u8; 32];
         let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
@@ -1011,8 +1045,8 @@ mod tests {
             let entry = store.put_chunk(&key, index, &payload).unwrap();
             let block_a = store.read_raw(&entry.mask_a.path).unwrap();
             let block_b = store.read_raw(&entry.mask_b.path).unwrap();
-            let mask =
-                BlindedStore::effective_mask(&block_a, &block_b, &entry.nonce, payload.len());
+            let keystream = chunk_keystream(&key, &entry.nonce, entry.index, payload.len());
+            let mask = BlindedStore::effective_mask(&block_a, &block_b, &keystream, payload.len());
             assert_eq!(mask.len(), payload.len());
             // The mask is not the plaintext and it is not the same twice.
             assert_ne!(mask, payload);

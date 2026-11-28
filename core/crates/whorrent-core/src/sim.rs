@@ -595,9 +595,13 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     store.write_raw(&torn, &data[..data.len() / 2])?;
 
     let report = store.audit(&hashes, &[secret_title.clone()])?;
-    // The torn write must be detected by the integrity check.
-    let restored = store.get_chunk(&key, entries.last().expect("chunks"))?;
-    let torn_detected = crate::crypto::sha3_512(&restored) != *hashes.last().expect("hashes");
+    // The torn write must be detected: the store either refuses the chunk
+    // because it is shorter than the plan, or it hands out one that does
+    // not match the hash of the plan.
+    let torn_detected = match store.get_chunk(&key, entries.last().expect("chunks")) {
+        Ok(restored) => crate::crypto::sha3_512(&restored) != *hashes.last().expect("hashes"),
+        Err(_) => true,
+    };
 
     let pool_shared = pool_after_first == pool_after_second;
     let passed =
