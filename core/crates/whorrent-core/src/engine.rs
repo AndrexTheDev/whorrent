@@ -573,28 +573,24 @@ impl Engine {
 
     /// Remove a torrent and wipe its blinded data.
     pub fn cancel(&self, id: &str) -> Result<TorrentStatus> {
-        let (storage_key, status) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
-            let index = torrents
-                .iter()
-                .position(|item| item.status.id == id)
-                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
-            let entry = &torrents[index];
-            (entry.storage_key, entry.status.clone())
-        };
+        // The lock is held while the blinded data is removed: a chunk that
+        // is written at the same time must not survive the cancellation.
+        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let index = torrents
+            .iter()
+            .position(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        let status = torrents[index].status.clone();
         // The blinded data is removed first: a cancellation that fails keeps
         // the torrent in the list, so that it can be tried again instead of
         // leaving files behind that nobody knows about.
         //
         // A torrent without a key never wrote anything to the disk, the
         // descriptor was not fetched yet.
-        if let Some(storage_key) = storage_key {
+        if let Some(storage_key) = torrents[index].storage_key {
             self.store.forget(&storage_key)?;
         }
-        self.torrents
-            .lock()
-            .expect("torrents poisoned")
-            .retain(|item| item.status.id != id);
+        torrents.remove(index);
         Ok(status)
     }
 
@@ -827,23 +823,25 @@ impl Engine {
     }
 
     fn store_chunk(&self, id: &str, index: u64, data: &[u8]) -> Result<()> {
-        let (storage_key, descriptor) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
-            let entry = match torrents.iter().find(|item| item.status.id == id) {
-                Some(entry) => entry,
-                None => return Ok(()),
-            };
-            let descriptor = match &entry.descriptor {
-                Some(descriptor) => descriptor.clone(),
-                None => return Ok(()),
-            };
-            // Without the secret there is no key, and without a key nothing
-            // is written to the disk.
-            let storage_key = match entry.storage_key {
-                Some(key) => key,
-                None => return Ok(()),
-            };
-            (storage_key, descriptor)
+        // The lock is held while the chunk is written.  A cancellation that
+        // runs at the same time must not be able to remove the files of a
+        // chunk that is written afterwards: such a file would stay on the
+        // disk forever, because the torrent is gone and nobody knows the
+        // name of the file any more.
+        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+            Some(entry) => entry,
+            None => return Ok(()),
+        };
+        let descriptor = match &entry.descriptor {
+            Some(descriptor) => descriptor.clone(),
+            None => return Ok(()),
+        };
+        // Without the secret there is no key, and without a key nothing is
+        // written to the disk.
+        let storage_key = match entry.storage_key {
+            Some(key) => key,
+            None => return Ok(()),
         };
         // The chunk has to match the hash of the descriptor, a chunk that
         // does not is never counted as transferred.  The check happens
@@ -862,35 +860,20 @@ impl Engine {
             }
         }
         let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
-        let stored = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
-            let entry = match torrents.iter().find(|item| item.status.id == id) {
-                Some(entry) => entry,
-                None => return Ok(()),
-            };
-            let mut chunks = entry.chunks.clone();
-            // A chunk that is stored again replaces its entry: the masks are
-            // picked at random, so the entry has to describe the file that is
-            // on the disk now.
-            chunks.retain(|item| item.index != index);
-            chunks.push(chunk_entry);
-            StoredTorrent {
-                descriptor: descriptor.clone(),
-                chunks,
-            }
-        };
+        let mut chunks = entry.chunks.clone();
+        // A chunk that is stored again replaces its entry: the masks are
+        // picked at random, so the entry has to describe the file that is
+        // on the disk now.
+        chunks.retain(|item| item.index != index);
+        chunks.push(chunk_entry);
+        let stored = StoredTorrent { descriptor, chunks };
         // The descriptor is written before the chunk counts as transferred:
         // a chunk that is not described cannot be reconstructed, and the
         // descriptor is what a cancellation needs to find the file again.
         self.store.store_descriptor(&storage_key, &stored)?;
-        {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
-            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-                entry.completed.insert(index);
-                entry.status.completed = entry.completed.len() as u64;
-                entry.chunks = stored.chunks;
-            }
-        }
+        entry.completed.insert(index);
+        entry.status.completed = entry.completed.len() as u64;
+        entry.chunks = stored.chunks;
         Ok(())
     }
 
