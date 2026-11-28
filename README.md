@@ -321,14 +321,14 @@ These are not footnotes, they are the most important part of this document.
    authenticates its publishers (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented.
 11. **A discoverable content is public to everybody who can reach the
-    provider.**  A provider may hand out the secret of a content together
-    with the descriptor, so that a client which found the content with a
-    blind search is able to download it — that is the default of the demo
-    catalogue.  The directory and the index know the route id of every
-    content and can therefore reach the provider, so they can download a
-    discoverable content as well.  A content whose provider keeps its
-    secret (`discoverable: false`) is not exposed that way: only a holder
-    of the magnet link may ask for its chunks.
+   provider.**  A provider may hand out the secret of a content together
+   with the descriptor, so that a client which found the content with a
+   blind search is able to download it — that is the default of the demo
+   catalogue.  The directory and the index know the route id of every
+   content and can therefore reach the provider, so they can download a
+   discoverable content as well.  A content whose provider keeps its
+   secret (`discoverable: false`) is not exposed that way: only a holder
+   of the magnet link may ask for its chunks.
 12. **The receiver of a request sends the first packet of the answer to a
     host of the choice of the sender.**  The reply path is part of the
     request, so the peer decides where the answer starts.  The receiver
