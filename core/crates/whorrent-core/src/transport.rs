@@ -31,10 +31,12 @@ pub const ONION_MAGIC: &[u8; 4] = b"WON1";
 pub const FRAME_MAGIC: &[u8; 2] = b"WF";
 /// Header size of a multiplexed frame.
 pub const FRAME_HEADER_LEN: usize = 8;
-/// Header size of a fragment (total length + offset).
-pub const FRAGMENT_HEADER_LEN: usize = 8;
+/// Header size of a fragment (total length + offset + message id).
+pub const FRAGMENT_HEADER_LEN: usize = 16;
 /// Largest message that may be reassembled (16 MiB).
 pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
+/// Largest number of partially reassembled messages that are kept.
+pub const MAX_PENDING_MESSAGES: usize = 64;
 /// Default padded frame size (10 KiB, comfortably below the 32 KiB payload
 /// limit of the underlying app-call channel).
 pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
@@ -431,6 +433,69 @@ pub fn decode_frame(buffer: &[u8]) -> Result<(Frame, usize)> {
     ))
 }
 
+/// The reassembly buffer of a single fragmented message.
+///
+/// The network may reorder the fragments of a message (every hop adds its own
+/// jitter), so the buffer keeps the covered byte ranges instead of assuming
+/// that the fragments arrive in order.
+#[derive(Clone, Debug)]
+struct Reassembly {
+    /// Total length of the message in bytes.
+    total: usize,
+    /// The bytes of the message (filled in as the fragments arrive).
+    data: Vec<u8>,
+    /// The covered byte ranges, sorted and merged.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Reassembly {
+    /// Start the reassembly of a message of `total` bytes.
+    fn new(total: usize) -> Self {
+        Reassembly {
+            total,
+            data: vec![0u8; total],
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Copy a fragment into the buffer and merge its range.
+    fn insert(&mut self, offset: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let end = offset + bytes.len();
+        self.data[offset..end].copy_from_slice(bytes);
+        let mut merged = (offset, end);
+        let mut kept = Vec::with_capacity(self.ranges.len() + 1);
+        for range in self.ranges.drain(..) {
+            // Overlapping or touching ranges are merged, everything else is
+            // kept as it is.
+            if range.1 < merged.0 || range.0 > merged.1 {
+                kept.push(range);
+            } else {
+                merged.0 = merged.0.min(range.0);
+                merged.1 = merged.1.max(range.1);
+            }
+        }
+        kept.push(merged);
+        kept.sort_unstable();
+        self.ranges = kept;
+    }
+
+    /// Whether the whole message has been received.
+    fn is_complete(&self) -> bool {
+        self.ranges
+            .first()
+            .map(|range| range.0 == 0 && range.1 >= self.total)
+            .unwrap_or(false)
+    }
+
+    /// Take the reassembled message out of the buffer.
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
+    }
+}
+
 /// A very small multiplexer over a compiled route.
 ///
 /// A message that does not fit into a single frame is split into *fragments*.
@@ -440,7 +505,7 @@ pub fn decode_frame(buffer: &[u8]) -> Result<(Frame, usize)> {
 pub struct Mux {
     channels: HashMap<u16, u64>,
     next_channel: u16,
-    inbound: HashMap<u16, Vec<u8>>,
+    inbound: HashMap<(u16, u64), Reassembly>,
 }
 
 impl Mux {
@@ -486,9 +551,10 @@ impl Mux {
     /// Encode a message into one or more frames.
     ///
     /// Small messages become a single frame, larger ones are split into
-    /// fragments that carry the total length and the offset of the fragment.
+    /// fragments that carry the total length, the offset of the fragment and
+    /// the id of the message they belong to.
     pub fn encode_frames(
-        &self,
+        &mut self,
         channel: u16,
         kind: FrameKind,
         payload: &[u8],
@@ -509,6 +575,13 @@ impl Mux {
         if payload.len() <= capacity {
             return Ok(vec![self.encode(channel, kind, payload, pad_to)?]);
         }
+        // Every message gets its own id, so that two messages that share a
+        // channel (a retry that overlaps with the original attempt, for
+        // example) never mix their fragments.  The id is random because the
+        // same channel may carry the traffic of several peers.
+        let mut id_bytes = [0u8; 8];
+        fill_random(&mut id_bytes)?;
+        let message_id = u64::from_be_bytes(id_bytes);
         let total = payload.len() as u32;
         let mut frames = Vec::new();
         let mut offset = 0usize;
@@ -517,6 +590,7 @@ impl Mux {
             let mut body = Vec::with_capacity(FRAGMENT_HEADER_LEN + (end - offset));
             body.extend_from_slice(&total.to_be_bytes());
             body.extend_from_slice(&(offset as u32).to_be_bytes());
+            body.extend_from_slice(&message_id.to_be_bytes());
             body.extend_from_slice(&payload[offset..end]);
             frames.push(encode_frame(
                 &Frame {
@@ -534,7 +608,8 @@ impl Mux {
     /// Accept an inbound frame and return the complete message.
     ///
     /// `None` means that the message is not complete yet and that more
-    /// fragments are expected.
+    /// fragments are expected.  The fragments of a message may arrive in any
+    /// order, they are collected until the whole message is covered.
     pub fn accept(&mut self, frame: &Frame) -> Result<Option<Vec<u8>>> {
         if frame.kind != FrameKind::Fragment {
             return Ok(Some(frame.payload.clone()));
@@ -554,22 +629,54 @@ impl Mux {
             frame.payload[6],
             frame.payload[7],
         ]) as usize;
+        let message_id = u64::from_be_bytes([
+            frame.payload[8],
+            frame.payload[9],
+            frame.payload[10],
+            frame.payload[11],
+            frame.payload[12],
+            frame.payload[13],
+            frame.payload[14],
+            frame.payload[15],
+        ]);
         if total > MAX_MESSAGE_LEN {
             return Err(Error::Protocol("the message is too large".into()));
         }
-        let buffer = self.inbound.entry(frame.channel).or_default();
-        if offset == 0 {
-            buffer.clear();
+        let body = &frame.payload[FRAGMENT_HEADER_LEN..];
+        if offset > total || offset + body.len() > total {
+            return Err(Error::Protocol(
+                "the fragment does not fit into its message".into(),
+            ));
         }
-        if buffer.len() != offset {
-            return Err(Error::Protocol("the fragments arrived out of order".into()));
+        let key = (frame.channel, message_id);
+        let complete = {
+            let buffer = self
+                .inbound
+                .entry(key)
+                .or_insert_with(|| Reassembly::new(total));
+            if buffer.total != total {
+                // The same id was reused with a different length, start over.
+                *buffer = Reassembly::new(total);
+            }
+            buffer.insert(offset, body);
+            if buffer.is_complete() {
+                Some(buffer.take())
+            } else {
+                None
+            }
+        };
+        // Abandoned messages (a peer that vanished half way through a large
+        // transfer) must not pile up, the buffer stays bounded.
+        if self.inbound.len() > MAX_PENDING_MESSAGES {
+            self.inbound.clear();
         }
-        buffer.extend_from_slice(&frame.payload[FRAGMENT_HEADER_LEN..]);
-        if buffer.len() >= total {
-            let complete = std::mem::take(buffer);
-            return Ok(Some(complete));
+        match complete {
+            Some(complete) => {
+                self.inbound.remove(&key);
+                Ok(Some(complete))
+            }
+            None => Ok(None),
         }
-        Ok(None)
     }
 }
 
@@ -648,7 +755,7 @@ mod tests {
 
     #[test]
     fn large_messages_are_fragmented_and_reassembled() {
-        let mux = Mux::new();
+        let mut mux = Mux::new();
         let payload: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
         let frames = mux
             .encode_frames(7, FrameKind::Data, &payload, Some(DEFAULT_FRAME_SIZE))
@@ -667,6 +774,61 @@ mod tests {
             }
         }
         assert_eq!(complete.expect("the message was not reassembled"), payload);
+    }
+
+    #[test]
+    fn reordered_fragments_are_reassembled() {
+        // Every hop of the overlay adds its own jitter, so the fragments of a
+        // message do not necessarily arrive in the order they were sent.
+        let mut mux = Mux::new();
+        let payload: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
+        let frames = mux
+            .encode_frames(7, FrameKind::Data, &payload, Some(DEFAULT_FRAME_SIZE))
+            .unwrap();
+        assert!(frames.len() > 1);
+        let mut receiver = Mux::new();
+        let mut complete = None;
+        for index in (0..frames.len()).rev() {
+            let (frame, _) = decode_frame(&frames[index]).unwrap();
+            if let Some(message) = receiver.accept(&frame).unwrap() {
+                complete = Some(message);
+            }
+        }
+        assert_eq!(
+            complete.expect("the reordered message was not reassembled"),
+            payload
+        );
+    }
+
+    #[test]
+    fn interleaved_messages_keep_their_fragments_apart() {
+        // A retry overlaps with the attempt it replaces, so two messages share
+        // a channel while their fragments are still in flight.
+        let mut mux = Mux::new();
+        let first: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
+        let second: Vec<u8> = (0..40_000u32).map(|index| (index % 241) as u8).collect();
+        let first_frames = mux
+            .encode_frames(1, FrameKind::Control, &first, Some(DEFAULT_FRAME_SIZE))
+            .unwrap();
+        let second_frames = mux
+            .encode_frames(1, FrameKind::Control, &second, Some(DEFAULT_FRAME_SIZE))
+            .unwrap();
+        let mut receiver = Mux::new();
+        let mut messages = Vec::new();
+        let rounds = first_frames.len().max(second_frames.len());
+        for index in 0..rounds {
+            for frames in [&first_frames, &second_frames] {
+                if index < frames.len() {
+                    let (frame, _) = decode_frame(&frames[index]).unwrap();
+                    if let Some(message) = receiver.accept(&frame).unwrap() {
+                        messages.push(message);
+                    }
+                }
+            }
+        }
+        assert_eq!(messages.len(), 2);
+        assert!(messages.contains(&first));
+        assert!(messages.contains(&second));
     }
 
     #[test]

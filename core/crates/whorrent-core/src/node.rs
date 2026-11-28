@@ -32,6 +32,14 @@ use crate::transport::{
 
 /// Channel used for control frames.
 pub const CONTROL_CHANNEL: u16 = 1;
+/// Tag that marks a response payload (the cleartext request id follows).
+///
+/// A request travels as a plain JSON message, a response carries the tag and
+/// the request id in the clear so that the receiver can find the session key
+/// without decrypting the payload first.  The tag keeps the two apart.
+pub const RESPONSE_TAG: u8 = 0xA7;
+/// Length of the cleartext response header (tag + request id).
+pub const RESPONSE_HEADER_LEN: usize = 9;
 
 /// Request payloads exchanged inside the tunnel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -672,12 +680,10 @@ impl Node {
         };
         // A message that does not fit into a single frame is split into
         // fragments, every fragment is padded like every other frame.
-        let frames = self.mux.lock().expect("mux poisoned").encode_frames(
-            frame.channel,
-            frame.kind,
-            &frame.payload,
-            self.pad_size(),
-        )?;
+        let frames = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.encode_frames(frame.channel, frame.kind, &frame.payload, self.pad_size())?
+        };
         // The latency policy delays the emission of the packet.
         let delay = crate::transport::latency_delay(
             &self.config.latency,
@@ -767,11 +773,11 @@ impl Node {
             // The message is not complete yet, more fragments will follow.
             None => return Ok(()),
         };
-        if payload.len() >= 8 {
+        if payload.len() > RESPONSE_HEADER_LEN && payload[0] == RESPONSE_TAG {
             // Responses are prefixed with the cleartext request id so that the
             // node can find the session key without decrypting first.
             let mut id_bytes = [0u8; 8];
-            id_bytes.copy_from_slice(&payload[0..8]);
+            id_bytes.copy_from_slice(&payload[1..9]);
             let request_id = u64::from_be_bytes(id_bytes);
             let session = self
                 .sessions
@@ -781,7 +787,7 @@ impl Node {
                 .copied();
             if let Some(session_key) = session {
                 let aead = Aead::new(session_key);
-                let plaintext = aead.open(&payload[8..], &request_id.to_be_bytes())?;
+                let plaintext = aead.open(&payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes())?;
                 let message: Message = serde_json::from_slice(&plaintext)?;
                 let sender = self
                     .pending
@@ -793,6 +799,9 @@ impl Node {
                     return Ok(());
                 }
             }
+            // The response belongs to a request that was answered or that
+            // timed out long ago, it is dropped silently.
+            return Ok(());
         }
         let message: Message = serde_json::from_slice(&payload)?;
         match message {
@@ -893,15 +902,19 @@ impl Node {
         let plaintext = serde_json::to_vec(message)?;
         let aead = Aead::new(*session_key);
         let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
-        let mut payload = Vec::with_capacity(8 + sealed.len());
+        let mut payload = Vec::with_capacity(RESPONSE_HEADER_LEN + sealed.len());
+        payload.push(RESPONSE_TAG);
         payload.extend_from_slice(&request_id.to_be_bytes());
         payload.extend_from_slice(&sealed);
-        let frames = self.mux.lock().expect("mux poisoned").encode_frames(
-            CONTROL_CHANNEL,
-            FrameKind::Control,
-            &payload,
-            self.pad_size(),
-        )?;
+        let frames = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.encode_frames(
+                CONTROL_CHANNEL,
+                FrameKind::Control,
+                &payload,
+                self.pad_size(),
+            )?
+        };
         let hops: Vec<RouteHop> = reply_path
             .iter()
             .map(|info| RouteHop {
