@@ -759,6 +759,12 @@ impl Engine {
                 crate::torrent::DESCRIPTOR_VERSION
             )));
         }
+        // The descriptor has to belong to the content that was asked for.
+        // A provider knows the secret of its content and could seal a
+        // descriptor of another content: without this check the client
+        // would store the chunks of the wrong content under the name of the
+        // content it wanted.
+        descriptor.verify_content_id(&magnet.info_hash)?;
 
         {
             let mut torrents = self.torrents.lock().expect("torrents poisoned");
@@ -876,21 +882,22 @@ impl Engine {
             Some(key) => key,
             None => return Ok(()),
         };
-        // The chunk has to match the hash of the descriptor, a chunk that
-        // does not is never counted as transferred.  The check happens
-        // before the chunk is written, a rejected chunk never reaches the
-        // disk and never leaves a file behind.
-        if let Some(expected) = descriptor
+        // The chunk has to be described by the descriptor and it has to match
+        // its hash.  A chunk that does not is never counted as transferred
+        // and never written: the check happens before the chunk reaches the
+        // disk, so a rejected chunk never leaves a file behind.
+        let expected = descriptor
             .chunks
             .iter()
             .find(|chunk| chunk.index == index)
             .map(|chunk| chunk.hash)
-        {
-            if crate::crypto::sha3_512(data) != expected {
-                return Err(Error::Crypto(
-                    "the chunk does not match the hash of the descriptor".into(),
-                ));
-            }
+            .ok_or_else(|| {
+                Error::Protocol("the chunk is not part of the descriptor".into())
+            })?;
+        if crate::crypto::sha3_512(data) != expected {
+            return Err(Error::Crypto(
+                "the chunk does not match the hash of the descriptor".into(),
+            ));
         }
         let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
         let mut chunks = entry.chunks.clone();

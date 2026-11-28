@@ -319,6 +319,28 @@ impl TorrentDescriptor {
         self.chunks.len() as u64
     }
 
+    /// Check that the descriptor belongs to the content with the given id.
+    ///
+    /// The content id is the hash of the chunk list, so a descriptor that
+    /// does not match it does not describe the content that was asked for.
+    /// A provider knows the secret of its content and could seal the
+    /// descriptor of another content: without this check the client would
+    /// store the chunks of the wrong content under the name of the content
+    /// it wanted.
+    pub fn verify_content_id(&self, expected: &[u8; CONTENT_ID_LEN]) -> Result<()> {
+        if self.compute_info_hash() != self.info_hash {
+            return Err(Error::Protocol(
+                "the descriptor does not match its own content id".into(),
+            ));
+        }
+        if &self.info_hash != expected {
+            return Err(Error::Protocol(
+                "the descriptor belongs to another content".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Compute the content id from the chunk hashes.
     pub fn compute_info_hash(&self) -> [u8; CONTENT_ID_LEN] {
         let mut material = Vec::with_capacity(self.chunks.len() * CONTENT_ID_LEN);
@@ -406,6 +428,27 @@ mod tests {
         assert_eq!(descriptor.chunk_count(), 4);
         assert_eq!(descriptor.size, 1000);
         assert_eq!(descriptor.compute_info_hash(), descriptor.info_hash);
+    }
+
+    #[test]
+    fn a_descriptor_must_belong_to_the_content_it_is_asked_for() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        // The descriptor of the content that was asked for is accepted.
+        assert!(descriptor.verify_content_id(&descriptor.info_hash).is_ok());
+
+        // The descriptor of another content is rejected: a provider knows
+        // the secret of its content and could seal the descriptor of a
+        // different one.
+        let other = TorrentDescriptor::from_bytes("other", &payload, 256);
+        assert!(descriptor.verify_content_id(&other.info_hash).is_err());
+
+        // A descriptor that does not match its own content id is rejected
+        // as well.
+        let mut forged = descriptor.clone();
+        forged.chunks[0].hash = sha3_512(b"a different chunk");
+        assert!(forged.verify_content_id(&descriptor.info_hash).is_err());
+        assert!(forged.verify_content_id(&forged.info_hash).is_err());
     }
 
     #[test]
