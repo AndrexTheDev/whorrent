@@ -50,7 +50,8 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          cargo test --workspace 2>&1 | tee /tmp/test.log || {
+          # A test that deadlocks must not block the runner for hours.
+          timeout 900 cargo test --workspace 2>&1 | tee /tmp/test.log || {
             echo "::error title=cargo test failed::see the test output below"
             python3 ../scripts/emit-annotations.py /tmp/test.log test
             exit 1
@@ -71,7 +72,7 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          cargo run -p whorrent-node -- selftest 2>&1 | tee /tmp/selftest.log || {
+          timeout 300 cargo run -p whorrent-node -- selftest 2>&1 | tee /tmp/selftest.log || {
             echo "::error title=self test failed::"
             python3 ../scripts/emit-annotations.py /tmp/selftest.log selftest
             exit 1
@@ -81,7 +82,7 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          cargo run -p whorrent-node -- demo 2>&1 | tee /tmp/demo.log || {
+          timeout 300 cargo run -p whorrent-node -- demo 2>&1 | tee /tmp/demo.log || {
             echo "::error title=demo failed::"
             python3 ../scripts/emit-annotations.py /tmp/demo.log demo
             exit 1

@@ -375,10 +375,16 @@ impl Node {
     ///
     /// The relays of the reply path must not be part of the forward path:
     /// a node that sees both directions would learn the address of the
-    /// sender *and* the address of the receiver.
+    /// sender *and* the address of the receiver.  The directory is a well
+    /// known server and never a relay, it would connect the two ends of a
+    /// transfer.
     pub fn build_reply_path(&self, count: usize, exclude: &[NodeId]) -> Vec<NodeInfo> {
+        let mut excluded = exclude.to_vec();
+        if let Some(directory) = self.directory() {
+            excluded.push(directory.node_id);
+        }
         let mut path: Vec<NodeInfo> = self
-            .random_hops(count, exclude)
+            .random_hops(count, &excluded)
             .into_iter()
             .map(|hop| NodeInfo {
                 node_id: hop.node_id,
@@ -518,6 +524,12 @@ impl Node {
         // private route must never learn the address of the sender.
         let mut excluded = vec![self.identity.node_id, private_route.exit.node_id];
         excluded.extend(private_route.hops.iter().map(|hop| hop.node_id));
+        // The directory is a well known server, it must never relay
+        // traffic: it knows the index and would learn the sender as well
+        // as the receiver of every transfer that passes through it.
+        if let Some(directory) = self.directory() {
+            excluded.push(directory.node_id);
+        }
         let safety_hops = self.random_hops(self.config.safety_hops, &excluded);
         self.build_compiled_route_with_safety(private_route, safety_hops)
     }
@@ -543,6 +555,8 @@ impl Node {
                     .any(|private| private.node_id == hop.node_id)
             })
             .filter(|hop| hop.node_id != self.identity.node_id)
+            // The directory is a well known server and never a relay.
+            .filter(|hop| self.directory().map(|info| info.node_id) != Some(hop.node_id))
             .collect();
         // A published private route may contain this node (the publisher
         // picked it as a relay).  Using ourselves as a relay would expose the
@@ -595,7 +609,9 @@ impl Node {
         let mut last_error = Error::NotFound("the request timed out".into());
         for attempt in 0..attempts {
             // A relay of the forward path must never be used for the reply
-            // path, it would learn both endpoints of the connection.
+            // path, it would learn both endpoints of the connection.  The
+            // directory is left out as well, `build_reply_path` knows that
+            // it is never a relay.
             let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
             let reply_path = self.build_reply_path(self.config.private_hops, &forward);
             let envelope = Message::Request {
@@ -1078,10 +1094,17 @@ mod tests {
             blob: seal_route(&directory, &impostor, &stolen),
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_err());
-        let routes = directory.directory_routes.lock().unwrap();
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes.get(&route_id).unwrap().publisher, publisher.identity.keys.public());
-        assert_eq!(routes.get(&route_id).unwrap().blob, blob);
+        {
+            // The lock of the table must not be held while the directory
+            // handles a request, it is not a reentrant lock.
+            let routes = directory.directory_routes.lock().unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(
+                routes.get(&route_id).unwrap().publisher,
+                publisher.identity.keys.public()
+            );
+            assert_eq!(routes.get(&route_id).unwrap().blob, blob);
+        }
 
         // A blob that does not open is not published at all.
         let fresh = [11u8; 32];
@@ -1091,6 +1114,52 @@ mod tests {
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_err());
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_directory_is_never_a_relay() {
+        // The directory knows the index.  If it also relays a transfer it
+        // learns the sender and the receiver of every transfer that passes
+        // through it, so it must never be picked as a hop.
+        let network = SimNetwork::new([7u8; 32]);
+        let directory = build_node(&network, 1);
+        let client = build_node(&network, 2);
+        let provider = build_node(&network, 3);
+        client.set_directory(directory.identity.info.clone());
+        provider.set_directory(directory.identity.info.clone());
+        // Everybody knows everybody.
+        for node in [&directory, &client, &provider] {
+            for other in [&directory, &client, &provider] {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+
+        let route = PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: provider.identity.node_id,
+                public_key: provider.identity.keys.public(),
+                addr: provider.identity.info.addr.clone(),
+            },
+            route_id: [3u8; 32],
+        };
+        let compiled = client.build_compiled_route(&route);
+        assert!(compiled
+            .safety
+            .hops
+            .iter()
+            .all(|hop| hop.node_id != directory.identity.node_id));
+
+        // The reply path must not use the directory either.
+        let forward: Vec<NodeId> = compiled
+            .hops()
+            .iter()
+            .map(|hop| hop.node_id)
+            .collect();
+        let reply = client.build_reply_path(1, &forward);
+        assert!(reply
+            .iter()
+            .all(|node| node.node_id != directory.identity.node_id));
     }
 
     #[test]

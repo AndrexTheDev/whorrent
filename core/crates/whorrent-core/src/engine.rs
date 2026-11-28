@@ -125,10 +125,43 @@ impl Default for EngineConfig {
             index_shards: 2,
             seed: 0xC0FFEE,
             overlay: true,
-            overlay_nodes: 6,
+            // The overlay needs one node more than the route uses: the
+            // directory is never a relay, so a reply path needs a spare
+            // node to be sent over.
+            overlay_nodes: 8,
             background_threads: true,
         }
     }
+}
+
+impl EngineConfig {
+    /// A configuration with a random seed.
+    ///
+    /// The seed drives the blind queries of the discovery plane and the
+    /// choice of the reply paths.  A **fixed** seed is a privacy problem: an
+    /// operator that knows it can recognise a query and link it to the
+    /// queries before it, and the operator of a relay can place itself on
+    /// the reply path of the client and thereby learn who talks to whom.
+    /// The default configuration of a real client therefore uses a random
+    /// seed; the deterministic one stays available for the tests and for
+    /// reproducible demonstrations.
+    pub fn randomised() -> Self {
+        EngineConfig {
+            seed: random_seed(),
+            ..EngineConfig::default()
+        }
+    }
+}
+
+/// A random seed for the engine.
+pub fn random_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    // Without entropy the client cannot be private anyway, the fixed seed
+    // is the best that is left.
+    if crate::crypto::fill_random(&mut bytes).is_err() {
+        return 0xC0FFEE;
+    }
+    u64::from_le_bytes(bytes)
 }
 
 /// State of a torrent.

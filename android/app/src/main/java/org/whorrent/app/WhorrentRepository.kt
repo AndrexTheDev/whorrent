@@ -37,10 +37,29 @@ data class EngineSettings(
     val privacy: PrivacyLevel = PrivacyLevel.BALANCED,
     val dataDirectory: String,
     val indexShards: Int = 2,
-    val seed: Long = 0xC0FFEEL,
+    /**
+     * Seed of the engine.
+     *
+     * It drives the blind queries of the discovery plane and the choice of
+     * the reply paths.  A fixed seed would let an operator recognise a query
+     * and link it to the ones before it, so the seed is random and only
+     * lives as long as the engine does.
+     */
+    val seed: Long = randomSeed(),
     val jitterRate: Double = 6.0,
     val frameSize: Int = 10 * 1024
 )
+
+/** A random seed for the engine. */
+private fun randomSeed(): Long {
+    val bytes = ByteArray(8)
+    java.security.SecureRandom().nextBytes(bytes)
+    var seed = 0L
+    for (index in bytes.indices.reversed()) {
+        seed = (seed shl 8) or (bytes[index].toLong() and 0xFF)
+    }
+    return seed
+}
 
 /**
  * Owns the native engine and exposes it to the UI.
@@ -84,7 +103,7 @@ class WhorrentRepository(context: Context) {
             put("index_shards", settings.indexShards)
             put("seed", settings.seed)
             put("overlay", true)
-            put("overlay_nodes", 6)
+            put("overlay_nodes", 8)
             put("background_threads", true)
         }
         val started = try {

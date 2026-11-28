@@ -54,7 +54,9 @@ impl WhorrentEngine {
     /// The default configuration of the engine as a JSON document.
     #[wasm_bindgen(js_name = defaultConfig)]
     pub fn default_config() -> String {
-        let mut config = EngineConfig::default();
+        // The seed of the console is random: it drives the blind queries and
+        // the reply paths, a fixed seed would let an operator link them.
+        let mut config = EngineConfig::randomised();
         config.background_threads = false;
         serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string())
     }

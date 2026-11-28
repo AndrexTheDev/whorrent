@@ -53,7 +53,9 @@ fn demo() -> Result<(), String> {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Balanced,
         background_threads: true,
-        ..EngineConfig::default()
+        // A random seed: the blind queries and the reply paths must not be
+        // reproducible for an outsider.
+        ..EngineConfig::randomised()
     };
     let engine = Engine::new(config).map_err(|error| error.to_string())?;
     println!("== whorrent demo ==");
