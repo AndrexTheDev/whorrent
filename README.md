@@ -71,9 +71,10 @@ B: private transport) and adds the two operational layers around them.
 The keyword index is split over **two independent shards**.  A query is split
 into two random vectors `u_A` and `u_B = u_A XOR e_i`; shard A answers with
 `XOR_j slot_j * u_j` and shard B with the same expression for `u_B`.  The
-client combines both answers and recovers the requested slot.  Every shard
-sees a perfectly uniform answer and therefore learns nothing about the
-keyword — this is the classic single server, information theoretically blind
+client combines both answers and recovers the requested slot.  The vector
+`u_A` is drawn uniformly and without any reference to the wanted slot, so
+the answer of a shard is distributed independently of the keyword it asks
+for — this is the classic single server, information theoretically blind
 construction over `GF(2^8)`.
 
 This is **not** a single server PIR scheme in the strict sense: the client
@@ -86,8 +87,11 @@ interface and is never used silently.
 ### Layer 2 — embedded private transport
 
 * The **receiver** publishes a *private route*: a chain of relays that ends in
-  the receiver.  The chain is sealed to the directory, the directory can hand
-  it out but cannot read it.
+  the receiver.  The chain is sealed to the publisher and the directory, the
+  directory hands it out to the senders that ask for it.  The directory
+  opens it to seal it for the requester, so it learns the receiver of a
+  route — that is the price of a route that is available without the
+  publisher being online.
 * The **sender** allocates a *safety route*: a chain of random relays that
   hides the sender.
 * Both halves are combined into a **compiled route**.  The payload is wrapped
@@ -254,12 +258,13 @@ These are not footnotes, they are the most important part of this document.
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
    local operator learns that *somebody* talked to *somebody*.
-5. **The sender learns the address of the receiver.**  The private route is
-   sealed to the directory, so the directory cannot read it, but the route is
-   handed out to every sender that asks for it.  The exit of the route is the
-   receiver, with its address and its public key.  A sender therefore knows
-   whom it downloads from; what stays hidden from the directory is the chain
-   of relays in between.
+5. **The receiver of a route is not hidden.**  The private route is sealed to
+   the publisher and the directory, but the directory has to open it to hand
+   it out to a sender, and the exit of the route *is* the receiver, with its
+   address and its public key.  The directory and every sender therefore
+   learn whom they are talking to.  Hiding the receiver would need a
+   rendezvous point instead of the exit of the route, that is not
+   implemented.
 6. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
    seeder, relays) so that the application is usable without external
@@ -282,8 +287,7 @@ These are not footnotes, they are the most important part of this document.
 |---|---|---|
 | The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
-| The directory does not learn the receiver | the private route is sealed to the directory | the sender learns the receiver: it is the exit of the route it fetched |
-| Relays learn neither content nor the full path | per hop X25519 + ChaCha20-Poly1305 | a relay sees the size and the timing of its own traffic |
+| No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |

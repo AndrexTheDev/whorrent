@@ -1067,7 +1067,7 @@ mod tests {
             blob: blob.clone(),
         };
         directory
-            .handle_request(&[0u8; 32], &payload)
+            .handle_request(&[0u8; 32], payload)
             .expect("the publisher may publish its route");
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
 
@@ -1077,7 +1077,7 @@ mod tests {
             route_id,
             blob: seal_route(&directory, &impostor, &stolen),
         };
-        assert!(directory.handle_request(&[0u8; 32], &payload).is_err());
+        assert!(directory.handle_request(&[0u8; 32], payload).is_err());
         let routes = directory.directory_routes.lock().unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes.get(&route_id).unwrap().publisher, publisher.identity.keys.public());
@@ -1089,7 +1089,7 @@ mod tests {
             route_id: fresh,
             blob: vec![0u8; 64],
         };
-        assert!(directory.handle_request(&[0u8; 32], &payload).is_err());
+        assert!(directory.handle_request(&[0u8; 32], payload).is_err());
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
     }
 
@@ -1111,7 +1111,7 @@ mod tests {
                 route_id,
                 blob: seal_route(&directory, &publisher, &route),
             };
-            if directory.handle_request(&[0u8; 32], &payload).is_ok() {
+            if directory.handle_request(&[0u8; 32], payload).is_ok() {
                 stored += 1;
             }
         }
