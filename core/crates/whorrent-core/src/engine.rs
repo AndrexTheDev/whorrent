@@ -135,6 +135,22 @@ impl Default for EngineConfig {
     }
 }
 
+/// Smallest frame size the engine accepts.
+///
+/// A frame carries a header of eight bytes and a fragment header of
+/// sixteen bytes, so a frame that is smaller than that cannot hold a
+/// fragment at all.
+pub const MIN_FRAME_SIZE: usize = 64;
+/// Largest frame size the engine accepts.
+///
+/// Every frame of a tunnel is padded to this size, so a large frame size
+/// costs one allocation of that size per frame.
+pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
+/// Largest number of nodes the in process overlay may have.
+pub const MAX_OVERLAY_NODES: usize = 64;
+/// Largest number of index shards a configuration may ask for.
+pub const MAX_INDEX_SHARDS: usize = 32;
+
 impl EngineConfig {
     /// A configuration with a random seed.
     ///
@@ -151,6 +167,46 @@ impl EngineConfig {
             seed: random_seed(),
             ..EngineConfig::default()
         }
+    }
+
+    /// Check the configuration.
+    ///
+    /// The numbers of the configuration decide how much memory the engine
+    /// reserves: every frame is padded to the frame size and every node of
+    /// the overlay carries its own keys and its own queues.  A
+    /// configuration that asks for more than the engine can honour is
+    /// refused with a reason instead of emptying the memory of the process.
+    pub fn validate(&self) -> Result<()> {
+        if self.frame_size < MIN_FRAME_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "the frame size is {}, at least {MIN_FRAME_SIZE} bytes are needed",
+                self.frame_size
+            )));
+        }
+        if self.frame_size > MAX_FRAME_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "the frame size is {}, at most {MAX_FRAME_SIZE} bytes are allowed",
+                self.frame_size
+            )));
+        }
+        if self.overlay_nodes > MAX_OVERLAY_NODES {
+            return Err(Error::InvalidArgument(format!(
+                "the overlay has {} nodes, at most {MAX_OVERLAY_NODES} are allowed",
+                self.overlay_nodes
+            )));
+        }
+        if self.index_shards > MAX_INDEX_SHARDS {
+            return Err(Error::InvalidArgument(format!(
+                "the configuration asks for {} index shards, at most {MAX_INDEX_SHARDS} are allowed",
+                self.index_shards
+            )));
+        }
+        if !self.jitter_rate.is_finite() || self.jitter_rate < 0.0 {
+            return Err(Error::InvalidArgument(
+                "the number of messages per second has to be a finite number".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +352,10 @@ impl Engine {
     /// Create an engine with the in process overlay (directory, seeder and the
     /// client itself).
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>> {
+        // The configuration decides how much memory the engine reserves, a
+        // configuration that asks for more than the engine can honour is
+        // refused before anything is allocated.
+        config.validate()?;
         let mut seed_bytes = [0u8; 32];
         seed_bytes[..8].copy_from_slice(&config.seed.to_be_bytes());
         let seed_bytes = {
@@ -1344,6 +1404,64 @@ mod tests {
             background_threads: false,
             ..EngineConfig::default()
         }
+    }
+
+    #[test]
+    fn a_configuration_that_asks_for_too_much_is_refused() {
+        // The numbers of the configuration decide how much memory the
+        // engine reserves: every frame is padded to the frame size and
+        // every node of the overlay carries its own keys.  A configuration
+        // that asks for more than the engine can honour must be refused
+        // instead of emptying the memory of the process.
+        fn refuse(config: EngineConfig) -> String {
+            match Engine::new(config) {
+                Ok(_) => panic!("the configuration must be refused"),
+                Err(error) => error.to_string(),
+            }
+        }
+
+        let error = refuse(EngineConfig {
+            frame_size: MAX_FRAME_SIZE + 1,
+            ..temp_config("huge-frame")
+        });
+        assert!(
+            error.contains("frame size"),
+            "unexpected error: {error}"
+        );
+
+        let error = refuse(EngineConfig {
+            frame_size: MIN_FRAME_SIZE - 1,
+            ..temp_config("tiny-frame")
+        });
+        assert!(
+            error.contains("frame size"),
+            "unexpected error: {error}"
+        );
+
+        let error = refuse(EngineConfig {
+            overlay_nodes: MAX_OVERLAY_NODES + 1,
+            ..temp_config("huge-overlay")
+        });
+        assert!(error.contains("overlay"), "unexpected error: {error}");
+
+        let error = refuse(EngineConfig {
+            index_shards: MAX_INDEX_SHARDS + 1,
+            ..temp_config("many-shards")
+        });
+        assert!(error.contains("shards"), "unexpected error: {error}");
+
+        let error = refuse(EngineConfig {
+            jitter_rate: f64::NAN,
+            ..temp_config("broken-rate")
+        });
+        assert!(
+            error.contains("messages per second"),
+            "unexpected error: {error}"
+        );
+
+        // The default configuration is accepted.
+        let engine = Engine::new(temp_config("default")).unwrap();
+        engine.shutdown();
     }
 
     #[test]

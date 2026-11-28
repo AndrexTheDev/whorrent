@@ -220,6 +220,14 @@ sizes on the wire do not depend on the payload.  On top of that the sender
 paces its packets and adds jitter, so the *timing* of a transfer does not leak
 the size of the content either.
 
+The configuration of the engine is checked before anything is allocated: the
+frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
+64) and the number of index shards (at most 32) are refused with a reason if
+they are out of range.  A configuration that asks for a frame size of a
+gigabyte would cost one allocation of that size per frame, and a
+configuration that asks for a million nodes would reserve a million keys and
+queues — neither is a value the engine honours.
+
 ---
 
 ## Repository layout

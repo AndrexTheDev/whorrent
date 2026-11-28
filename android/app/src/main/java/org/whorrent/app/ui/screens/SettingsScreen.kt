@@ -97,7 +97,9 @@ fun SettingsScreen(viewModel: WhorrentViewModel, modifier: Modifier = Modifier) 
                     viewModel.restart(
                         settings.copy(
                             dataDirectory = directory,
-                            indexShards = shards.toIntOrNull()?.coerceAtLeast(2) ?: 2,
+                            // The split PIR needs two shards, the core
+                            // refuses a number it cannot honour.
+                            indexShards = shards.toIntOrNull()?.coerceIn(2, 8) ?: 2,
                             jitterRate = jitter.toDoubleOrNull() ?: 6.0
                         )
                     )
