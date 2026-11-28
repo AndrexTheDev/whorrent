@@ -427,8 +427,8 @@ The overhead is above two because the answer of a batch travels twice: once
 over the private route and once over the reply path.  Everything above that
 is the framing, the onion headers and the requests.  The JSON document of the
 first protocol version needed five to seven bytes of the wire for every byte
-of the content — a transfer that used it would have cost three times as
-much.
+of the content — a transfer that used it would have cost more than twice
+as much.
 
 The measurement is part of the pipeline, and the numbers are published as a
 notice of the run, so the traffic of a transfer can be read without the log
