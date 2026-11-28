@@ -23,6 +23,7 @@
 //! security model.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,14 @@ pub const POOL_BLOCKS: usize = 16;
 /// Number of chunk indices that are scanned when a content is forgotten and
 /// its descriptor cannot be read.
 pub const FORGET_SCAN_LIMIT: u64 = 4096;
+/// Version of the metadata file of a content.
+///
+/// Version 1 keeps the descriptor in the file and the entries of the chunks
+/// in a journal of their own.  Version 0 kept both in the same file, so
+/// the file had to be rewritten after every chunk.
+const METADATA_VERSION: u32 = 1;
+/// Size of a block of the keystream that hides the metadata of a content.
+const METADATA_BLOCK: usize = 64;
 
 /// Reference to a file inside the store.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +66,25 @@ pub struct StoredTorrent {
     pub descriptor: TorrentDescriptor,
     /// The blinded chunks that are already stored.
     pub chunks: Vec<ChunkEntry>,
+}
+
+/// The file that holds the metadata of a content.
+///
+/// Version 1 keeps the descriptor in the file and the entries of the chunks
+/// in a journal of their own.  Version 0 is the first version of the file:
+/// it kept the descriptor and the entries of the chunks in the same file,
+/// so the whole file had to be rewritten after every chunk and the cost of
+/// a transfer was quadratic in the number of chunks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MetadataFile {
+    /// Version of the file.
+    #[serde(default)]
+    version: u32,
+    /// The descriptor of the content.
+    descriptor: TorrentDescriptor,
+    /// The entries of the chunks (only the first version of the file).
+    #[serde(default)]
+    chunks: Vec<ChunkEntry>,
 }
 
 /// Reference to a chunk inside the store.
@@ -95,6 +123,8 @@ pub struct StoreStats {
     pub pool_blocks: usize,
     /// Number of descriptors.
     pub descriptors: usize,
+    /// Number of journals that hold the entries of the chunks.
+    pub journals: usize,
     /// Total bytes on disk.
     pub total_bytes: u64,
     /// Bytes occupied by pool blocks.
@@ -129,6 +159,11 @@ pub struct ForensicsReport {
 pub trait StoreBackend: Send + Sync {
     /// Write a file (path relative to the store root).
     fn write(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Append bytes to a file (the file is created when it is missing).
+    ///
+    /// The journal of the chunks of a content grows with every chunk, so
+    /// the metadata of a content is not rewritten again and again.
+    fn append(&self, path: &str, data: &[u8]) -> Result<()>;
     /// Read a file (path relative to the store root).
     fn read(&self, path: &str) -> Result<Vec<u8>>;
     /// Whether the file exists.
@@ -165,6 +200,16 @@ impl FsBackend {
 impl StoreBackend for FsBackend {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         std::fs::write(self.path(path), data)?;
+        Ok(())
+    }
+
+    fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(path))?;
+        file.write_all(data)?;
+        file.flush()?;
         Ok(())
     }
 
@@ -233,6 +278,12 @@ impl StoreBackend for MemBackend {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         let mut files = self.files.lock().expect("store poisoned");
         files.insert(path.to_string(), data.to_vec());
+        Ok(())
+    }
+
+    fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.entry(path.to_string()).or_default().extend_from_slice(data);
         Ok(())
     }
 
@@ -320,6 +371,31 @@ pub fn chunk_keystream(
     out
 }
 
+/// The keystream that hides the metadata of a content.
+///
+/// The entries of the chunks live in a journal that grows with every chunk.
+/// The journal is masked with a stream that is derived from the key of the
+/// content, so that the file looks like the random data of the pool.  The
+/// stream depends on the position of the byte and not on the length of the
+/// file, so a record can be appended to the journal without rewriting it
+/// and without breaking the mask of the records that are already there.
+pub fn metadata_keystream(torrent_key: &[u8; 32], offset: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut position = offset;
+    while out.len() < len {
+        let block = position / METADATA_BLOCK as u64;
+        let inside = (position % METADATA_BLOCK as u64) as usize;
+        let mut material = Vec::with_capacity(20 + 8);
+        material.extend_from_slice(b"whorrent-metadata-v1");
+        material.extend_from_slice(&block.to_be_bytes());
+        let digest = crate::crypto::hmac_sha3_512(torrent_key, &material);
+        let take = (METADATA_BLOCK - inside).min(len - out.len());
+        out.extend_from_slice(&digest[inside..inside + take]);
+        position += take as u64;
+    }
+    out
+}
+
 /// Whether a byte stream repeats with a short period.
 ///
 /// The keystream that hides the mask of a chunk is a pseudo random stream:
@@ -392,6 +468,14 @@ impl BlindedStore {
 
     fn meta_path(&self, name: &str) -> String {
         format!("meta/{name}.meta")
+    }
+
+    /// The path of the journal that holds the entries of the chunks.
+    ///
+    /// The journal is a file of its own so that the metadata of a content
+    /// does not have to be rewritten after every chunk.
+    fn journal_path(&self, name: &str) -> String {
+        format!("meta/{name}.chunks")
     }
 
     /// Deterministic, non guessable name for a chunk file.
@@ -555,8 +639,26 @@ impl BlindedStore {
     ///
     /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
     /// the file looks exactly like the blinded chunk files.
-    pub fn store_descriptor(&self, torrent_key: &[u8; 32], stored: &StoredTorrent) -> Result<FileRef> {
-        let plaintext = serde_json::to_vec(stored)?;
+    ///
+    /// The file holds the descriptor and nothing else: the entries of the
+    /// chunks live in the journal of the content (see
+    /// [`BlindedStore::append_chunk_entry`]), so the file is written once
+    /// and not again after every chunk.
+    pub fn store_descriptor(
+        &self,
+        torrent_key: &[u8; 32],
+        descriptor: &TorrentDescriptor,
+    ) -> Result<FileRef> {
+        // A file of the first version kept the entries of the chunks in the
+        // file itself.  They are moved to the journal, so that a store that
+        // was written by an older client keeps its chunks.
+        let legacy = self.legacy_chunk_entries(torrent_key)?;
+        let file = MetadataFile {
+            version: METADATA_VERSION,
+            descriptor: descriptor.clone(),
+            chunks: Vec::new(),
+        };
+        let plaintext = serde_json::to_vec(&file)?;
         let aead = Aead::derive(torrent_key, b"whorrent-descriptor-store");
         let sealed = aead.seal(&plaintext, b"descriptor")?;
         let mut padding = vec![0u8; 32];
@@ -566,14 +668,142 @@ impl BlindedStore {
         for (index, byte) in blinded.iter_mut().enumerate() {
             *byte ^= padding[index % padding.len()];
         }
-        let mut file = Vec::with_capacity(padding.len() + blinded.len());
-        file.extend_from_slice(&padding);
-        file.extend_from_slice(&blinded);
-        self.backend.write(&self.meta_path(&name), &file)?;
+        let mut file_bytes = Vec::with_capacity(padding.len() + blinded.len());
+        file_bytes.extend_from_slice(&padding);
+        file_bytes.extend_from_slice(&blinded);
+        self.backend.write(&self.meta_path(&name), &file_bytes)?;
+        // The entries of the old file are appended to the journal, so that
+        // they are not lost.  A journal that is already there holds newer
+        // entries, they win.
+        let journal = self.journal_path(&name);
+        if !legacy.is_empty() && !self.backend.exists(&journal) {
+            for entry in legacy {
+                self.append_chunk_entry(torrent_key, &entry)?;
+            }
+        }
         Ok(FileRef {
             path: format!("meta/{name}.meta"),
-            len: file.len() as u32,
+            len: file_bytes.len() as u32,
         })
+    }
+
+    /// The entries of the chunks of a file of the first version.
+    ///
+    /// The first version of the metadata file kept the entries of the
+    /// chunks in the file itself.  They are read once, when the file is
+    /// replaced, and are moved to the journal.
+    fn legacy_chunk_entries(&self, torrent_key: &[u8; 32]) -> Result<Vec<ChunkEntry>> {
+        let name = Self::descriptor_name(torrent_key);
+        let path = self.meta_path(&name);
+        if !self.backend.exists(&path) {
+            return Ok(Vec::new());
+        }
+        let file = self.backend.read(&path)?;
+        if file.len() < 32 {
+            return Ok(Vec::new());
+        }
+        let (padding, blinded) = file.split_at(32);
+        let mut sealed = blinded.to_vec();
+        for (index, byte) in sealed.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let aead = Aead::derive(torrent_key, b"whorrent-descriptor-store");
+        let plaintext = match aead.open(&sealed, b"descriptor") {
+            Ok(plaintext) => plaintext,
+            // A file that cannot be opened is not a file of this content.
+            Err(_) => return Ok(Vec::new()),
+        };
+        let metadata: MetadataFile = match serde_json::from_slice(&plaintext) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if metadata.version >= METADATA_VERSION {
+            return Ok(Vec::new());
+        }
+        Ok(metadata.chunks)
+    }
+
+    /// Append the entry of a chunk to the journal of a content.
+    ///
+    /// The journal grows with every chunk: the metadata of a content is not
+    /// rewritten after every chunk, so the cost of a transfer stays linear
+    /// in the number of chunks.
+    ///
+    /// Every entry is encrypted on its own and bound to the index of its
+    /// chunk, so an entry cannot be moved to another chunk.
+    pub fn append_chunk_entry(
+        &self,
+        torrent_key: &[u8; 32],
+        entry: &ChunkEntry,
+    ) -> Result<()> {
+        let aead = Aead::derive(torrent_key, b"whorrent-chunk-entry-v1");
+        let plaintext = serde_json::to_vec(entry)?;
+        let sealed = aead.seal(&plaintext, &entry.index.to_be_bytes())?;
+        let mut record = Vec::with_capacity(12 + sealed.len());
+        record.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        record.extend_from_slice(&entry.index.to_be_bytes());
+        record.extend_from_slice(&sealed);
+        let path = self.journal_path(&Self::descriptor_name(torrent_key));
+        // The journal is masked with a stream that is derived from the key
+        // of the content, so that it looks like the random data of the
+        // pool.  The stream depends on the position of the byte and not on
+        // the length of the file, so a record can be appended without
+        // rewriting the file.
+        let offset = if self.backend.exists(&path) {
+            self.backend.len(&path)?
+        } else {
+            0
+        };
+        let mask = metadata_keystream(torrent_key, offset, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        self.backend.append(&path, &record)?;
+        Ok(())
+    }
+
+    /// Read the entries of the chunks from the journal of a content.
+    fn load_chunk_entries(&self, torrent_key: &[u8; 32]) -> Result<Vec<ChunkEntry>> {
+        let path = self.journal_path(&Self::descriptor_name(torrent_key));
+        if !self.backend.exists(&path) {
+            return Ok(Vec::new());
+        }
+        let raw = self.backend.read(&path)?;
+        let mask = metadata_keystream(torrent_key, 0, raw.len());
+        let mut plain = raw;
+        for (byte, mask_byte) in plain.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        let aead = Aead::derive(torrent_key, b"whorrent-chunk-entry-v1");
+        let mut entries: Vec<ChunkEntry> = Vec::new();
+        let mut offset = 0usize;
+        while offset < plain.len() {
+            if plain.len() < offset + 12 {
+                return Err(Error::Protocol(
+                    "the journal of the chunks is truncated".into(),
+                ));
+            }
+            let len =
+                u32::from_be_bytes(plain[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+            let index =
+                u64::from_be_bytes(plain[offset + 4..offset + 12].try_into().expect("8 bytes"));
+            offset += 12;
+            if plain.len() < offset + len {
+                return Err(Error::Protocol(
+                    "the journal of the chunks is truncated".into(),
+                ));
+            }
+            let sealed = &plain[offset..offset + len];
+            offset += len;
+            let entry: ChunkEntry =
+                serde_json::from_slice(&aead.open(sealed, &index.to_be_bytes())?)?;
+            // A chunk that is stored again replaces its entry: the masks
+            // are picked at random, so the entry has to describe the file
+            // that is on the disk now.
+            entries.retain(|item| item.index != entry.index);
+            entries.push(entry);
+        }
+        Ok(entries)
     }
 
     /// Load and decrypt a descriptor.
@@ -594,7 +824,18 @@ impl BlindedStore {
         }
         let aead = Aead::derive(torrent_key, b"whorrent-descriptor-store");
         let plaintext = aead.open(&sealed, b"descriptor")?;
-        Ok(serde_json::from_slice(&plaintext)?)
+        let metadata: MetadataFile = serde_json::from_slice(&plaintext)?;
+        // The entries of the chunks live in the journal of the content.  A
+        // file of the first version kept them in the file itself.
+        let chunks = if metadata.version >= METADATA_VERSION {
+            self.load_chunk_entries(torrent_key)?
+        } else {
+            metadata.chunks
+        };
+        Ok(StoredTorrent {
+            descriptor: metadata.descriptor,
+            chunks,
+        })
     }
 
     /// List all files of the store (relative paths).
@@ -621,6 +862,15 @@ impl BlindedStore {
                     "pool" => {
                         stats.pool_blocks += 1;
                         stats.pool_bytes += size;
+                    }
+                    // The journal of the chunks is a file of its own, it is
+                    // counted apart from the descriptor of the content.
+                    "meta" => {
+                        if name.ends_with(".chunks") {
+                            stats.journals += 1;
+                        } else {
+                            stats.descriptors += 1;
+                        }
                     }
                     _ => stats.descriptors += 1,
                 }
@@ -735,6 +985,12 @@ impl BlindedStore {
         let meta = self.meta_path(&name);
         if self.backend.exists(&meta) {
             self.backend.remove(&meta)?;
+        }
+        // The journal of the chunks is removed as well: it links a chunk to
+        // its masks too.
+        let journal = self.journal_path(&name);
+        if self.backend.exists(&journal) {
+            self.backend.remove(&journal)?;
         }
         Ok(())
     }
@@ -962,16 +1218,141 @@ mod tests {
         let store = temp_store("descriptor");
         let key = [9u8; 32];
         let descriptor = TorrentDescriptor::from_bytes("Secret Documentary", b"payload", 64);
-        let stored = StoredTorrent {
-            descriptor: descriptor.clone(),
-            chunks: Vec::new(),
-        };
-        let reference = store.store_descriptor(&key, &stored).unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
         let raw = store.read_raw(&reference.path).unwrap();
         assert!(!raw.is_empty());
         assert!(find_bytes(&raw, b"Secret Documentary").is_none());
         let loaded = store.load_descriptor(&key).unwrap();
         assert_eq!(loaded.descriptor.name, "Secret Documentary");
+    }
+
+    #[test]
+    fn the_metadata_of_a_content_is_not_rewritten_for_every_chunk() {
+        // The metadata of a content used to be rewritten after every chunk:
+        // the file grew with every chunk and was written again and again, so
+        // the cost of a transfer was quadratic in the number of chunks.  The
+        // entries of the chunks live in a journal now, the file of the
+        // descriptor keeps the size it has.
+        let store = temp_store("journal");
+        let key = [7u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Journal Demo", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let before = store.read_raw(&reference.path).unwrap().len();
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..64u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            store.append_chunk_entry(&key, &entry).unwrap();
+        }
+        let after = store.read_raw(&reference.path).unwrap().len();
+        assert_eq!(
+            before, after,
+            "the file of the descriptor must not grow with the chunks"
+        );
+        // The journal holds the entries of the chunks.
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 64);
+        assert_eq!(loaded.descriptor.name, "Journal Demo");
+        // The journal is masked: it does not contain the plaintext of a
+        // chunk and it does not look like a list of records.
+        let journal = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .find(|path| path.ends_with(".chunks"))
+            .expect("the journal of the chunks");
+        let raw = store.read_raw(&journal).unwrap();
+        assert!(find_bytes(&raw, &payload).is_none());
+        assert!(find_bytes(&raw, b"Journal Demo").is_none());
+    }
+
+    #[test]
+    fn an_entry_cannot_be_moved_to_another_chunk() {
+        // Every entry of the journal is bound to the index of its chunk, so
+        // an attacker who can write to the disk cannot move an entry to a
+        // chunk that it does not describe.
+        let store = temp_store("bound");
+        let key = [27u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Bound Demo", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        store.append_chunk_entry(&key, &entry).unwrap();
+        let journal = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .find(|path| path.ends_with(".chunks"))
+            .expect("the journal of the chunks");
+        let raw = store.read_raw(&journal).unwrap();
+        let mask = metadata_keystream(&key, 0, raw.len());
+        let plain: Vec<u8> = raw
+            .iter()
+            .zip(mask.iter())
+            .map(|(byte, mask_byte)| byte ^ mask_byte)
+            .collect();
+        // The index of the first record is the fourth byte of the header.
+        let mut moved = plain.clone();
+        moved[4..12].copy_from_slice(&7u64.to_be_bytes());
+        let mask = metadata_keystream(&key, 0, moved.len());
+        let masked: Vec<u8> = moved
+            .iter()
+            .zip(mask.iter())
+            .map(|(byte, mask_byte)| byte ^ mask_byte)
+            .collect();
+        store.write_raw(&journal, &masked).unwrap();
+        let error = store
+            .load_descriptor(&key)
+            .expect_err("the entry must not open with another index");
+        assert!(
+            error.to_string().contains("crypto"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_store_of_the_first_version_is_still_readable() {
+        // The first version of the metadata file kept the entries of the
+        // chunks in the file itself.  A store that was written by an older
+        // client must still be readable, and its entries must not be lost
+        // when the file is replaced.
+        let store = temp_store("legacy");
+        let key = [31u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Legacy Demo", b"payload", 64);
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+
+        // The file of the first version: the descriptor and the entries of
+        // the chunks in the same document.
+        let legacy = StoredTorrent {
+            descriptor: descriptor.clone(),
+            chunks: vec![entry],
+        };
+        let plaintext = serde_json::to_vec(&legacy).unwrap();
+        let aead = Aead::derive(&key, b"whorrent-descriptor-store");
+        let sealed = aead.seal(&plaintext, b"descriptor").unwrap();
+        let mut padding = vec![0u8; 32];
+        fill_random(&mut padding).unwrap();
+        let mut blinded = sealed.clone();
+        for (index, byte) in blinded.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let mut file = Vec::new();
+        file.extend_from_slice(&padding);
+        file.extend_from_slice(&blinded);
+        store.write_raw(&reference.path, &file).unwrap();
+
+        // The file of the first version is still readable.
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.descriptor.name, "Legacy Demo");
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), payload);
+
+        // The entries are moved to the journal when the file is replaced.
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), payload);
     }
 
     #[test]
@@ -1100,11 +1481,9 @@ mod tests {
         let first = store.put_chunk(&key, 0, &payload).unwrap();
         let third = store.put_chunk(&key, 2, &payload).unwrap();
         let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 64);
-        let stored = StoredTorrent {
-            descriptor: descriptor.clone(),
-            chunks: vec![first, third],
-        };
-        store.store_descriptor(&key, &stored).unwrap();
+        store.store_descriptor(&key, &descriptor).unwrap();
+        store.append_chunk_entry(&key, &first).unwrap();
+        store.append_chunk_entry(&key, &third).unwrap();
         assert!(store
             .list_files()
             .unwrap()

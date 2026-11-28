@@ -287,15 +287,20 @@ mod tests {
 
     #[test]
     fn a_chunk_is_smaller_in_the_compact_format() {
-        let data = vec![7u8; 32 * 1024];
+        // A JSON array of bytes spends three or four characters per byte,
+        // so a chunk of 32 KiB becomes more than 100 KiB of text.
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (100 + (i % 156)) as u8).collect();
         let message = Message::Response {
             request_id: 42,
-            payload: ResponsePayload::Chunk { index: 3, data },
+            payload: ResponsePayload::Chunk {
+                index: 3,
+                data: data.clone(),
+            },
         };
         let compact = encode(&message).expect("the message can be encoded");
         let json = serde_json::to_vec(&message).expect("the message can be encoded");
         assert!(
-            compact.len() * 4 < json.len(),
+            compact.len() * 3 < json.len(),
             "the compact format has to be much smaller: {} against {}",
             compact.len(),
             json.len()
@@ -303,12 +308,11 @@ mod tests {
         let decoded = decode(&compact, 42).expect("the message can be decoded");
         match decoded {
             Message::Response {
-                payload: ResponsePayload::Chunk { index, data },
+                payload: ResponsePayload::Chunk { index, data: decoded },
                 ..
             } => {
                 assert_eq!(index, 3);
-                assert_eq!(data.len(), 32 * 1024);
-                assert!(data.iter().all(|byte| *byte == 7));
+                assert_eq!(decoded, data);
             }
             other => panic!("unexpected message: {other:?}"),
         }

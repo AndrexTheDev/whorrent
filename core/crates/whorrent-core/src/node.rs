@@ -62,6 +62,12 @@ pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
 /// A directory that answers with a huge node list must not be able to
 /// exhaust the memory of the client.
 pub const MAX_ROUTING_TABLE: usize = 512;
+/// Largest number of nodes that the directory keeps in its registry.
+///
+/// The registry of the directory grows with every node that joins the
+/// network.  Without a bound a directory would empty the memory of the
+/// process, and the answer of a node list would grow with it.
+pub const MAX_DIRECTORY_NODES: usize = 4096;
 /// Largest number of frame sizes a node keeps for the padding inspection.
 ///
 /// The counter of the emitted frames is exact, the list of the sizes is a
@@ -430,7 +436,10 @@ pub struct Node {
     /// Directory role: published route blobs.
     pub directory_routes: Mutex<HashMap<[u8; 32], PublishedRoute>>,
     /// Directory role: known nodes.
-    pub directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
+    ///
+    /// The registry is private: it is filled through
+    /// [`Node::register_node`], which keeps it inside its bounds.
+    directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
     /// Application handler.
     handler: Mutex<Option<Arc<dyn RequestHandler>>>,
     /// Random source.
@@ -523,6 +532,26 @@ impl Node {
     /// Known nodes.
     pub fn routing_table(&self) -> Vec<NodeInfo> {
         self.routing.lock().expect("routing poisoned").clone()
+    }
+
+    /// Remember a node in the registry of the directory.
+    ///
+    /// The registry is bounded: a directory that is asked to remember an
+    /// unbounded number of nodes would empty the memory of the process, and
+    /// the answer of a node list would grow with it.  The method reports
+    /// whether the node was remembered.
+    pub fn register_node(&self, info: NodeInfo) -> bool {
+        let mut table = self.directory_nodes.lock().expect("nodes poisoned");
+        if table.len() >= MAX_DIRECTORY_NODES && !table.contains_key(&info.node_id) {
+            return false;
+        }
+        table.insert(info.node_id, info);
+        true
+    }
+
+    /// Number of nodes in the registry of the directory.
+    pub fn directory_node_count(&self) -> usize {
+        self.directory_nodes.lock().expect("nodes poisoned").len()
     }
 
     /// Statistics of this node.
@@ -1216,7 +1245,15 @@ impl Node {
             RequestPayload::NodeList => {
                 let nodes = {
                     let table = self.directory_nodes.lock().expect("nodes poisoned");
-                    table.values().cloned().collect::<Vec<NodeInfo>>()
+                    // The answer is bounded by the size of the routing table
+                    // of the client: a directory that answers with a huge
+                    // node list must not be able to exhaust the memory of
+                    // the client.
+                    table
+                        .values()
+                        .cloned()
+                        .take(MAX_ROUTING_TABLE)
+                        .collect::<Vec<NodeInfo>>()
                 };
                 Ok(ResponsePayload::Nodes { nodes })
             }
@@ -1805,6 +1842,43 @@ mod tests {
                 *stats.emitted_frame_sizes.back().expect("the sample is not empty"),
                 total - 1
             );
+        }
+    }
+
+    #[test]
+    fn the_registry_of_the_directory_is_bounded() {
+        // The registry of the directory grows with every node that joins the
+        // network.  Without a bound a directory would empty the memory of
+        // the process, and the answer of a node list would grow with it.
+        let network = SimNetwork::new([46u8; 32]);
+        let node = build_node(&network, 1);
+        for index in 0..MAX_DIRECTORY_NODES + 8 {
+            let mut public = [0u8; 32];
+            public[0] = (index % 251) as u8;
+            public[1] = (index / 251) as u8;
+            let info = NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", (4000 + (index % 1000)) as u16),
+            };
+            let accepted = node.register_node(info);
+            assert_eq!(
+                accepted,
+                index < MAX_DIRECTORY_NODES,
+                "the node {index} must not be accepted"
+            );
+        }
+        assert_eq!(node.directory_node_count(), MAX_DIRECTORY_NODES);
+        // The answer of a node list is bounded by the size of the routing
+        // table of the client.
+        let response = node
+            .handle_request(&[0u8; 32], RequestPayload::NodeList)
+            .expect("the node list is answered");
+        match response {
+            ResponsePayload::Nodes { nodes } => {
+                assert_eq!(nodes.len(), MAX_ROUTING_TABLE);
+            }
+            other => panic!("unexpected answer: {other:?}"),
         }
     }
 

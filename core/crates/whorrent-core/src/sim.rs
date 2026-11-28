@@ -100,11 +100,8 @@ impl TestOverlay {
                 node.add_node(other.identity.info.clone());
             }
         }
-        {
-            let mut table = directory.directory_nodes.lock().expect("nodes poisoned");
-            for node in &nodes {
-                table.insert(node.identity.node_id, node.identity.info.clone());
-            }
+        for node in &nodes {
+            directory.register_node(node.identity.info.clone());
         }
 
         let stop = Arc::new(AtomicBool::new(false));

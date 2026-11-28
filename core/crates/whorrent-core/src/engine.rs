@@ -411,11 +411,8 @@ impl Engine {
                 node.add_node(other.identity.info.clone());
             }
         }
-        {
-            let mut table = directory.directory_nodes.lock().expect("nodes poisoned");
-            for node in &nodes {
-                table.insert(node.identity.node_id, node.identity.info.clone());
-            }
+        for node in &nodes {
+            directory.register_node(node.identity.info.clone());
         }
 
         // The stop flag is shared with the background workers.
@@ -869,7 +866,13 @@ impl Engine {
             // derived from it.  Every chunk is blinded under this key, and
             // the names of the files cannot be computed from the public
             // content id any more.
-            entry.storage_key = Some(crate::storage::storage_key(&secret));
+            let storage_key = crate::storage::storage_key(&secret);
+            // The descriptor of the content is written once.  The entries of
+            // the chunks are appended to the journal of the content, so the
+            // metadata is not rewritten after every chunk and the cost of a
+            // transfer stays linear in the number of chunks.
+            self.store.store_descriptor(&storage_key, &descriptor)?;
+            entry.storage_key = Some(storage_key);
             entry.status.name = descriptor.name.clone();
             entry.status.size = descriptor.size;
             entry.status.chunk_count = descriptor.chunk_count();
@@ -1040,7 +1043,7 @@ impl Engine {
             None => return Ok(()),
         };
         let descriptor = match &entry.descriptor {
-            Some(descriptor) => descriptor.clone(),
+            Some(descriptor) => descriptor,
             None => return Ok(()),
         };
         // Without the secret there is no key, and without a key nothing is
@@ -1053,6 +1056,10 @@ impl Engine {
         // its hash.  A chunk that does not is never counted as transferred
         // and never written: the check happens before the chunk reaches the
         // disk, so a rejected chunk never leaves a file behind.
+        //
+        // The hash is read without copying the descriptor: the descriptor of
+        // a content with many chunks is big and it must not be copied for
+        // every chunk.
         let expected = descriptor
             .chunks
             .iter()
@@ -1072,18 +1079,18 @@ impl Engine {
         // picked at random, so the entry has to describe the file that is
         // on the disk now.
         chunks.retain(|item| item.index != index);
-        chunks.push(chunk_entry);
-        let stored = StoredTorrent { descriptor, chunks };
-        // The descriptor is written before the chunk counts as transferred:
-        // a chunk that is not described cannot be reconstructed, and the
-        // descriptor is what a cancellation needs to find the file again.
-        self.store.store_descriptor(&storage_key, &stored)?;
+        chunks.push(chunk_entry.clone());
+        // The entry of the chunk is written before the chunk counts as
+        // transferred: a chunk that is not described cannot be
+        // reconstructed.  The entry is appended to the journal of the
+        // content, the metadata is not rewritten after every chunk.
+        self.store.append_chunk_entry(&storage_key, &chunk_entry)?;
         entry.completed.insert(index);
         entry.status.completed = entry.completed.len() as u64;
         // The transfer runs again, the reason of the last failure is not
         // shown any more.
         entry.status.error = None;
-        entry.chunks = stored.chunks;
+        entry.chunks = chunks;
         Ok(())
     }
 
