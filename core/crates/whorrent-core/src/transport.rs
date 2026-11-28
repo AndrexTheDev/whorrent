@@ -61,6 +61,13 @@ pub const MAX_PIECES_PER_MESSAGE: usize = 4096;
 /// fragments cannot fill the memory of the receiver with the bookkeeping
 /// alone.
 const PIECE_OVERHEAD: usize = 64;
+/// Largest number of logical channels a multiplexer keeps.
+///
+/// The channel of a frame is chosen by the peer.  A peer that names a new
+/// channel for every frame fills the table of the receiver with entries
+/// that it never uses again, so the table is limited to a number of
+/// channels that a real conversation needs.
+pub const MAX_CHANNELS: usize = 4096;
 /// Largest number of layers an onion may have.
 ///
 /// An onion carries one encrypted layer per hop and every layer copies the
@@ -686,12 +693,25 @@ impl Mux {
     pub fn open_channel(&mut self) -> u16 {
         let id = self.next_channel;
         self.next_channel = self.next_channel.wrapping_add(1).max(1);
+        if self.channels.len() >= MAX_CHANNELS {
+            // The table is full: the channel is not remembered, the caller
+            // still gets an id that it can use.
+            return id;
+        }
         self.channels.insert(id, 0);
         id
     }
 
     /// Remember an inbound channel.
+    ///
+    /// The channel of a frame is chosen by the peer, so a peer that names
+    /// a new channel for every frame would fill the table of the receiver
+    /// with entries that it never uses again.  The table is therefore
+    /// limited: a channel that does not fit any more is not remembered.
     pub fn accept_channel(&mut self, id: u16) {
+        if self.channels.len() >= MAX_CHANNELS && !self.channels.contains_key(&id) {
+            return;
+        }
         self.channels.entry(id).or_insert(0);
     }
 
@@ -1159,6 +1179,22 @@ mod tests {
             kind: FrameKind::Fragment,
             payload,
         }
+    }
+
+    #[test]
+    fn the_table_of_channels_is_bounded() {
+        // The channel of a frame is chosen by the peer.  A peer that names a
+        // new channel for every frame would fill the table of the receiver
+        // with entries that it never uses again.
+        let mut receiver = Mux::new();
+        for index in 0..(MAX_CHANNELS + 100) {
+            receiver.accept_channel((index % 65535) as u16);
+        }
+        assert!(
+            receiver.channel_count() <= MAX_CHANNELS,
+            "the table holds {} channels",
+            receiver.channel_count()
+        );
     }
 
     #[test]
