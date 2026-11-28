@@ -224,6 +224,13 @@ impl TestOverlay {
                 let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
                 let plaintext = aead.open(&blob, b"descriptor")?;
                 let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+                if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
+                    return Err(Error::Protocol(format!(
+                        "the descriptor has version {}, this client speaks version {}",
+                        descriptor.version,
+                        crate::torrent::DESCRIPTOR_VERSION
+                    )));
+                }
                 if descriptor.chunk_count() == 0 {
                     return Err(Error::Protocol("the descriptor is empty".into()));
                 }
@@ -755,10 +762,19 @@ pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
 
     // A descriptor whose chunk lengths were changed is rejected as well: the
     // content id binds the whole plan of the content, not only its hashes.
-    // A provider that could change the lengths would hand out a file that
-    // does not match the content id.
-    let mut resized = other.clone();
-    resized.chunks[0].len = 1;
+    // The plan stays consistent here — the last chunk is shorter and the
+    // size follows — so only the content id can reject it.  A provider
+    // that could change the lengths would hand out a file that does not
+    // match the content id.
+    let mut resized = overlay.descriptor.clone();
+    let last = resized.chunks.len() - 1;
+    resized.chunks[last].len -= 1;
+    resized.size -= 1;
+    // The provider even recomputes the content id of the descriptor, so
+    // the descriptor is coherent on its own.  Only the content id of the
+    // magnet link does not match any more.
+    let info_hash = resized.compute_info_hash();
+    resized.info_hash = info_hash;
     overlay.substitute_descriptor(resized);
     let resize = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()));
     let resize_rejected = resize.is_err();

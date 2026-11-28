@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -785,16 +785,16 @@ impl Engine {
                 crate::torrent::DESCRIPTOR_VERSION
             )));
         }
-        // The descriptor has to belong to the content that was asked for.
-        // A provider knows the secret of its content and could seal a
-        // descriptor of another content: without this check the client
-        // would store the chunks of the wrong content under the name of the
-        // content it wanted.
         // The descriptor comes from the provider: its plan has to fit
         // together before the client acts on it.  A descriptor with a size
         // that does not match its chunk list or with chunk indices that
         // skip a chunk is refused here, with a reason the user can see.
         descriptor.validate()?;
+        // The descriptor has to belong to the content that was asked for.
+        // A provider knows the secret of its content and could seal a
+        // descriptor of another content: without this check the client
+        // would store the chunks of the wrong content under the name of the
+        // content it wanted.
         descriptor.verify_content_id(&magnet.info_hash)?;
 
         {
@@ -1004,34 +1004,98 @@ impl Engine {
         // the number of written bytes is counted, never reserved.
         descriptor.validate()?;
         let stored = self.store.load_descriptor(&storage_key)?;
-        let mut file = std::fs::File::create(target)?;
-        let mut written = 0u64;
-        for chunk in &descriptor.chunks {
-            let entry = stored
-                .chunks
-                .iter()
-                .find(|item| item.index == chunk.index)
-                .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
-            let data = self.store.get_chunk(entry)?;
-            let digest = crate::crypto::sha3_512(&data);
-            if digest != chunk.hash {
-                return Err(Error::Crypto("chunk integrity check failed".into()));
+        // The file is written next to the target and moved into place at the
+        // end.  A failure in the middle must not leave a half written file
+        // of cleartext behind.
+        let temporary = export_temporary_path(target);
+        match write_export(&self.store, &descriptor, &stored, &temporary) {
+            Ok(bytes) => {
+                move_into_place(&temporary, target)?;
+                Ok(bytes)
             }
-            // The length of the chunk belongs to the plan of the content, it
-            // has to match the data that was stored.  A descriptor that
-            // announces a different length would produce a file that does
-            // not match the content id.
-            if data.len() != chunk.len as usize {
-                return Err(Error::Protocol(
-                    "the chunk does not have the length of the plan".into(),
-                ));
+            Err(error) => {
+                // The cleartext of a half written file must not stay on the
+                // disk.
+                let _ = std::fs::remove_file(&temporary);
+                Err(error)
             }
-            file.write_all(&data)?;
-            written = written.saturating_add(data.len() as u64);
         }
-        file.flush()?;
-        Ok(written)
     }
+}
+
+/// Counter that keeps the name of the temporary file of an export unique.
+static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Build the name of the temporary file of an export.
+///
+/// The temporary file lives next to the target, so that the finished file
+/// can be moved into place without crossing a file system boundary.  The
+/// name carries the process id and a counter, so two exports of the same
+/// target do not write into the same file.
+fn export_temporary_path(target: &std::path::Path) -> std::path::PathBuf {
+    let counter = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(
+        ".whorrent-part.{}.{}",
+        std::process::id(),
+        counter
+    ));
+    std::path::PathBuf::from(name)
+}
+
+/// Move a finished export into place.
+///
+/// The rename replaces the target, so an old file of the same name is
+/// overwritten.  A failed rename leaves the old file alone and removes the
+/// temporary file, so that no half written cleartext stays on the disk.
+fn move_into_place(temporary: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    match std::fs::rename(temporary, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(temporary);
+            Err(Error::Io(error))
+        }
+    }
+}
+
+/// Write the content of a torrent into a file.
+///
+/// The numbers of the descriptor are not trusted: the file is written chunk
+/// by chunk and the number of written bytes is counted, never reserved, and
+/// every chunk has to match the hash and the length of the plan.
+fn write_export(
+    store: &BlindedStore,
+    descriptor: &TorrentDescriptor,
+    stored: &StoredTorrent,
+    target: &std::path::Path,
+) -> Result<u64> {
+    let mut file = std::fs::File::create(target)?;
+    let mut written = 0u64;
+    for chunk in &descriptor.chunks {
+        let entry = stored
+            .chunks
+            .iter()
+            .find(|item| item.index == chunk.index)
+            .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
+        let data = store.get_chunk(entry)?;
+        let digest = crate::crypto::sha3_512(&data);
+        if digest != chunk.hash {
+            return Err(Error::Crypto("chunk integrity check failed".into()));
+        }
+        // The length of the chunk belongs to the plan of the content, it has
+        // to match the data that was stored.  A descriptor that announces a
+        // different length would produce a file that does not match the
+        // content id.
+        if data.len() != chunk.len as usize {
+            return Err(Error::Protocol(
+                "the chunk does not have the length of the plan".into(),
+            ));
+        }
+        file.write_all(&data)?;
+        written = written.saturating_add(data.len() as u64);
+    }
+    file.flush()?;
+    Ok(written)
 }
 
 /// Provider information carried by a magnet link.
@@ -1421,7 +1485,66 @@ mod tests {
             offset = end;
         }
         assert_eq!(offset, exported.len());
+        // The file is written next to the target and moved into place: no
+        // half written file of cleartext may stay behind.
+        let leftovers = std::fs::read_dir(
+            target
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("whorrent-engine-export.bin.whorrent-part")
+        })
+        .count();
+        assert_eq!(leftovers, 0, "no temporary file may stay behind");
         let _ = std::fs::remove_file(&target);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_failed_export_leaves_no_cleartext_behind() {
+        // The export is the one place where cleartext reaches the disk.  A
+        // transfer that is not complete must not write anything at all, and
+        // the file that is written has to be moved into place only after
+        // every chunk was verified.
+        let engine = Engine::new(temp_config("export-fail")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        let target = std::env::temp_dir().join("whorrent-engine-export-fail.bin");
+        let _ = std::fs::remove_file(&target);
+        let error = engine
+            .export(&status.id, &target)
+            .expect_err("an unfinished transfer cannot be exported");
+        assert!(
+            error.to_string().contains("not complete"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !target.exists(),
+            "the target of a failed export must not exist"
+        );
+        let leftovers = std::fs::read_dir(
+            target
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("whorrent-engine-export-fail.bin.whorrent-part")
+        })
+        .count();
+        assert_eq!(leftovers, 0, "no temporary file may stay behind");
         engine.shutdown();
     }
 
@@ -1434,6 +1557,88 @@ mod tests {
         // absurd amount of memory when it exports the content.  The client
         // has to refuse such a descriptor.
         let engine = Engine::new(temp_config("plan")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The provider changes the length of the last chunk and the size of
+        // the content, so the plan stays consistent.  The content id of the
+        // descriptor is left alone: the descriptor does not describe the
+        // content it claims to describe any more.
+        {
+            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let content = provider.as_mut().expect("the engine serves a content");
+            let last = content.descriptor.chunks.len() - 1;
+            content.descriptor.chunks[last].len -= 1;
+            content.descriptor.size -= 1;
+        }
+
+        // The descriptor is dropped, so the next attempt fetches it again.
+        {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.descriptor = None;
+            entry.status.state = TorrentStateKind::Paused;
+        }
+
+        let error = engine
+            .resume(&status.id)
+            .expect_err("the changed plan has to be rejected");
+        assert!(
+            error.to_string().contains("content id"),
+            "unexpected error: {error}"
+        );
+        // The failure stays visible and the transfer can be retried.
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the torrent stays in the list");
+        assert!(
+            listed[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("content id"),
+            "the reason of the failure has to be visible: {:?}",
+            listed[0].error
+        );
+
+        // The provider is smarter now: it recomputes the content id of the
+        // descriptor, so the descriptor is coherent on its own.  Only the
+        // content id of the magnet link does not match any more.
+        {
+            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let content = provider.as_mut().expect("the engine serves a content");
+            let info_hash = content.descriptor.compute_info_hash();
+            content.descriptor.info_hash = info_hash;
+        }
+        {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.descriptor = None;
+            entry.status.state = TorrentStateKind::Paused;
+        }
+        let error = engine
+            .resume(&status.id)
+            .expect_err("the changed plan has to be rejected");
+        assert!(
+            error.to_string().contains("another content"),
+            "unexpected error: {error}"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_descriptor_that_does_not_fit_together_is_refused() {
+        // A descriptor whose plan does not fit together is refused before
+        // the client acts on it.  The size of the content is a number the
+        // provider chose: a client that believed it would try to reserve
+        // that amount of memory when the content was exported.
+        let engine = Engine::new(temp_config("incoherent")).unwrap();
         let hits = engine.search("whorrent").unwrap();
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
@@ -1458,14 +1663,13 @@ mod tests {
 
         let error = engine
             .resume(&status.id)
-            .expect_err("the changed plan has to be rejected");
+            .expect_err("the incoherent descriptor has to be rejected");
         assert!(
             error.to_string().contains("descriptor"),
             "unexpected error: {error}"
         );
-        // The failure stays visible and the transfer can be retried.
+        // The reason of the refusal is visible to the user.
         let listed = engine.list_torrents();
-        assert_eq!(listed.len(), 1, "the torrent stays in the list");
         assert!(
             listed[0]
                 .error

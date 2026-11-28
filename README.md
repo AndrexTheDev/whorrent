@@ -112,6 +112,18 @@ interface and is never used silently.
   chunk either: the exported file always matches the content id that was
   asked for.  A descriptor whose plan does not fit together is refused
   with a reason the user can see.
+* The **descriptor carries a format version**.  Version 3 binds the whole
+  chunk plan into the content id, version 2 bound only the hashes of the
+  chunks and the name.  The two are not compatible: a content that was
+  shared with a client of version 2 has to be shared again.  A client
+  refuses a descriptor of another version with a clear reason instead of
+  misreading it.
+* The **export is staged**.  The cleartext of a content is written to a
+  temporary file next to the target and moved into place only after every
+  chunk was verified against the plan.  A failure in the middle removes
+  the temporary file, so a half written file of cleartext does not stay
+  on the disk.  A process that is killed while it writes leaves the
+  temporary file behind — it is not scavenged at startup.
 * The **directory is bounded**.  Anybody who can seal a blob may deposit a
   route, so the registry limits the number of routes, the number of routes
   of a single publisher and the number of bytes it keeps.  Without these

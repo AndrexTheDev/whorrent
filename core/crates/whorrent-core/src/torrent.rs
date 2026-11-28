@@ -418,6 +418,16 @@ impl TorrentDescriptor {
         if self.chunk_size == 0 {
             return Err(Error::Protocol("the descriptor has no chunk size".into()));
         }
+        if self.chunks.is_empty() {
+            // A content without a chunk is empty, that is the only plan that
+            // may have no chunk at all.
+            if self.size != 0 {
+                return Err(Error::Protocol(
+                    "the descriptor describes no chunk but a content".into(),
+                ));
+            }
+            return Ok(());
+        }
         let mut total: u64 = 0;
         for (position, chunk) in self.chunks.iter().enumerate() {
             // The indices have to be consecutive: the client asks for the
@@ -654,9 +664,32 @@ mod tests {
         assert!(empty.validate().is_err());
 
         // A content without a chunk size.
-        let mut unsized = descriptor.clone();
-        unsized.chunk_size = 0;
-        assert!(unsized.validate().is_err());
+        let mut without_chunk_size = descriptor.clone();
+        without_chunk_size.chunk_size = 0;
+        assert!(without_chunk_size.validate().is_err());
+    }
+
+    #[test]
+    fn a_plan_without_a_chunk_describes_an_empty_content() {
+        // A content of zero bytes has no chunk.  That is the only plan that
+        // may have no chunk at all: a descriptor without a chunk that
+        // claims a content would let a provider announce a size that no
+        // chunk ever fills.
+        let empty = TorrentDescriptor::from_bytes("empty", &[], 256);
+        assert_eq!(empty.chunk_count(), 0);
+        assert_eq!(empty.size, 0);
+        assert!(empty.validate().is_ok());
+
+        // The same plan with a content that is not empty is refused.
+        let mut lying = empty.clone();
+        lying.size = 4096;
+        assert!(lying.validate().is_err());
+
+        // A plan without a chunk and without a chunk size is refused as
+        // well, even when the content is empty.
+        let mut without_chunk_size = empty.clone();
+        without_chunk_size.chunk_size = 0;
+        assert!(without_chunk_size.validate().is_err());
     }
 
     #[test]
