@@ -355,6 +355,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
 | `whorrent-node selftest` | the eight adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
+| `whorrent-node bench` | the traffic of a transfer is measured and published as a notice of the run |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
@@ -408,14 +409,30 @@ The transport and the store have their own regressions, they are part of
 simulator of the engine — no socket is opened, so the numbers describe the
 protocol and not the machine:
 
-The output names the size of the content, the number of messages, the number
-of packets, the number of relayed packets, the number of onion layers, the
-number of bytes on the wire, the ratio between the bytes on the wire and the
-size of the content, and the wall clock of the transfer.
+```text
+== whorrent benchmark ==
+  content           : 98304 bytes in 3 chunks
+  chunks stored     : 3
+  messages sent     : 10
+  packets sent      : 11
+  packets relayed   : 10
+  packets on the wire: 21
+  onion layers      : 21
+  bytes on the wire : 225474
+  wire overhead     : 2.294 of the payload
+  wall clock        : 0.592 s
+```
 
 The overhead is above two because the answer of a batch travels twice: once
 over the private route and once over the reply path.  Everything above that
-is the framing, the onion headers and the requests.
+is the framing, the onion headers and the requests.  The JSON document of the
+first protocol version needed five to seven bytes of the wire for every byte
+of the content — a transfer that used it would have cost three times as
+much.
+
+The measurement is part of the pipeline, and the numbers are published as a
+notice of the run, so the traffic of a transfer can be read without the log
+of the runner.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
