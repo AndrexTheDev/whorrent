@@ -40,6 +40,22 @@ pub const CONTROL_CHANNEL: u16 = 1;
 pub const RESPONSE_TAG: u8 = 0xA7;
 /// Length of the cleartext response header (tag + request id).
 pub const RESPONSE_HEADER_LEN: usize = 9;
+/// Largest route blob that the directory accepts.
+pub const MAX_ROUTE_BLOB: usize = 64 * 1024;
+/// Largest number of routes that the directory keeps.
+pub const MAX_DIRECTORY_ROUTES: usize = 4096;
+
+/// A route blob that a publisher deposited in the directory.
+///
+/// The publisher is remembered so that a route cannot be taken over by
+/// somebody else.
+#[derive(Clone, Debug)]
+pub struct PublishedRoute {
+    /// The public key of the publisher that sealed the blob.
+    pub publisher: [u8; 32],
+    /// The sealed route.
+    pub blob: Vec<u8>,
+}
 
 /// Request payloads exchanged inside the tunnel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,7 +238,7 @@ pub struct Node {
     /// Session keys of outgoing requests.
     sessions: Mutex<HashMap<u64, [u8; 32]>>,
     /// Directory role: published route blobs.
-    pub directory_routes: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    pub directory_routes: Mutex<HashMap<[u8; 32], PublishedRoute>>,
     /// Directory role: known nodes.
     pub directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
     /// Application handler.
@@ -834,8 +850,48 @@ impl Node {
     fn handle_request(&self, session_key: &[u8; 32], payload: RequestPayload) -> Result<ResponsePayload> {
         match &payload {
             RequestPayload::PublishRoute { route_id, blob } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                if blob.len() < 32 + crate::crypto::TAG_LEN {
+                    return Err(Error::Protocol("the published route is truncated".into()));
+                }
+                if blob.len() > MAX_ROUTE_BLOB {
+                    return Err(Error::Protocol("the published route is too large".into()));
+                }
+                // The blob opens only with the shared secret of the publisher
+                // and the directory, so the directory learns that the sender
+                // of the blob holds the private key of the public key it
+                // carries.  A blob that does not open is not published.
+                let mut publisher = [0u8; 32];
+                publisher.copy_from_slice(&blob[0..32]);
+                let shared = self.identity.keys.diffie_hellman(&publisher)?;
+                let key = derive_key(&shared, b"whorrent-directory-v1");
+                let aead = Aead::new(key);
+                aead.open(&blob[32..], b"route")?;
                 let mut routes = self.directory_routes.lock().expect("routes poisoned");
-                routes.insert(*route_id, blob.clone());
+                // A route belongs to the publisher that sealed it.  Another
+                // publisher cannot take a route over: otherwise anybody who
+                // knows the route id could replace the route of a content
+                // with a route of their own and learn who downloads it.
+                if let Some(existing) = routes.get(route_id) {
+                    if existing.publisher != publisher {
+                        return Err(Error::InvalidArgument(
+                            "the route id belongs to another publisher".into(),
+                        ));
+                    }
+                } else if routes.len() >= MAX_DIRECTORY_ROUTES {
+                    return Err(Error::Protocol(
+                        "the directory holds too many published routes".into(),
+                    ));
+                }
+                routes.insert(
+                    *route_id,
+                    PublishedRoute {
+                        publisher,
+                        blob: blob.clone(),
+                    },
+                );
                 Ok(ResponsePayload::Ok)
             }
             RequestPayload::FetchRoute {
@@ -846,7 +902,7 @@ impl Node {
                     let routes = self.directory_routes.lock().expect("routes poisoned");
                     routes
                         .get(route_id)
-                        .cloned()
+                        .map(|route| route.blob.clone())
                         .ok_or_else(|| Error::NotFound("unknown route id".into()))?
                 };
                 if self.directory().is_none() {
@@ -933,5 +989,136 @@ impl Node {
             self.net.send(&hops[0].addr, &onion);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::SimNetwork;
+
+    fn build_node(network: &SimNetwork, seed: u8) -> Arc<Node> {
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let mut node_seed = [0u8; 32];
+        node_seed[0] = seed;
+        Arc::new(
+            Node::new(
+                Arc::new(handle) as Arc<dyn Net>,
+                addr,
+                NodeConfig {
+                    padding: PaddingPolicy::None,
+                    latency: LatencyPolicy::Immediate,
+                    safety_hops: 0,
+                    private_hops: 1,
+                    request_timeout: Duration::from_secs(2),
+                },
+                node_seed,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Seal a route for the directory the way a publisher does.
+    fn seal_route(directory: &Node, publisher: &Node, route: &PrivateRoute) -> Vec<u8> {
+        let shared = publisher
+            .identity
+            .keys
+            .diffie_hellman(&directory.identity.keys.public())
+            .unwrap();
+        let key = derive_key(&shared, b"whorrent-directory-v1");
+        let aead = Aead::new(key);
+        let sealed = aead
+            .seal(&serde_json::to_vec(route).unwrap(), b"route")
+            .unwrap();
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&publisher.identity.keys.public());
+        blob.extend_from_slice(&sealed);
+        blob
+    }
+
+    fn sample_route(publisher: &Node, route_id: [u8; 32]) -> PrivateRoute {
+        PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: publisher.identity.node_id,
+                public_key: publisher.identity.keys.public(),
+                addr: publisher.identity.info.addr.clone(),
+            },
+            route_id,
+        }
+    }
+
+    #[test]
+    fn a_route_belongs_to_the_publisher_that_sealed_it() {
+        let network = SimNetwork::new([5u8; 32]);
+        let directory = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        let impostor = build_node(&network, 3);
+        // The directory needs to know itself to re-seal a route.
+        directory.set_directory(directory.identity.info.clone());
+
+        let route_id = [9u8; 32];
+        let route = sample_route(&publisher, route_id);
+        let blob = seal_route(&directory, &publisher, &route);
+        // The publisher deposits its route.
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: blob.clone(),
+        };
+        directory
+            .handle_request(&[0u8; 32], &payload)
+            .expect("the publisher may publish its route");
+        assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+
+        // An impostor that knows the route id cannot take the route over.
+        let stolen = sample_route(&impostor, route_id);
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: seal_route(&directory, &impostor, &stolen),
+        };
+        assert!(directory.handle_request(&[0u8; 32], &payload).is_err());
+        let routes = directory.directory_routes.lock().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes.get(&route_id).unwrap().publisher, publisher.identity.keys.public());
+        assert_eq!(routes.get(&route_id).unwrap().blob, blob);
+
+        // A blob that does not open is not published at all.
+        let fresh = [11u8; 32];
+        let payload = RequestPayload::PublishRoute {
+            route_id: fresh,
+            blob: vec![0u8; 64],
+        };
+        assert!(directory.handle_request(&[0u8; 32], &payload).is_err());
+        assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_directory_does_not_store_unbounded_routes() {
+        let network = SimNetwork::new([6u8; 32]);
+        let directory = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        directory.set_directory(directory.identity.info.clone());
+
+        let mut stored = 0usize;
+        for index in 0..(MAX_DIRECTORY_ROUTES + 8) {
+            let mut route_id = [0u8; 32];
+            route_id[0] = (index % 251) as u8;
+            route_id[1] = (index / 251) as u8;
+            route_id[2] = (index / (251 * 251)) as u8;
+            let route = sample_route(&publisher, route_id);
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                blob: seal_route(&directory, &publisher, &route),
+            };
+            if directory.handle_request(&[0u8; 32], &payload).is_ok() {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, MAX_DIRECTORY_ROUTES);
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_DIRECTORY_ROUTES
+        );
     }
 }
