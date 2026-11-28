@@ -322,33 +322,23 @@ impl RequestHandler for QaProvider {
                     },
                 })
             }
-            RequestPayload::Chunk { index, proof } => {
+            RequestPayload::Chunk {
+                index,
+                proof,
+                extra,
+            } => {
                 // The route of a content is not a secret, so the chunks are
                 // only served to a peer that proves that it holds the magnet
-                // secret.
-                if !crate::torrent::verify_chunk_proof(
+                // secret.  Every chunk of a batch carries its own proof.
+                crate::node::serve_chunk_batch(
                     &self.secret,
                     &self.descriptor.info_hash,
+                    self.descriptor.chunk_size,
+                    &self.data,
                     *index,
                     proof,
-                ) {
-                    return Err(Error::Protocol(
-                        "the request does not prove the knowledge of the secret".into(),
-                    ));
-                }
-                // The index comes from the network: the range of the chunk
-                // is computed with a checked multiplication, an index that
-                // does not address a chunk is refused.
-                let (start, end) = crate::torrent::chunk_range(
-                    *index,
-                    self.descriptor.chunk_size,
-                    self.data.len(),
+                    extra,
                 )
-                .ok_or_else(|| Error::NotFound("chunk index out of range".into()))?;
-                Ok(ResponsePayload::Chunk {
-                    index: *index,
-                    data: self.data[start..end].to_vec(),
-                })
             }
             other => Err(Error::Unsupported(format!(
                 "the QA provider does not handle {other:?}"
@@ -957,7 +947,11 @@ pub fn scenario_chunk_access() -> Result<ScenarioResult> {
     let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, 0);
     let granted = overlay.client.request(
         &hops,
-        RequestPayload::Chunk { index: 0, proof },
+        RequestPayload::Chunk {
+            index: 0,
+            proof,
+            extra: Vec::new(),
+        },
         Duration::from_secs(4),
     );
     let served = matches!(
@@ -975,6 +969,7 @@ pub fn scenario_chunk_access() -> Result<ScenarioResult> {
         RequestPayload::Chunk {
             index: 0,
             proof: [0u8; 32],
+            extra: Vec::new(),
         },
         Duration::from_secs(4),
     );
@@ -991,6 +986,7 @@ pub fn scenario_chunk_access() -> Result<ScenarioResult> {
         RequestPayload::Chunk {
             index: 0,
             proof: wrong_index,
+            extra: Vec::new(),
         },
         Duration::from_secs(4),
     );
@@ -1062,6 +1058,9 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
         payload: RequestPayload::Descriptor {
             descriptor_id: overlay.descriptor_id,
         },
+        // The peer of the first protocol version does not know the compact
+        // format, the answer stays a JSON document.
+        wire_version: 0,
     };
     let payload = serde_json::to_vec(&message)?;
     let mut mux = Mux::new();

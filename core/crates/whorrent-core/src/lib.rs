@@ -27,6 +27,7 @@ pub mod sim;
 pub mod storage;
 pub mod torrent;
 pub mod transport;
+pub mod wire;
 
 pub use error::{Error, Result};
 

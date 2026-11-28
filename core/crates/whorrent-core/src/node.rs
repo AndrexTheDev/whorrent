@@ -29,6 +29,7 @@ use crate::transport::{
     wrap_onion, unwrap_onion, CompiledRoute, Frame, FrameKind, LatencyPolicy, Mux, NodeAddr,
     NodeId, NodeInfo, PaddingPolicy, PrivateRoute, RouteHop, SafetyRoute, DEFAULT_FRAME_SIZE,
 };
+use crate::wire;
 
 /// Channel used for control frames.
 pub const CONTROL_CHANNEL: u16 = 1;
@@ -77,6 +78,18 @@ pub const MAX_EMITTED_FRAME_SIZES: usize = 1024;
 /// agreements and a quadratic amount of copying.  A real reply path has a
 /// handful of relays, so a longer one is malformed and is dropped.
 pub const MAX_REPLY_PATH: usize = 16;
+/// Largest number of chunks that one request may ask for.
+///
+/// The chunks of a batch travel in a single message, so the number of
+/// messages - and with it the number of delays of the mid latency shaping -
+/// does not grow with the number of chunks.  The batch is bounded, so a
+/// request cannot make the provider build an endless answer.
+pub const MAX_CHUNK_BATCH: usize = 16;
+/// Largest number of bytes that the answer of a batched request may carry.
+///
+/// The bound keeps the answer of a batch inside the budget of the
+/// reassembly buffer of the receiver.
+pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
 /// A route blob that a publisher deposited in the directory.
 ///
@@ -88,6 +101,27 @@ pub struct PublishedRoute {
     pub publisher: [u8; 32],
     /// The sealed route.
     pub blob: Vec<u8>,
+}
+
+/// A chunk that is asked for.
+///
+/// Every chunk of a request carries its own proof, so a peer that may read
+/// one chunk does not learn anything about the others.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkRequest {
+    /// Index of the chunk.
+    pub index: u64,
+    /// Proof that the requester knows the secret of the content.
+    pub proof: [u8; 32],
+}
+
+/// A chunk of the content that travels through the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkData {
+    /// Index of the chunk.
+    pub index: u64,
+    /// Chunk payload.
+    pub data: Vec<u8>,
 }
 
 /// Request payloads exchanged inside the tunnel.
@@ -114,7 +148,12 @@ pub enum RequestPayload {
         /// Identifier of the descriptor.
         descriptor_id: [u8; 16],
     },
-    /// Request a single chunk.
+    /// Request one or more chunks.
+    ///
+    /// The first chunk is named by the request itself, the other chunks of
+    /// the batch are listed in `extra`.  A peer of the first protocol
+    /// version does not know the field and answers with the single chunk
+    /// that was asked for.
     Chunk {
         /// Index of the chunk.
         index: u64,
@@ -123,6 +162,9 @@ pub enum RequestPayload {
         /// The route of a content is not a secret, so the chunks are only
         /// served to a peer that can prove that it holds the magnet secret.
         proof: [u8; 32],
+        /// The other chunks of the batch.
+        #[serde(default)]
+        extra: Vec<ChunkRequest>,
     },
     /// Ping used for liveness checks of the *directory* only (never towards a
     /// private route hop, see the QA scenario "liveness ping leak").
@@ -159,6 +201,14 @@ pub enum ResponsePayload {
         /// Chunk payload.
         data: Vec<u8>,
     },
+    /// Several chunks of the content.
+    ///
+    /// The answer of a batched request.  A peer of the first protocol
+    /// version never receives this payload: it never asks for a batch.
+    Chunks {
+        /// The chunks of the batch.
+        chunks: Vec<ChunkData>,
+    },
     /// Acknowledgement.
     Ok,
 }
@@ -176,6 +226,13 @@ pub enum Message {
         request_id: u64,
         /// The actual payload.
         payload: RequestPayload,
+        /// The wire format that the sender understands.
+        ///
+        /// A peer of the first protocol version does not know the field
+        /// and answers with the JSON document, so the two generations of
+        /// clients can talk to each other.
+        #[serde(default)]
+        wire_version: u8,
     },
     /// A response to a request.
     Response {
@@ -202,6 +259,84 @@ pub trait RequestHandler: Send + Sync {
         session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload>;
+}
+
+/// Serve the chunks that a request asks for.
+///
+/// The first chunk is named by the request itself, the other chunks of the
+/// batch are listed in `extra`.  Every chunk of the batch carries its own
+/// proof of the knowledge of the secret, so a proof for one chunk does not
+/// open another one.
+///
+/// A request that asks for a single chunk is answered with the single chunk
+/// payload of the first protocol version, so that a peer of the first
+/// version understands the answer.
+pub fn serve_chunk_batch(
+    secret: &[u8; crate::torrent::SECRET_LEN],
+    info_hash: &[u8; crate::torrent::CONTENT_ID_LEN],
+    chunk_size: u32,
+    data: &[u8],
+    index: u64,
+    proof: &[u8; 32],
+    extra: &[ChunkRequest],
+) -> Result<ResponsePayload> {
+    if extra.len() >= MAX_CHUNK_BATCH {
+        return Err(Error::Protocol(format!(
+            "the request asks for {} chunks, at most {MAX_CHUNK_BATCH} are allowed",
+            extra.len() + 1
+        )));
+    }
+    let mut wanted: Vec<(u64, &[u8; 32])> = Vec::with_capacity(extra.len() + 1);
+    wanted.push((index, proof));
+    for request in extra {
+        wanted.push((request.index, &request.proof));
+    }
+    let mut chunks: Vec<ChunkData> = Vec::with_capacity(wanted.len());
+    let mut bytes = 0usize;
+    for (position, (chunk_index, chunk_proof)) in wanted.iter().enumerate() {
+        // The route of a content is not a secret: the chunks are only
+        // served to a peer that proves that it holds the magnet secret.
+        if !crate::torrent::verify_chunk_proof(secret, info_hash, *chunk_index, chunk_proof) {
+            return Err(Error::Protocol(
+                "the request does not prove the knowledge of the secret".into(),
+            ));
+        }
+        // The index comes from the network: the range of the chunk is
+        // computed with a checked multiplication, an index that does not
+        // address a chunk of the content is refused instead of wrapping
+        // around.
+        let (start, end) = match crate::torrent::chunk_range(*chunk_index, chunk_size, data.len())
+        {
+            Some(range) => range,
+            None if position == 0 => {
+                return Err(Error::NotFound("chunk index out of range".into()))
+            }
+            // A chunk of the batch that does not exist is skipped: the
+            // requester asks for it again.
+            None => continue,
+        };
+        let length = end - start;
+        if position > 0 && bytes + length > MAX_BATCH_BYTES {
+            // The batch is full, the remaining chunks are asked for again.
+            break;
+        }
+        bytes += length;
+        chunks.push(ChunkData {
+            index: *chunk_index,
+            data: data[start..end].to_vec(),
+        });
+    }
+    if extra.is_empty() {
+        // The first protocol version knows a single chunk only.
+        let only = chunks.into_iter().next().ok_or_else(|| {
+            Error::NotFound("the chunk does not exist in the content".into())
+        })?;
+        return Ok(ResponsePayload::Chunk {
+            index: only.index,
+            data: only.data,
+        });
+    }
+    Ok(ResponsePayload::Chunks { chunks })
 }
 
 /// Statistics of a node.
@@ -693,6 +828,7 @@ impl Node {
                 reply_path,
                 request_id,
                 payload: payload.clone(),
+                wire_version: wire::WIRE_VERSION,
             };
             if let Err(error) = self.send_message(hops, &envelope) {
                 last_error = error;
@@ -894,7 +1030,10 @@ impl Node {
             if let Some(session_key) = session {
                 let aead = Aead::new(session_key);
                 let plaintext = aead.open(&payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes())?;
-                let message: Message = serde_json::from_slice(&plaintext)?;
+                // The answer is either a compact document or the JSON
+                // document of the first protocol version.  The first byte
+                // decides which one it is.
+                let message = wire::decode(&plaintext, request_id)?;
                 let sender = self
                     .pending
                     .lock()
@@ -916,6 +1055,7 @@ impl Node {
                 reply_path,
                 request_id,
                 payload,
+                wire_version,
             } => {
                 // The reply path is part of the message and therefore chosen
                 // by the peer on the other side.  It is checked before any
@@ -930,6 +1070,10 @@ impl Node {
                         MAX_REPLY_PATH
                     )));
                 }
+                // A peer that announces the compact format gets a compact
+                // answer, a peer of the first protocol version gets the
+                // JSON document it understands.
+                let compact = wire_version >= wire::WIRE_VERSION;
                 let shared = self.identity.keys.diffie_hellman(&session_pub)?;
                 let session_key = derive_key(&shared, b"whorrent-session-v1");
                 let response = self.handle_request(&session_key, payload);
@@ -943,7 +1087,7 @@ impl Node {
                         message: error.to_string(),
                     },
                 };
-                self.send_response(&reply_path, &reply, &session_key, request_id)?;
+                self.send_response(&reply_path, &reply, &session_key, request_id, compact)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -1093,6 +1237,7 @@ impl Node {
         message: &Message,
         session_key: &[u8; 32],
         request_id: u64,
+        compact: bool,
     ) -> Result<()> {
         if reply_path.is_empty() {
             return Err(Error::Protocol("reply path is empty".into()));
@@ -1107,7 +1252,19 @@ impl Node {
                 MAX_REPLY_PATH
             )));
         }
-        let plaintext = serde_json::to_vec(message)?;
+        // The compact format carries the bulk data as raw bytes, the JSON
+        // document is the fallback for a peer of the first protocol
+        // version.  A message that the compact format does not know falls
+        // back to the JSON document as well: the peer detects the format by
+        // the first byte of the answer.
+        let plaintext = if compact {
+            match wire::encode(message) {
+                Ok(plaintext) => plaintext,
+                Err(_) => serde_json::to_vec(message)?,
+            }
+        } else {
+            serde_json::to_vec(message)?
+        };
         let aead = Aead::new(*session_key);
         let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
         let mut payload = Vec::with_capacity(RESPONSE_HEADER_LEN + sealed.len());
@@ -1569,6 +1726,7 @@ mod tests {
             reply_path,
             request_id: 7,
             payload: RequestPayload::NodeList,
+            wire_version: 0,
         };
         Frame {
             channel: CONTROL_CHANNEL,
@@ -1648,5 +1806,234 @@ mod tests {
                 total - 1
             );
         }
+    }
+
+    /// The secret of the content that the test server serves.
+    const TEST_SECRET: [u8; crate::torrent::SECRET_LEN] = [5u8; 20];
+    /// The content id of the content that the test server serves.
+    const TEST_INFO_HASH: [u8; crate::torrent::CONTENT_ID_LEN] = [6u8; 64];
+    /// The size of a chunk of the test content.
+    const TEST_CHUNK_SIZE: u32 = 32 * 1024;
+
+    /// A server that hands out the chunks of a fixed payload.
+    struct ChunkServer {
+        data: Vec<u8>,
+    }
+
+    impl RequestHandler for ChunkServer {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            match payload {
+                RequestPayload::Chunk {
+                    index,
+                    proof,
+                    extra,
+                } => serve_chunk_batch(
+                    &TEST_SECRET,
+                    &TEST_INFO_HASH,
+                    TEST_CHUNK_SIZE,
+                    &self.data,
+                    *index,
+                    proof,
+                    extra,
+                ),
+                other => Err(Error::Unsupported(format!("{other:?}"))),
+            }
+        }
+    }
+
+    /// The proof of a chunk of the test content.
+    fn test_proof(index: u64) -> [u8; 32] {
+        crate::torrent::chunk_proof(&TEST_SECRET, &TEST_INFO_HASH, index)
+    }
+
+    /// Two nodes that can talk to each other.
+    ///
+    /// The pump drives the network of both nodes while a request is
+    /// pending, exactly like the background worker of a real client.
+    fn build_pair(network: &SimNetwork) -> (Arc<Node>, Arc<Node>) {
+        let client = build_node(network, 41);
+        let server = build_node(network, 42);
+        let handles = vec![client.clone(), server.clone()];
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        client.set_pump(pump.clone());
+        server.set_pump(pump);
+        (client, server)
+    }
+
+    #[test]
+    fn a_batch_of_chunks_is_answered_in_one_message() {
+        // The chunks of a batch travel in a single answer: the number of
+        // messages - and with it the number of delays of the mid latency
+        // shaping - does not grow with the number of chunks.
+        let network = SimNetwork::new([43u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..96 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data: data.clone() }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request(
+                &hops,
+                RequestPayload::Chunk {
+                    index: 0,
+                    proof: test_proof(0),
+                    extra: vec![
+                        ChunkRequest {
+                            index: 1,
+                            proof: test_proof(1),
+                        },
+                        ChunkRequest {
+                            index: 2,
+                            proof: test_proof(2),
+                        },
+                    ],
+                },
+                Duration::from_secs(2),
+            )
+            .expect("the batch is answered");
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Chunks { chunks },
+                ..
+            } => {
+                assert_eq!(chunks.len(), 3, "the whole batch has to be answered");
+                assert_eq!(chunks[0].index, 0);
+                assert_eq!(chunks[1].index, 1);
+                assert_eq!(chunks[2].index, 2);
+                assert_eq!(chunks[0].data, data[0..32 * 1024].to_vec());
+                assert_eq!(chunks[2].data, data[64 * 1024..96 * 1024].to_vec());
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_with_a_wrong_proof_is_refused() {
+        // Every chunk of a batch carries its own proof.  A peer that does
+        // not know the secret must not get any chunk of the batch.
+        let network = SimNetwork::new([44u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..96 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request(
+                &hops,
+                RequestPayload::Chunk {
+                    index: 0,
+                    proof: test_proof(0),
+                    extra: vec![ChunkRequest {
+                        index: 1,
+                        proof: [0u8; 32],
+                    }],
+                },
+                Duration::from_secs(2),
+            )
+            .expect("the request is answered");
+        match response {
+            Message::Error { message, .. } => assert!(
+                message.contains("does not prove"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("the batch must be refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_that_is_too_large_is_refused() {
+        // The batch is bounded, so a request cannot make the provider build
+        // an endless answer.
+        let data: Vec<u8> = vec![0u8; 1024];
+        let extra: Vec<ChunkRequest> = (0..MAX_CHUNK_BATCH)
+            .map(|offset| ChunkRequest {
+                index: offset as u64 + 1,
+                proof: test_proof(offset as u64 + 1),
+            })
+            .collect();
+        let error = serve_chunk_batch(
+            &TEST_SECRET,
+            &TEST_INFO_HASH,
+            TEST_CHUNK_SIZE,
+            &data,
+            0,
+            &test_proof(0),
+            &extra,
+        )
+        .expect_err("the batch is too large");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Send a raw request to a peer and measure the traffic it caused.
+    fn measure(
+        network: &SimNetwork,
+        client: &Node,
+        server: &Node,
+        wire_version: u8,
+        payload: RequestPayload,
+    ) -> usize {
+        let message = Message::Request {
+            session_pub: client.identity.keys.public(),
+            reply_path: vec![client.identity.info.clone()],
+            request_id: 0x1234,
+            payload,
+            wire_version,
+        };
+        let bytes = serde_json::to_vec(&message).expect("the message is serialisable");
+        let mut mux = Mux::new();
+        let frames = mux
+            .encode_frames(CONTROL_CHANNEL, FrameKind::Control, &bytes, None)
+            .expect("the frames are built");
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        network.clear_log();
+        for frame in &frames {
+            let onion = wrap_onion(&hops, frame).expect("the onion is built");
+            client.net.send(&hops[0].addr, &onion);
+        }
+        for _ in 0..64 {
+            client.poll_once();
+            server.poll_once();
+        }
+        network.log().iter().map(|record| record.size).sum()
+    }
+
+    #[test]
+    fn the_compact_format_is_negotiated() {
+        // The answer of the first protocol version is a JSON document: a
+        // chunk of 32 KiB becomes 181 KiB of text.  The compact format
+        // carries the bytes as they are, and a peer that announces it gets
+        // the cheap answer.
+        let network = SimNetwork::new([45u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data }));
+
+        let request = || RequestPayload::Chunk {
+            index: 0,
+            proof: test_proof(0),
+            extra: Vec::new(),
+        };
+        let legacy = measure(&network, &client, &server, 0, request());
+        let compact = measure(&network, &client, &server, wire::WIRE_VERSION, request());
+        assert!(
+            compact * 2 < legacy,
+            "the compact answer ({compact} bytes) has to be much cheaper than the JSON answer ({legacy} bytes)"
+        );
+        assert!(
+            compact < 64 * 1024,
+            "the answer of a chunk of 32 KiB must not cost {compact} bytes"
+        );
     }
 }

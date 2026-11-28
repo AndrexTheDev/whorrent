@@ -885,51 +885,79 @@ impl Engine {
     }
 
     /// Request the next missing chunks of every running transfer.
+    ///
+    /// The chunks of a transfer are asked for in **batches**: one message
+    /// carries the request of several chunks and one message carries their
+    /// answer.  The number of messages - and with it the number of delays
+    /// of the mid latency shaping and the number of onion headers - does
+    /// not grow with the number of chunks, which is what limits the
+    /// throughput of a transfer.
     fn pump_transfers(&self) {
-        let candidates: Vec<(String, u64, u64, Option<CompiledRoute>, Option<[u8; 32]>)> = {
+        struct Candidate {
+            id: String,
+            /// The chunks that are missing, in order.
+            missing: Vec<u64>,
+            route: Option<CompiledRoute>,
+            /// The proofs of the missing chunks.
+            proofs: Vec<[u8; 32]>,
+        }
+        let candidates: Vec<Candidate> = {
             let torrents = self.torrents.lock().expect("torrents poisoned");
             torrents
                 .iter()
                 .filter(|item| item.status.state == TorrentStateKind::Downloading)
                 .map(|item| {
-                    let next = item
+                    let mut missing: Vec<u64> = Vec::new();
+                    let mut proofs: Vec<[u8; 32]> = Vec::new();
+                    let count = item
                         .descriptor
                         .as_ref()
-                        .map(|descriptor| {
-                            let mut index = 0u64;
-                            while index < descriptor.chunk_count()
-                                && item.completed.contains(&index)
-                            {
-                                index += 1;
-                            }
-                            index
-                        })
+                        .map(|descriptor| descriptor.chunk_count())
                         .unwrap_or(0);
-                    // The seeder only hands out a chunk to a peer that proves
-                    // that it knows the secret of the content.  The secret
-                    // arrived with the encrypted descriptor.
-                    let proof = item.descriptor.as_ref().map(|descriptor| {
-                        crate::torrent::chunk_proof(
-                            &item.magnet.secret,
-                            &descriptor.info_hash,
-                            next,
-                        )
-                    });
-                    (
-                        item.status.id.clone(),
-                        next,
-                        item.descriptor
-                            .as_ref()
-                            .map(|descriptor| descriptor.chunk_count())
-                            .unwrap_or(0),
-                        item.route.clone(),
-                        proof,
-                    )
+                    if let Some(descriptor) = &item.descriptor {
+                        // The batch is bounded by the number of chunks and
+                        // by the number of bytes: the answer of a batch has
+                        // to fit into the budget of the reassembly buffer of
+                        // the receiver.
+                        let per_chunk = descriptor.chunk_size.max(1) as usize;
+                        let limit = crate::node::MAX_CHUNK_BATCH
+                            .min((crate::node::MAX_BATCH_BYTES / per_chunk).max(1));
+                        let mut index = 0u64;
+                        while index < count && missing.len() < limit {
+                            if !item.completed.contains(&index) {
+                                missing.push(index);
+                                // The seeder only hands out a chunk to a peer
+                                // that proves that it knows the secret of
+                                // the content.  The secret arrived with the
+                                // encrypted descriptor.
+                                proofs.push(crate::torrent::chunk_proof(
+                                    &item.magnet.secret,
+                                    &descriptor.info_hash,
+                                    index,
+                                ));
+                            }
+                            index += 1;
+                        }
+                    }
+                    Candidate {
+                        id: item.status.id.clone(),
+                        missing,
+                        route: item.route.clone(),
+                        proofs,
+                    }
                 })
                 .collect()
         };
-        for (id, index, count, route, proof) in candidates {
-            if index >= count {
+        for candidate in candidates {
+            let Candidate {
+                id,
+                missing,
+                route,
+                mut proofs,
+            } = candidate;
+            if missing.is_empty() {
+                // Every chunk of the content is stored, the transfer is
+                // finished and the client seeds the content from now on.
                 let mut torrents = self.torrents.lock().expect("torrents poisoned");
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Seeding;
@@ -940,21 +968,41 @@ impl Engine {
                 Some(route) => route,
                 None => continue,
             };
-            let proof = match proof {
-                Some(proof) => proof,
-                None => continue,
-            };
+            let first = proofs.remove(0);
+            let extra: Vec<crate::node::ChunkRequest> = missing
+                .iter()
+                .skip(1)
+                .zip(proofs.iter())
+                .map(|(index, proof)| crate::node::ChunkRequest {
+                    index: *index,
+                    proof: *proof,
+                })
+                .collect();
             let hops = route.hops();
             let response = self.node.request(
                 &hops,
-                RequestPayload::Chunk { index, proof },
+                RequestPayload::Chunk {
+                    index: missing[0],
+                    proof: first,
+                    extra,
+                },
                 self.node.config.request_timeout,
             );
-            let data = match response {
+            // The answer of a batch carries every chunk that the provider
+            // was able to serve.  A provider of the first protocol version
+            // answers with the single chunk that was asked for.
+            let chunks: Vec<(u64, Vec<u8>)> = match response {
                 Ok(Message::Response {
-                    payload: ResponsePayload::Chunk { data, .. },
+                    payload: ResponsePayload::Chunk { index, data },
                     ..
-                }) => data,
+                }) => vec![(index, data)],
+                Ok(Message::Response {
+                    payload: ResponsePayload::Chunks { chunks },
+                    ..
+                }) => chunks
+                    .into_iter()
+                    .map(|chunk| (chunk.index, chunk.data))
+                    .collect(),
                 // A refusal of the seeder is not a hiccup: the reason is
                 // shown and the transfer can be retried.  A transport error
                 // is transient, the chunk is simply requested again.
@@ -968,11 +1016,13 @@ impl Engine {
                 }
                 _ => continue,
             };
-            if let Err(error) = self.store_chunk(&id, index, &data) {
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
-                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-                    entry.status.state = TorrentStateKind::Failed;
-                    entry.status.error = Some(error.to_string());
+            for (index, data) in chunks {
+                if let Err(error) = self.store_chunk(&id, index, &data) {
+                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                    if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                        entry.status.state = TorrentStateKind::Failed;
+                        entry.status.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -1285,35 +1335,26 @@ impl RequestHandler for SeederHandler {
                     },
                 })
             }
-            RequestPayload::Chunk { index, proof } => {
+            RequestPayload::Chunk {
+                index,
+                proof,
+                extra,
+            } => {
                 // The route of a content is not a secret: the directory
                 // stores it and the index knows its identifier.  Only a peer
                 // that holds the magnet secret may download the chunks,
                 // otherwise everybody who learns the route id could take
                 // the content of a torrent that was never shared with them.
-                if !crate::torrent::verify_chunk_proof(
+                // Every chunk of a batch carries its own proof.
+                crate::node::serve_chunk_batch(
                     &content.magnet.secret,
                     &content.descriptor.info_hash,
+                    content.descriptor.chunk_size,
+                    &content.data,
                     *index,
                     proof,
-                ) {
-                    return Err(Error::Protocol(
-                        "the request does not prove the knowledge of the secret".into(),
-                    ));
-                }
-                // The index comes from the network: the range of the chunk
-                // is computed with a checked multiplication, an index that
-                // does not address a chunk is refused.
-                let (start, end) = crate::torrent::chunk_range(
-                    *index,
-                    content.descriptor.chunk_size,
-                    content.data.len(),
+                    extra,
                 )
-                .ok_or_else(|| Error::NotFound("chunk index out of range".into()))?;
-                Ok(ResponsePayload::Chunk {
-                    index: *index,
-                    data: content.data[start..end].to_vec(),
-                })
             }
             other => Err(Error::Unsupported(format!(
                 "the seeder does not handle {other:?}"
@@ -1902,7 +1943,11 @@ mod tests {
             .handle(
                 engine.node.as_ref(),
                 &[0u8; 32],
-                &RequestPayload::Chunk { index, proof },
+                &RequestPayload::Chunk {
+                    index,
+                    proof,
+                    extra: Vec::new(),
+                },
             )
             .expect_err("the chunk index is out of range");
         assert!(
