@@ -143,7 +143,11 @@ slot vector is refused with a reason instead of taking the process down.
   a route id therefore cannot download the content of a torrent that was
   never shared with it, unless the provider chooses to hand out the
   secret of a *discoverable* content — which is what the demo catalogue
-  does, so that a blind search is able to download it.
+  does, so that a blind search is able to download it.  The index of the
+  requested chunk is checked as well: it is a number of the network, and
+  the range of the chunk is computed with a checked multiplication, so a
+  huge index is refused instead of wrapping around into another part of
+  the content.
 * The **reply path is bounded**.  The reply path is chosen by the sender,
   but it reaches the receiver through the network, so every peer decides
   how long it is.  The answer is wrapped into one onion layer per hop and

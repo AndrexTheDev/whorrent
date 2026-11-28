@@ -1240,12 +1240,15 @@ impl RequestHandler for SeederHandler {
                         "the request does not prove the knowledge of the secret".into(),
                     ));
                 }
-                let chunk_size = content.descriptor.chunk_size as usize;
-                let start = (*index as usize) * chunk_size;
-                if start >= content.data.len() {
-                    return Err(Error::NotFound("chunk index out of range".into()));
-                }
-                let end = (start + chunk_size).min(content.data.len());
+                // The index comes from the network: the range of the chunk
+                // is computed with a checked multiplication, an index that
+                // does not address a chunk is refused.
+                let (start, end) = crate::torrent::chunk_range(
+                    *index,
+                    content.descriptor.chunk_size,
+                    content.data.len(),
+                )
+                .ok_or_else(|| Error::NotFound("chunk index out of range".into()))?;
                 Ok(ResponsePayload::Chunk {
                     index: *index,
                     data: content.data[start..end].to_vec(),
@@ -1752,6 +1755,41 @@ mod tests {
                 .unwrap_or(0);
         }
         assert!(completed > 0, "the transfer has to continue after the retry");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_chunk_index_that_does_not_address_a_chunk_is_refused() {
+        // The index of a chunk travels through the network.  A peer that
+        // holds the secret of the content must not be able to make the
+        // provider answer with the wrong bytes by asking for a huge index:
+        // the multiplication with the chunk size must not overflow.
+        let engine = Engine::new(temp_config("chunkindex")).unwrap();
+        let handler = SeederHandler {
+            content: engine.provider.clone(),
+        };
+        let (index, proof) = {
+            let provider = engine.provider.lock().expect("provider poisoned");
+            let content = provider.as_ref().expect("the engine serves a content");
+            let index = u64::MAX;
+            let proof = crate::torrent::chunk_proof(
+                &content.magnet.secret,
+                &content.descriptor.info_hash,
+                index,
+            );
+            (index, proof)
+        };
+        let error = handler
+            .handle(
+                engine.node.as_ref(),
+                &[0u8; 32],
+                &RequestPayload::Chunk { index, proof },
+            )
+            .expect_err("the chunk index is out of range");
+        assert!(
+            error.to_string().contains("out of range"),
+            "unexpected error: {error}"
+        );
         engine.shutdown();
     }
 

@@ -775,12 +775,14 @@ mod tests {
             }
         }
         let shard = Arc::new(HugeDirectory);
-        let error = DiscoveryClient::new(
+        let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![shard.clone(), shard],
             [5u8; 32],
-        )
-        .expect_err("the directory is too large");
+        ) {
+            Ok(_) => panic!("the directory is too large"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("directory"),
             "unexpected error: {error}"

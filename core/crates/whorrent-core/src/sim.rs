@@ -336,12 +336,15 @@ impl RequestHandler for QaProvider {
                         "the request does not prove the knowledge of the secret".into(),
                     ));
                 }
-                let chunk_size = self.descriptor.chunk_size as usize;
-                let start = (*index as usize) * chunk_size;
-                if start >= self.data.len() {
-                    return Err(Error::NotFound("chunk index out of range".into()));
-                }
-                let end = (start + chunk_size).min(self.data.len());
+                // The index comes from the network: the range of the chunk
+                // is computed with a checked multiplication, an index that
+                // does not address a chunk is refused.
+                let (start, end) = crate::torrent::chunk_range(
+                    *index,
+                    self.descriptor.chunk_size,
+                    self.data.len(),
+                )
+                .ok_or_else(|| Error::NotFound("chunk index out of range".into()))?;
                 Ok(ResponsePayload::Chunk {
                     index: *index,
                     data: self.data[start..end].to_vec(),

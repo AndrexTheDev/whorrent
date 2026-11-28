@@ -291,6 +291,26 @@ pub fn verify_chunk_proof(
     crate::crypto::ct_eq(&expected, proof)
 }
 
+/// The range of a chunk inside the content.
+///
+/// The index of a chunk travels through the network, so the multiplication
+/// with the chunk size must not overflow: an index that does not address a
+/// chunk of the content is refused instead of wrapping around.  A peer that
+/// holds the magnet secret would otherwise be able to make the provider
+/// answer with the wrong bytes.
+pub fn chunk_range(index: u64, chunk_size: u32, content_len: usize) -> Option<(usize, usize)> {
+    if chunk_size == 0 {
+        return None;
+    }
+    let start = index.checked_mul(chunk_size as u64)?;
+    let start = usize::try_from(start).ok()?;
+    if start >= content_len {
+        return None;
+    }
+    let end = start.saturating_add(chunk_size as usize).min(content_len);
+    Some((start, end))
+}
+
 /// Minimal percent encoding for magnet parameters.
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -706,5 +726,24 @@ mod tests {
             assert_eq!(left.hash, right.hash);
             assert_eq!(left.index, right.index);
         }
+    }
+
+    #[test]
+    fn a_chunk_index_that_does_not_address_a_chunk_is_refused() {
+        // The index of a chunk travels through the network: the range of the
+        // chunk is computed with a checked multiplication, a huge index must
+        // not wrap around into a range of the content.
+        assert_eq!(chunk_range(0, 4, 10), Some((0, 4)));
+        assert_eq!(chunk_range(1, 4, 10), Some((4, 8)));
+        // The last chunk is shorter than the others.
+        assert_eq!(chunk_range(2, 4, 10), Some((8, 10)));
+        // An index behind the content does not address a chunk.
+        assert_eq!(chunk_range(3, 4, 10), None);
+        assert_eq!(chunk_range(1, 4, 0), None);
+        // A chunk size of zero would not divide the content.
+        assert_eq!(chunk_range(0, 0, 10), None);
+        // The multiplication must not overflow.
+        assert_eq!(chunk_range(u64::MAX, 4, 10), None);
+        assert_eq!(chunk_range(1 << 40, 1 << 20, 10), None);
     }
 }
