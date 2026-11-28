@@ -287,6 +287,7 @@ These are not footnotes, they are the most important part of this document.
 |---|---|---|
 | The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
+| The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
