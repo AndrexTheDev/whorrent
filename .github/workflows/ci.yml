@@ -268,6 +268,22 @@ jobs:
             python3 ../scripts/emit-annotations.py /tmp/gradle-test.log gradle
             exit 1
           }
+          # The task succeeds when it did not run a single test, so the
+          # report of the session test has to be there and has to name the
+          # cases that ran.
+          REPORT=$(find app/build/test-results -name 'TEST-*EngineSessionTest.xml' -print -quit)
+          if [ -z "$REPORT" ]; then
+            echo "::error title=the Android unit tests did not run::the report of the session test is missing"
+            ls -R app/build/test-results || true
+            exit 1
+          fi
+          CASES=$(grep -c "<testcase" "$REPORT" || true)
+          if [ "$CASES" -lt 5 ]; then
+            echo "::error title=the Android unit tests did not run::the report names $CASES cases, at least 5 are expected"
+            cat "$REPORT"
+            exit 1
+          fi
+          echo "the report of the session test names $CASES cases"
 
       - name: Inspect the APK
         working-directory: android
