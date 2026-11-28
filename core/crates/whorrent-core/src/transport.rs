@@ -33,12 +33,34 @@ pub const FRAME_MAGIC: &[u8; 2] = b"WF";
 pub const FRAME_HEADER_LEN: usize = 8;
 /// Header size of a fragment (total length + offset + message id).
 pub const FRAGMENT_HEADER_LEN: usize = 16;
-/// Largest message that may be reassembled (16 MiB).
-pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
+/// Largest message that may be reassembled (4 MiB).
+///
+/// The bound is smaller than [`MAX_REASSEMBLY_BYTES`], so a message of the
+/// largest allowed size still fits into the memory that the reassembly
+/// buffers may occupy, together with the bookkeeping of its parts.
+pub const MAX_MESSAGE_LEN: usize = 4 * 1024 * 1024;
 /// Largest number of partially reassembled messages that are kept.
 pub const MAX_PENDING_MESSAGES: usize = 16;
 /// Largest number of bytes that the reassembly buffers may occupy.
+///
+/// The bytes that are counted are the bytes that really arrived, not the
+/// lengths that a peer announces: a tiny fragment that announces a huge
+/// message must not be able to make the receiver reserve that amount of
+/// memory.  A message of the largest allowed size fits into the budget on
+/// its own, the other buffers are dropped when it does.
 pub const MAX_REASSEMBLY_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of pieces that are kept for a single message.
+///
+/// The pieces of a message are merged when they touch, so a message that
+/// arrives in order is a single piece.  The bound is the backstop for a peer
+/// that scatters its fragments over the whole message.
+pub const MAX_PIECES_PER_MESSAGE: usize = 4096;
+/// Memory that the bookkeeping of a stored piece of a message costs.
+///
+/// The pieces are counted as well, so a peer that sends a lot of tiny
+/// fragments cannot fill the memory of the receiver with the bookkeeping
+/// alone.
+const PIECE_OVERHEAD: usize = 64;
 /// Largest number of layers an onion may have.
 ///
 /// An onion carries one encrypted layer per hop and every layer copies the
@@ -469,61 +491,169 @@ pub fn decode_frame(buffer: &[u8]) -> Result<(Frame, usize)> {
 /// The network may reorder the fragments of a message (every hop adds its own
 /// jitter), so the buffer keeps the covered byte ranges instead of assuming
 /// that the fragments arrive in order.
+///
+/// The buffer never reserves the announced length of the message.  A peer
+/// that announces a huge message and then sends a few bytes must not be able
+/// to make the receiver allocate that amount of memory: only the bytes that
+/// really arrived are kept.
 #[derive(Clone, Debug)]
 struct Reassembly {
     /// Total length of the message in bytes.
     total: usize,
-    /// The bytes of the message (filled in as the fragments arrive).
-    data: Vec<u8>,
-    /// The covered byte ranges, sorted and merged.
-    ranges: Vec<(usize, usize)>,
+    /// The parts of the message that arrived, as (offset, bytes).
+    ///
+    /// The parts are sorted by their offset, they never overlap and they
+    /// never touch each other: parts that touch are merged into a single
+    /// one, so a message that arrives in order is a single part.
+    pieces: Vec<(usize, Vec<u8>)>,
+    /// The moment at which the reassembly was started.
+    ///
+    /// The number is used to drop the oldest message when the receiver runs
+    /// out of memory.
+    sequence: u64,
 }
 
 impl Reassembly {
     /// Start the reassembly of a message of `total` bytes.
-    fn new(total: usize) -> Self {
+    ///
+    /// Nothing is reserved here: the length is a number of the peer and the
+    /// buffer only grows with the bytes that really arrive.
+    fn new(total: usize, sequence: u64) -> Self {
         Reassembly {
             total,
-            data: vec![0u8; total],
-            ranges: Vec::new(),
+            pieces: Vec::new(),
+            sequence,
         }
     }
 
-    /// Copy a fragment into the buffer and merge its range.
-    fn insert(&mut self, offset: usize, bytes: &[u8]) {
+    /// Copy a fragment into the buffer.
+    ///
+    /// Only the parts of the fragment that are not covered yet are kept: a
+    /// peer that repeats a fragment does not make the buffer grow.
+    ///
+    /// The error is returned when the peer scatters so many fragments over
+    /// the message that the bookkeeping of the parts costs more than the
+    /// message itself.
+    fn insert(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         let end = offset + bytes.len();
-        self.data[offset..end].copy_from_slice(bytes);
-        let mut merged = (offset, end);
-        let mut kept = Vec::with_capacity(self.ranges.len() + 1);
-        for range in self.ranges.drain(..) {
-            // Overlapping or touching ranges are merged, everything else is
-            // kept as it is.
-            if range.1 < merged.0 || range.0 > merged.1 {
-                kept.push(range);
-            } else {
-                merged.0 = merged.0.min(range.0);
-                merged.1 = merged.1.max(range.1);
+        for (start, stop) in self.uncovered(offset, end) {
+            self.push(start, bytes[start - offset..stop - offset].to_vec());
+        }
+        if self.pieces.len() > MAX_PIECES_PER_MESSAGE {
+            // The message is dropped: a peer that sends a lot of pieces
+            // must not be able to fill the memory of the receiver with the
+            // bookkeeping alone.
+            self.pieces.clear();
+            return Err(Error::Protocol(
+                "the message is spread over too many fragments".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Add a part of the message and merge it with the parts that touch it.
+    ///
+    /// The parts of the message are sorted by their offset and they never
+    /// overlap, so the part is inserted at the place where it belongs.
+    fn push(&mut self, start: usize, data: Vec<u8>) {
+        let end = start + data.len();
+        let position = self.pieces.partition_point(|(offset, _)| *offset < start);
+        // The part before the new one may touch it.
+        let touches_before = position > 0
+            && self.pieces[position - 1].0 + self.pieces[position - 1].1.len() == start;
+        if touches_before {
+            let (offset, bytes) = &mut self.pieces[position - 1];
+            bytes.extend_from_slice(&data);
+            let merged = *offset + bytes.len();
+            // The part after the new one may touch the merged part as well.
+            if position < self.pieces.len() && self.pieces[position].0 == merged {
+                let (_, next) = self.pieces.remove(position);
+                self.pieces[position - 1].1.extend_from_slice(&next);
+            }
+            return;
+        }
+        // The part after the new one may touch it.
+        if position < self.pieces.len() && self.pieces[position].0 == end {
+            let (_, next) = self.pieces.remove(position);
+            let mut data = data;
+            data.extend_from_slice(&next);
+            self.pieces.insert(position, (start, data));
+            return;
+        }
+        self.pieces.insert(position, (start, data));
+    }
+
+    /// The parts of `start..end` that are not covered yet.
+    ///
+    /// The parts are sorted and disjoint, so the gaps are found in a single
+    /// pass.
+    fn uncovered(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut gaps = Vec::new();
+        let mut cursor = start;
+        for (offset, bytes) in &self.pieces {
+            let from = *offset;
+            let to = offset + bytes.len();
+            if to <= cursor {
+                continue;
+            }
+            if from >= end {
+                break;
+            }
+            if from > cursor {
+                gaps.push((cursor, from.min(end)));
+            }
+            cursor = to.min(end);
+            if cursor >= end {
+                break;
             }
         }
-        kept.push(merged);
-        kept.sort_unstable();
-        self.ranges = kept;
+        if cursor < end {
+            gaps.push((cursor, end));
+        }
+        gaps
     }
 
     /// Whether the whole message has been received.
     fn is_complete(&self) -> bool {
-        self.ranges
-            .first()
-            .map(|range| range.0 == 0 && range.1 >= self.total)
-            .unwrap_or(false)
+        if self.total == 0 {
+            return true;
+        }
+        // The parts never touch each other, so a message that is covered
+        // completely is a single part.
+        self.pieces.len() == 1
+            && self.pieces[0].0 == 0
+            && self.pieces[0].1.len() == self.total
+    }
+
+    /// The memory that the buffer occupies.
+    ///
+    /// The bytes that really arrived are counted together with the
+    /// bookkeeping of the parts, so a peer that sends a lot of tiny
+    /// fragments cannot hide them from the limit.
+    fn buffered(&self) -> usize {
+        let data: usize = self.pieces.iter().map(|(_, bytes)| bytes.len()).sum();
+        let bookkeeping = self.pieces.capacity() * std::mem::size_of::<(usize, Vec<u8>)>()
+            + self.pieces.len() * PIECE_OVERHEAD;
+        data + bookkeeping
     }
 
     /// Take the reassembled message out of the buffer.
     fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.data)
+        if self.pieces.len() == 1 {
+            // A complete message is a single part, it is handed over without
+            // a copy.
+            let mut pieces = std::mem::take(&mut self.pieces);
+            return pieces.pop().expect("the buffer holds a single part").1;
+        }
+        let mut data = Vec::with_capacity(self.total);
+        for (_, bytes) in &self.pieces {
+            data.extend_from_slice(bytes);
+        }
+        self.pieces.clear();
+        data
     }
 }
 
@@ -537,6 +667,8 @@ pub struct Mux {
     channels: HashMap<u16, u64>,
     next_channel: u16,
     inbound: HashMap<(u16, u64), Reassembly>,
+    /// Counter for the age of the inbound messages.
+    next_sequence: u64,
 }
 
 impl Mux {
@@ -546,6 +678,7 @@ impl Mux {
             channels: HashMap::new(),
             next_channel: 1,
             inbound: HashMap::new(),
+            next_sequence: 0,
         }
     }
 
@@ -570,6 +703,14 @@ impl Mux {
     /// Number of messages that are currently being reassembled.
     pub fn pending_messages(&self) -> usize {
         self.inbound.len()
+    }
+
+    /// The memory that the inbound buffers occupy.
+    ///
+    /// The bytes that really arrived are counted together with the
+    /// bookkeeping of the parts, not the lengths that the peers announce.
+    pub fn buffered_bytes(&self) -> usize {
+        self.inbound.values().map(|buffer| buffer.buffered()).sum()
     }
 
     /// Encode an outbound frame.
@@ -685,23 +826,33 @@ impl Mux {
             ));
         }
         let key = (frame.channel, message_id);
-        if !self.inbound.contains_key(&key) {
-            self.inbound.insert(key, Reassembly::new(total));
-        }
-        let complete = {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let outcome: Result<Option<Vec<u8>>> = {
             let buffer = self
                 .inbound
-                .get_mut(&key)
-                .expect("the reassembly buffer was just created");
+                .entry(key)
+                .or_insert_with(|| Reassembly::new(total, sequence));
             if buffer.total != total {
                 // The same id was reused with a different length, start over.
-                *buffer = Reassembly::new(total);
+                *buffer = Reassembly::new(total, sequence);
             }
-            buffer.insert(offset, body);
-            if buffer.is_complete() {
-                Some(buffer.take())
-            } else {
-                None
+            match buffer.insert(offset, body) {
+                Ok(()) => Ok(if buffer.is_complete() {
+                    Some(buffer.take())
+                } else {
+                    None
+                }),
+                Err(error) => Err(error),
+            }
+        };
+        let complete = match outcome {
+            Ok(complete) => complete,
+            Err(error) => {
+                // The message is dropped: it is spread over too many
+                // fragments and its bookkeeping is not worth it.
+                self.inbound.remove(&key);
+                return Err(error);
             }
         };
         if complete.is_some() {
@@ -710,22 +861,54 @@ impl Mux {
         // Abandoned messages (a peer that vanished half way through a large
         // transfer) must not pile up, and a peer that announces a huge message
         // must not be able to exhaust the memory of the receiver.
-        let buffered: usize = self.inbound.values().map(|buffer| buffer.total).sum();
-        if self.inbound.len() > MAX_PENDING_MESSAGES || buffered > MAX_REASSEMBLY_BYTES {
-            let stale: Vec<(u16, u64)> = self
-                .inbound
-                .keys()
-                .copied()
-                .filter(|entry| *entry != key)
-                .collect();
-            for entry in stale {
-                self.inbound.remove(&entry);
-            }
-        }
+        self.enforce_limits(key);
         match complete {
             Some(complete) => Ok(Some(complete)),
             None => Ok(None),
         }
+    }
+
+    /// Drop the inbound messages that do not fit into the memory anymore.
+    ///
+    /// The message that was just received is kept, it is the one that the
+    /// peer is waiting for.  The other messages are dropped, the oldest ones
+    /// first, so that a peer that vanishes half way through a transfer does
+    /// not block the others.
+    fn enforce_limits(&mut self, keep: (u16, u64)) {
+        while self.inbound.len() > MAX_PENDING_MESSAGES {
+            match self.oldest_except(keep) {
+                Some(entry) => {
+                    self.inbound.remove(&entry);
+                }
+                None => break,
+            }
+        }
+        while self.buffered_bytes() > MAX_REASSEMBLY_BYTES {
+            match self.largest_except(keep) {
+                Some(entry) => {
+                    self.inbound.remove(&entry);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The oldest inbound message that is not the message `keep`.
+    fn oldest_except(&self, keep: (u16, u64)) -> Option<(u16, u64)> {
+        self.inbound
+            .iter()
+            .filter(|(entry, _)| **entry != keep)
+            .min_by_key(|(_, buffer)| buffer.sequence)
+            .map(|(entry, _)| *entry)
+    }
+
+    /// The inbound message that occupies the most memory, except `keep`.
+    fn largest_except(&self, keep: (u16, u64)) -> Option<(u16, u64)> {
+        self.inbound
+            .iter()
+            .filter(|(entry, _)| **entry != keep)
+            .max_by_key(|(_, buffer)| buffer.buffered())
+            .map(|(entry, _)| *entry)
     }
 }
 
@@ -962,6 +1145,131 @@ mod tests {
             assert!(receiver.accept(&frame).unwrap().is_none());
         }
         assert!(receiver.pending_messages() <= MAX_PENDING_MESSAGES);
+    }
+
+    /// A fragment of a message, as it arrives at the receiver.
+    fn fragment(total: u32, offset: u32, message_id: u64, body: &[u8]) -> Frame {
+        let mut payload = Vec::with_capacity(FRAGMENT_HEADER_LEN + body.len());
+        payload.extend_from_slice(&total.to_be_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        payload.extend_from_slice(&message_id.to_be_bytes());
+        payload.extend_from_slice(body);
+        Frame {
+            channel: 1,
+            kind: FrameKind::Fragment,
+            payload,
+        }
+    }
+
+    #[test]
+    fn the_announced_length_is_not_reserved() {
+        // A peer announces a huge message and sends a few bytes: the
+        // receiver must not reserve the announced length, it may only keep
+        // the bytes that really arrived.
+        let mut receiver = Mux::new();
+        let frame = fragment(4 * 1024 * 1024, 0, 1, &[7u8; 32]);
+        assert!(receiver.accept(&frame).unwrap().is_none());
+        assert!(
+            receiver.buffered_bytes() < 1024,
+            "the buffer reserved {} bytes",
+            receiver.buffered_bytes()
+        );
+    }
+
+    #[test]
+    fn a_repeated_fragment_does_not_grow_the_buffer() {
+        // A peer that sends the same fragment again must not make the
+        // buffer grow, and the message must still be reassembled.
+        let mut receiver = Mux::new();
+        let body = [3u8; 64];
+        let frame = fragment(128, 0, 7, &body);
+        assert!(receiver.accept(&frame).unwrap().is_none());
+        let once = receiver.buffered_bytes();
+        assert!(receiver.accept(&frame).unwrap().is_none());
+        assert_eq!(once, receiver.buffered_bytes());
+        let last = fragment(128, 64, 7, &body);
+        let message = receiver.accept(&last).unwrap().expect("the message is complete");
+        assert_eq!(message, [body.to_vec(), body.to_vec()].concat());
+    }
+
+    #[test]
+    fn overlapping_fragments_are_merged() {
+        // The fragments of a message may overlap, the bytes that are
+        // covered already are not kept a second time.
+        let mut receiver = Mux::new();
+        assert!(receiver.accept(&fragment(200, 0, 9, &[1u8; 60])).unwrap().is_none());
+        let before = receiver.buffered_bytes();
+        assert!(receiver.accept(&fragment(200, 50, 9, &[2u8; 50])).unwrap().is_none());
+        let after = receiver.buffered_bytes();
+        assert!(
+            after < before + 50,
+            "the overlap was kept twice: {before} -> {after}"
+        );
+        let message = receiver
+            .accept(&fragment(200, 100, 9, &[3u8; 100]))
+            .unwrap()
+            .expect("the message is complete");
+        let mut expected = vec![1u8; 60];
+        expected.extend_from_slice(&[2u8; 40]);
+        expected.extend_from_slice(&[3u8; 100]);
+        assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn a_message_that_is_spread_over_too_many_fragments_is_refused() {
+        // The bookkeeping of a lot of tiny fragments must not cost more
+        // than the message itself.
+        let mut receiver = Mux::new();
+        let mut refused = false;
+        for index in 0..(MAX_PIECES_PER_MESSAGE as u32 + 10) {
+            // The fragments are scattered over the message, so every one of
+            // them becomes a part of its own.
+            let frame = fragment(1024 * 1024, index * 4, 11, &[5u8; 2]);
+            match receiver.accept(&frame) {
+                Ok(_) => {}
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("too many fragments"),
+                        "unexpected error: {error}"
+                    );
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused, "the message was not refused");
+        assert_eq!(receiver.pending_messages(), 0);
+    }
+
+    #[test]
+    fn the_reassembly_buffers_stay_within_their_limit() {
+        // The buffers of all the messages that are in flight must fit into
+        // the memory that the receiver allows them to occupy.
+        let mut receiver = Mux::new();
+        let chunk = vec![9u8; 1024 * 1024];
+        for index in 0..32u32 {
+            let frame = fragment(4 * 1024 * 1024, 0, index as u64 + 1, &chunk);
+            assert!(receiver.accept(&frame).unwrap().is_none());
+        }
+        assert!(
+            receiver.buffered_bytes() <= MAX_REASSEMBLY_BYTES,
+            "the buffers occupy {} bytes",
+            receiver.buffered_bytes()
+        );
+        assert!(receiver.pending_messages() <= MAX_PENDING_MESSAGES);
+        // The message that was received last is kept.
+        assert!(receiver.pending_messages() >= 1);
+    }
+
+    #[test]
+    fn an_incomplete_message_is_kept() {
+        // The fragments of a message may be spread over time, the buffer
+        // keeps them until the message is complete.
+        let mut receiver = Mux::new();
+        assert!(receiver.accept(&fragment(40, 0, 13, &[1u8; 20])).unwrap().is_none());
+        assert_eq!(receiver.pending_messages(), 1);
+        assert!(receiver.accept(&fragment(40, 20, 13, &[2u8; 20])).unwrap().is_some());
+        assert_eq!(receiver.pending_messages(), 0);
     }
 
     #[test]

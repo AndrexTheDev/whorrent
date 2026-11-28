@@ -147,6 +147,16 @@ interface and is never used silently.
   diagnostics of a node keep a sample of the most recent frame sizes
   instead of one entry per packet, so a relay cannot grow the memory of
   a node without a bound either.
+* The **reassembly is bounded**.  A message that does not fit into a single
+  frame is split into fragments, and the receiver keeps the fragments of a
+  message until the message is complete.  The buffer never reserves the
+  length that the peer announces — only the bytes that really arrived are
+  kept, and a fragment that arrives twice is not stored twice.  The number
+  of fragments of a message, the number of messages that are reassembled at
+  the same time and the memory that all the buffers may occupy are bounded
+  as well, so a peer cannot make a receiver reserve gigabytes by announcing
+  a huge message and then sending a few bytes.  A message that is spread
+  over more fragments than that is malformed and is dropped.
 
 ### Layer 3 — plausible deniability storage
 
