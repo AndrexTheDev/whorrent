@@ -102,6 +102,11 @@ pub enum RequestPayload {
     Chunk {
         /// Index of the chunk.
         index: u64,
+        /// Proof that the requester knows the secret of the content.
+        ///
+        /// The route of a content is not a secret, so the chunks are only
+        /// served to a peer that can prove that it holds the magnet secret.
+        proof: [u8; 32],
     },
     /// Ping used for liveness checks of the *directory* only (never towards a
     /// private route hop, see the QA scenario "liveness ping leak").

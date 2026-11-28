@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The six scenarios below are the
+//! inside the deterministic simulator.  The seven scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -13,6 +13,7 @@
 //! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 //! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
 //! | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and other publishers are not locked out |
+//! | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +66,8 @@ struct TestOverlay {
     descriptor_id: [u8; 16],
     content_id: [u8; crate::torrent::CONTENT_ID_LEN],
     secret: [u8; crate::torrent::SECRET_LEN],
+    descriptor: TorrentDescriptor,
+    data: Vec<u8>,
 }
 
 impl TestOverlay {
@@ -126,6 +129,8 @@ impl TestOverlay {
             descriptor: descriptor.clone(),
             descriptor_id,
             secret,
+            data: payload.clone(),
+            discoverable: true,
         }));
 
         Ok(TestOverlay {
@@ -139,6 +144,8 @@ impl TestOverlay {
             descriptor_id,
             content_id: descriptor.info_hash,
             secret,
+            descriptor: descriptor.clone(),
+            data: payload,
         })
     }
 
@@ -237,6 +244,23 @@ impl TestOverlay {
             descriptor,
             descriptor_id: self.descriptor_id,
             secret: self.secret,
+            data: self.data.clone(),
+            discoverable: true,
+        }));
+    }
+
+    /// The provider stops handing out the secret of the content.
+    ///
+    /// A content that is not discoverable can only be downloaded by a peer
+    /// that holds the magnet link.  The route of the content is not a
+    /// secret: the directory stores it and the index knows its identifier.
+    fn close_the_content(&self) {
+        self.provider.set_handler(Arc::new(QaProvider {
+            descriptor: self.descriptor.clone(),
+            descriptor_id: self.descriptor_id,
+            secret: self.secret,
+            data: self.data.clone(),
+            discoverable: false,
         }));
     }
 }
@@ -252,6 +276,9 @@ struct QaProvider {
     descriptor: TorrentDescriptor,
     descriptor_id: [u8; 16],
     secret: [u8; 20],
+    data: Vec<u8>,
+    /// Whether the content may be downloaded without the magnet link.
+    discoverable: bool,
 }
 
 impl RequestHandler for QaProvider {
@@ -272,7 +299,38 @@ impl RequestHandler for QaProvider {
                 let blob = aead.seal(&plaintext, b"descriptor")?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
-                    secret: Some(magnet.secret),
+                    // A content that is not discoverable never hands out its
+                    // secret.
+                    secret: if self.discoverable {
+                        Some(magnet.secret)
+                    } else {
+                        None
+                    },
+                })
+            }
+            RequestPayload::Chunk { index, proof } => {
+                // The route of a content is not a secret, so the chunks are
+                // only served to a peer that proves that it holds the magnet
+                // secret.
+                if !crate::torrent::verify_chunk_proof(
+                    &self.secret,
+                    &self.descriptor.info_hash,
+                    *index,
+                    proof,
+                ) {
+                    return Err(Error::Protocol(
+                        "the request does not prove the knowledge of the secret".into(),
+                    ));
+                }
+                let chunk_size = self.descriptor.chunk_size as usize;
+                let start = (*index as usize) * chunk_size;
+                if start >= self.data.len() {
+                    return Err(Error::NotFound("chunk index out of range".into()));
+                }
+                let end = (start + chunk_size).min(self.data.len());
+                Ok(ResponsePayload::Chunk {
+                    index: *index,
+                    data: self.data[start..end].to_vec(),
                 })
             }
             other => Err(Error::Unsupported(format!(
@@ -775,6 +833,95 @@ pub fn scenario_route_flood() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 7: a peer that knows the route but not the secret.
+pub fn scenario_chunk_access() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([83u8; 32], 8, qa_config(true))?;
+
+    // The content is not discoverable: the provider does not hand out its
+    // secret, so a peer that only knows the route id cannot even decrypt
+    // the descriptor.
+    overlay.close_the_content();
+
+    // The client fetches the route of the provider.  The route is not a
+    // secret: the directory stores it and the index knows its identifier.
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+
+    // A peer that holds the secret of the content proves it and gets the
+    // chunk.
+    let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, 0);
+    let granted = overlay.client.request(
+        &hops,
+        RequestPayload::Chunk { index: 0, proof },
+        Duration::from_secs(4),
+    );
+    let served = matches!(
+        granted,
+        Ok(Message::Response {
+            payload: ResponsePayload::Chunk { .. },
+            ..
+        })
+    );
+
+    // A peer that only knows the route id does not know the secret: its
+    // proof is wrong and the provider refuses the chunk.
+    let denied = overlay.client.request(
+        &hops,
+        RequestPayload::Chunk {
+            index: 0,
+            proof: [0u8; 32],
+        },
+        Duration::from_secs(4),
+    );
+    let refused = match denied {
+        Ok(Message::Error { message, .. }) => message.contains("does not prove"),
+        Ok(_) => false,
+        Err(_) => false,
+    };
+
+    // A proof for another chunk does not open this one.
+    let wrong_index = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, 1);
+    let crossed = overlay.client.request(
+        &hops,
+        RequestPayload::Chunk {
+            index: 0,
+            proof: wrong_index,
+        },
+        Duration::from_secs(4),
+    );
+    let bound = match crossed {
+        Ok(Message::Error { message, .. }) => message.contains("does not prove"),
+        Ok(_) => false,
+        Err(_) => false,
+    };
+
+    // The descriptor of a content that is not discoverable does not carry
+    // the secret, so a blind peer cannot decrypt it.
+    let blind = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private));
+    let secret_withheld = blind.is_err();
+
+    let passed = served && refused && bound && secret_withheld;
+    Ok(ScenarioResult {
+        id: "chunk_access".into(),
+        title: "A peer that knows the route but not the secret".into(),
+        passed,
+        summary: if passed {
+            "the peer that proved the knowledge of the secret got the chunk, the peer that only knew the route id did not, and the descriptor does not carry the secret".to_string()
+        } else {
+            format!(
+                "served: {served}, refused: {refused}, bound to the chunk index: {bound}, secret withheld: {secret_withheld}"
+            )
+        },
+        metrics: serde_json::json!({
+            "chunk_served_with_a_valid_proof": served,
+            "chunk_refused_without_the_secret": refused,
+            "proof_is_bound_to_the_chunk_index": bound,
+            "secret_is_not_handed_out": secret_withheld,
+        }),
+    })
+}
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
@@ -785,6 +932,7 @@ pub fn run_self_test() -> SelfTestReport {
         scenario_padding_frames,
         scenario_descriptor_substitution,
         scenario_route_flood,
+        scenario_chunk_access,
     ] {
         let result = match scenario() {
             Ok(result) => result,
@@ -804,7 +952,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    6
+    7
 }
 
 /// Guard against unused imports in release builds.

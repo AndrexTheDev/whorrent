@@ -112,6 +112,14 @@ interface and is never used silently.
   of a single publisher and the number of bytes it keeps.  Without these
   limits one publisher could fill the directory and lock every other
   publisher out of it.
+* The **chunks are only served to a holder of the magnet secret**.  The
+  route of a content is not a secret — the directory stores it and the
+  index knows its identifier — so every chunk request carries a proof
+  that the requester holds the secret of the content.  A peer that learns
+  a route id therefore cannot download the content of a torrent that was
+  never shared with it, unless the provider chooses to hand out the
+  secret of a *discoverable* content — which is what the demo catalogue
+  does, so that a blind search is able to download it.
 
 ### Layer 3 — plausible deniability storage
 
@@ -165,7 +173,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the six adversarial scenarios
+# the seven adversarial scenarios
 cargo run -p whorrent-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -227,7 +235,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
 | `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
-| `whorrent-node selftest` | the six adversarial scenarios hold |
+| `whorrent-node selftest` | the seven adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
@@ -235,7 +243,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 
 ### The adversarial self test
 
-`whorrent-node selftest` runs six deterministic scenarios inside the
+`whorrent-node selftest` runs seven deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -246,6 +254,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 | `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor is rejected as well |
 | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
+| `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 
 ---
 
@@ -300,6 +309,15 @@ These are not footnotes, they are the most important part of this document.
    many identities can still push legitimate routes out.  A directory that
    authenticates its publishers (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented.
+11. **A discoverable content is public to everybody who can reach the
+   provider.**  A provider may hand out the secret of a content together
+   with the descriptor, so that a client which found the content with a
+   blind search is able to download it — that is the default of the demo
+   catalogue.  The directory and the index know the route id of every
+   content and can therefore reach the provider, so they can download a
+   discoverable content as well.  A content whose provider keeps its
+   secret (`discoverable: false`) is not exposed that way: only a holder
+   of the magnet link may ask for its chunks.
 
 ---
 
@@ -311,6 +329,7 @@ These are not footnotes, they are the most important part of this document.
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
 | The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
+| Only the holder of the magnet secret can download the content | every chunk request carries a proof of the knowledge of the secret | a *discoverable* content hands out its secret, so it is public to everybody who reaches the provider |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |

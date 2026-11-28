@@ -241,6 +241,16 @@ pub struct ProviderContent {
     pub descriptor: TorrentDescriptor,
     /// The plaintext payload (only present on a seeding node).
     pub data: Vec<u8>,
+    /// Whether the content may be downloaded without the magnet link.
+    ///
+    /// A *discoverable* content hands out its secret together with the
+    /// descriptor, so a client that found it with a blind search can
+    /// download it.  A content that is **not** discoverable keeps its
+    /// secret: only a holder of the magnet link may ask for the chunks.
+    /// The route of a content is not a secret — the directory stores it and
+    /// the index knows its identifier — so this is what keeps the content
+    /// out of the hands of the directory and the index operators.
+    pub discoverable: bool,
 }
 
 /// Internal state of a torrent.
@@ -750,7 +760,20 @@ impl Engine {
         // The descriptor is encrypted with the magnet secret.  A client that
         // discovered the content blindly receives the secret inside the
         // encrypted tunnel, a client that got a magnet link already knows it.
-        let secret = secret.unwrap_or(magnet.secret);
+        //
+        // A content that is not discoverable never hands out its secret: the
+        // client needs the magnet link, otherwise it could not decrypt the
+        // descriptor anyway.  The reason is stated instead of a cryptic
+        // authentication failure.
+        let secret = match secret.or(Some(magnet.secret)) {
+            Some(secret) if secret != [0u8; crate::torrent::SECRET_LEN] => secret,
+            _ => {
+                return Err(Error::Protocol(
+                    "the content is not public: the magnet link with the secret is needed"
+                        .into(),
+                ))
+            }
+        };
         let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
         let plaintext = aead.open(&blob, b"descriptor")?;
         let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
@@ -797,7 +820,7 @@ impl Engine {
 
     /// Request the next missing chunks of every running transfer.
     fn pump_transfers(&self) {
-        let candidates: Vec<(String, u64, u64, Option<CompiledRoute>)> = {
+        let candidates: Vec<(String, u64, u64, Option<CompiledRoute>, Option<[u8; 32]>)> = {
             let torrents = self.torrents.lock().expect("torrents poisoned");
             torrents
                 .iter()
@@ -816,6 +839,16 @@ impl Engine {
                             index
                         })
                         .unwrap_or(0);
+                    // The seeder only hands out a chunk to a peer that proves
+                    // that it knows the secret of the content.  The secret
+                    // arrived with the encrypted descriptor.
+                    let proof = item.descriptor.as_ref().map(|descriptor| {
+                        crate::torrent::chunk_proof(
+                            &item.magnet.secret,
+                            &descriptor.info_hash,
+                            next,
+                        )
+                    });
                     (
                         item.status.id.clone(),
                         next,
@@ -824,11 +857,12 @@ impl Engine {
                             .map(|descriptor| descriptor.chunk_count())
                             .unwrap_or(0),
                         item.route.clone(),
+                        proof,
                     )
                 })
                 .collect()
         };
-        for (id, index, count, route) in candidates {
+        for (id, index, count, route, proof) in candidates {
             if index >= count {
                 let mut torrents = self.torrents.lock().expect("torrents poisoned");
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
@@ -840,10 +874,14 @@ impl Engine {
                 Some(route) => route,
                 None => continue,
             };
+            let proof = match proof {
+                Some(proof) => proof,
+                None => continue,
+            };
             let hops = route.hops();
             let response = self.node.request(
                 &hops,
-                RequestPayload::Chunk { index },
+                RequestPayload::Chunk { index, proof },
                 self.node.config.request_timeout,
             );
             let data = match response {
@@ -851,6 +889,17 @@ impl Engine {
                     payload: ResponsePayload::Chunk { data, .. },
                     ..
                 }) => data,
+                // A refusal of the seeder is not a hiccup: the reason is
+                // shown and the transfer can be retried.  A transport error
+                // is transient, the chunk is simply requested again.
+                Ok(Message::Error { message, .. }) => {
+                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                    if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                        entry.status.state = TorrentStateKind::Failed;
+                        entry.status.error = Some(message.clone());
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if let Err(error) = self.store_chunk(&id, index, &data) {
@@ -915,6 +964,9 @@ impl Engine {
         self.store.store_descriptor(&storage_key, &stored)?;
         entry.completed.insert(index);
         entry.status.completed = entry.completed.len() as u64;
+        // The transfer runs again, the reason of the last failure is not
+        // shown any more.
+        entry.status.error = None;
         entry.chunks = stored.chunks;
         Ok(())
     }
@@ -1032,6 +1084,9 @@ fn build_demo_catalogue(
                 magnet,
                 descriptor,
                 data: payload,
+                // The demo catalogue is discoverable: a client that finds
+                // the content with a blind search is able to download it.
+                discoverable: true,
             });
         }
     }
@@ -1075,10 +1130,32 @@ impl RequestHandler for SeederHandler {
                 let blob = aead.seal(&plaintext, b"descriptor")?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
-                    secret: Some(content.magnet.secret),
+                    // A content that is not discoverable never hands out its
+                    // secret: only a holder of the magnet link may download
+                    // it.
+                    secret: if content.discoverable {
+                        Some(content.magnet.secret)
+                    } else {
+                        None
+                    },
                 })
             }
-            RequestPayload::Chunk { index } => {
+            RequestPayload::Chunk { index, proof } => {
+                // The route of a content is not a secret: the directory
+                // stores it and the index knows its identifier.  Only a peer
+                // that holds the magnet secret may download the chunks,
+                // otherwise everybody who learns the route id could take
+                // the content of a torrent that was never shared with them.
+                if !crate::torrent::verify_chunk_proof(
+                    &content.magnet.secret,
+                    &content.descriptor.info_hash,
+                    *index,
+                    proof,
+                ) {
+                    return Err(Error::Protocol(
+                        "the request does not prove the knowledge of the secret".into(),
+                    ));
+                }
                 let chunk_size = content.descriptor.chunk_size as usize;
                 let start = (*index as usize) * chunk_size;
                 if start >= content.data.len() {
@@ -1127,7 +1204,14 @@ impl RequestHandler for EngineHandler {
                 let blob = aead.seal(&plaintext, b"descriptor")?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
-                    secret: Some(content.magnet.secret),
+                    // A content that is not discoverable never hands out its
+                    // secret: only a holder of the magnet link may download
+                    // it.
+                    secret: if content.discoverable {
+                        Some(content.magnet.secret)
+                    } else {
+                        None
+                    },
                 })
             }
             other => Err(Error::Unsupported(format!(
@@ -1254,6 +1338,115 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("another content"),
+            "the reason of the failure has to be visible: {:?}",
+            listed[0].error
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_peer_without_the_secret_cannot_download_a_chunk() {
+        // The route of a content is not a secret: the directory stores it
+        // and the index knows its identifier.  A peer that knows the route
+        // but not the secret of the content must not be able to download
+        // the chunks.
+        let engine = Engine::new(temp_config("proof")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        // The client keeps the route but loses the secret of the content.
+        let secret = {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            let secret = entry.magnet.secret;
+            entry.magnet.secret = [0u8; crate::torrent::SECRET_LEN];
+            secret
+        };
+
+        // The seeder refuses the chunk and the reason stays visible.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut failed = false;
+        while !failed && std::time::Instant::now() < deadline {
+            engine.tick();
+            failed = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Failed)
+                .unwrap_or(false);
+        }
+        assert!(failed, "the seeder has to refuse the chunk");
+        let listed = engine.list_torrents();
+        assert!(
+            listed[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("does not prove"),
+            "the reason of the refusal has to be visible: {:?}",
+            listed[0].error
+        );
+        // Nothing was stored for the refused chunk.
+        assert_eq!(listed[0].completed, 0);
+
+        // The transfer works again with the right secret.
+        {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.magnet.secret = secret;
+        }
+        engine.resume(&status.id).unwrap();
+        let mut completed = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while completed == 0 && std::time::Instant::now() < deadline {
+            engine.tick();
+            completed = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.completed)
+                .unwrap_or(0);
+        }
+        assert!(completed > 0, "the transfer has to continue after the retry");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_content_that_is_not_discoverable_needs_the_magnet_link() {
+        // A content whose provider keeps the secret is only downloadable
+        // with the magnet link.  A client that found it with a blind search
+        // gets a clear reason instead of a cryptic decryption failure.
+        let engine = Engine::new(temp_config("closed")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        {
+            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let content = provider.as_mut().expect("the engine serves a content");
+            content.discoverable = false;
+        }
+
+        let error = engine
+            .add_torrent(&hits[0].magnet_uri)
+            .expect_err("a closed content cannot be resolved without the secret");
+        assert!(
+            error.to_string().contains("not public"),
+            "unexpected error: {error}"
+        );
+        // The failure stays visible.
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the torrent stays in the list");
+        assert!(
+            listed[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not public"),
             "the reason of the failure has to be visible: {:?}",
             listed[0].error
         );

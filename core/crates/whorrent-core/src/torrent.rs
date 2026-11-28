@@ -248,6 +248,44 @@ pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
     crate::crypto::derive_key(secret, b"whorrent-descriptor-v1")
 }
 
+/// Prove that a peer knows the secret of a content.
+///
+/// The route of a content is **not** a secret: the directory stores it and
+/// the index knows its identifier.  A peer that wants to download the
+/// chunks therefore has to prove that it holds the magnet secret, otherwise
+/// everybody who learns the route id could download the content of a
+/// torrent that was never shared with them.
+///
+/// The proof is bound to the content id and to the index of the chunk, so
+/// a proof for one chunk does not open another one.
+pub fn chunk_proof(
+    secret: &[u8; SECRET_LEN],
+    info_hash: &[u8; CONTENT_ID_LEN],
+    index: u64,
+) -> [u8; 32] {
+    let key = crate::crypto::derive_key(secret, b"whorrent-chunk-proof-v1");
+    let mut material = Vec::with_capacity(8 + CONTENT_ID_LEN);
+    material.extend_from_slice(&index.to_be_bytes());
+    material.extend_from_slice(info_hash);
+    let digest = crate::crypto::hmac_sha3_512(&key, &material);
+    let mut proof = [0u8; 32];
+    proof.copy_from_slice(&digest[..32]);
+    proof
+}
+
+/// Check a proof of the knowledge of the secret.
+///
+/// The comparison is constant time, the proof is a secret itself.
+pub fn verify_chunk_proof(
+    secret: &[u8; SECRET_LEN],
+    info_hash: &[u8; CONTENT_ID_LEN],
+    index: u64,
+    proof: &[u8; 32],
+) -> bool {
+    let expected = chunk_proof(secret, info_hash, index);
+    crate::crypto::ct_eq(&expected, proof)
+}
+
 /// Minimal percent encoding for magnet parameters.
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -449,6 +487,56 @@ mod tests {
         forged.chunks[0].hash = sha3_512(b"a different chunk");
         assert!(forged.verify_content_id(&descriptor.info_hash).is_err());
         assert!(forged.verify_content_id(&forged.info_hash).is_err());
+    }
+
+    #[test]
+    fn a_chunk_proof_needs_the_secret() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        let secret = [5u8; SECRET_LEN];
+
+        // The proof is deterministic, the same secret gives the same proof.
+        let proof = chunk_proof(&secret, &descriptor.info_hash, 0);
+        assert_eq!(proof, chunk_proof(&secret, &descriptor.info_hash, 0));
+        assert!(verify_chunk_proof(
+            &secret,
+            &descriptor.info_hash,
+            0,
+            &proof
+        ));
+
+        // A peer that does not know the secret cannot forge the proof.
+        let other = [6u8; SECRET_LEN];
+        assert!(!verify_chunk_proof(
+            &other,
+            &descriptor.info_hash,
+            0,
+            &proof
+        ));
+
+        // The proof is bound to the chunk, a proof for another index does
+        // not open this one.
+        assert_ne!(proof, chunk_proof(&secret, &descriptor.info_hash, 1));
+        assert!(!verify_chunk_proof(
+            &secret,
+            &descriptor.info_hash,
+            1,
+            &proof
+        ));
+
+        // And it is bound to the content, a proof of another content does
+        // not open this one.
+        let other_descriptor = TorrentDescriptor::from_bytes("other", &payload, 256);
+        assert_ne!(
+            proof,
+            chunk_proof(&secret, &other_descriptor.info_hash, 0)
+        );
+        assert!(!verify_chunk_proof(
+            &secret,
+            &other_descriptor.info_hash,
+            0,
+            &proof
+        ));
     }
 
     #[test]
