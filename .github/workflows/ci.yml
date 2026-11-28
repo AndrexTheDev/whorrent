@@ -88,6 +88,20 @@ jobs:
             exit 1
           }
 
+      - name: Measure the throughput of a transfer
+        working-directory: core
+        run: |
+          set -o pipefail
+          timeout 300 cargo run -p whorrent-node -- bench 2>&1 | tee /tmp/bench.log || {
+            echo "::error title=the measurement failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/bench.log bench
+            exit 1
+          }
+          # The numbers of the measurement are published as a notice, so
+          # that the traffic of a transfer can be read without the log of
+          # the runner.
+          echo "::notice title=throughput::$(tr '\n' ' ' < /tmp/bench.log | tr -d '\r')"
+
   browser:
     name: Browser QA console (Chromium)
     runs-on: ubuntu-latest
@@ -253,21 +267,39 @@ jobs:
         working-directory: android
         run: |
           set -o pipefail
-          ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee /tmp/gradle.log || {
-            echo "::error title=the Android build failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/gradle.log gradle
-            exit 1
-          }
+          # The dependencies of the build come from the network.  A runner
+          # that loses the connection while they are downloaded fails the
+          # step for a reason that has nothing to do with the code, so the
+          # build is tried again before the step is failed.
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee /tmp/gradle.log; then
+              exit 0
+            fi
+            echo "the build failed, attempt $attempt of 3"
+            sleep $((attempt * 30))
+          done
+          echo "::error title=the Android build failed::see the log below"
+          python3 ../scripts/emit-annotations.py /tmp/gradle.log gradle
+          exit 1
 
       - name: Run the unit tests of the client
         working-directory: android
         run: |
           set -o pipefail
-          ./gradlew --no-daemon --stacktrace test 2>&1 | tee /tmp/gradle-test.log || {
+          failed=1
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --stacktrace test 2>&1 | tee /tmp/gradle-test.log; then
+              failed=0
+              break
+            fi
+            echo "the tests failed, attempt $attempt of 3"
+            sleep $((attempt * 30))
+          done
+          if [ "$failed" -ne 0 ]; then
             echo "::error title=the Android unit tests failed::see the log below"
             python3 ../scripts/emit-annotations.py /tmp/gradle-test.log gradle
             exit 1
-          }
+          fi
           # The task succeeds when it did not run a single test, so the
           # report of the session test has to be there and has to name the
           # cases that ran.

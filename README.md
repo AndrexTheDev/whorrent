@@ -158,6 +158,28 @@ slot vector is refused with a reason instead of taking the process down.
   diagnostics of a node keep a sample of the most recent frame sizes
   instead of one entry per packet, so a relay cannot grow the memory of
   a node without a bound either.
+* The **wire format is compact and versioned**.  The messages of the tunnel
+  were JSON documents, and a JSON array of bytes spends up to four
+  characters per byte: a chunk of 32 KiB became 181 KiB of text, was split
+  into nineteen frames of ten KiB, and every frame was wrapped into a fresh
+  onion with a fresh key agreement per hop.  The tunnel carries the bulk
+  data as raw bytes now.  The format is *negotiated*: a request announces
+  the wire version that the sender understands, a peer that does not know
+  the version answers with the JSON document of the first protocol version,
+  and the format of an answer is detected by its first byte.  A new client
+  can therefore still talk to an old peer and the other way round.  The
+  confidentiality of the tunnel is not touched by the format: the compact
+  document is encrypted and authenticated exactly like the JSON document
+  was.
+* The **chunks are asked for in batches**.  One message carries the request
+  of several chunks and one message carries their answer, so the number of
+  messages — and with it the number of delays of the mid latency shaping
+  and the number of onion headers — does not grow with the number of
+  chunks.  Every chunk of a batch carries its own proof of the knowledge
+  of the secret, so a batch that contains a wrong proof is refused as a
+  whole and a peer that may read one chunk learns nothing about the
+  others.  The batch is bounded (at most 16 chunks and at most 1 MiB of
+  answer), so a request cannot make a provider build an endless answer.
 * The **reassembly is bounded**.  A message that does not fit into a single
   frame is split into fragments, and the receiver keeps the fragments of a
   message until the message is complete.  The buffer never reserves the
@@ -213,6 +235,17 @@ store has to be downloaded again.  The hash of the descriptor protects the
 user from a silent mix-up — a chunk that does not match the plan is refused
 instead of being written into an exported file.
 
+The **metadata of a content is not rewritten after every chunk**.  The file
+of the descriptor holds the descriptor, the entries of the chunks live in a
+**journal** that is appended to.  The journal is masked with a keystream
+that is derived from the key of the content and that depends on the
+position of the byte, so a record can be appended without rewriting the
+file and the journal looks like the random data of the pool.  Every entry is
+encrypted on its own and bound to the index of its chunk, so an entry cannot
+be moved to another chunk.  A store that was written by the previous
+version keeps its chunks: the entries of the old file are moved to the
+journal when it is replaced.
+
 ### Layer 4 — adaptive mid latency mode
 
 Tunnel frames are padded to a fixed size (10 KiB by default), so the packet
@@ -236,7 +269,7 @@ queues — neither is a value the engine honours.
 core/                      Rust workspace
   crates/whorrent-core/    the protocol core (discovery, transport, storage, engine, simulator)
   crates/whorrent-ffi/     JNI bridge for the Android client
-  crates/whorrent-node/    command line front end (demo, selftest, search, index, info)
+  crates/whorrent-node/    command line front end (demo, bench, selftest, search, index, info)
   crates/whorrent-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
 web/                       the browser QA console and its Chromium test
@@ -260,6 +293,9 @@ cargo run -p whorrent-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
 cargo run -p whorrent-node -- demo
+
+# the throughput of a transfer (messages, packets, bytes on the wire)
+cargo run -p whorrent-node -- bench
 
 # a split PIR query against two shards
 cargo run -p whorrent-node -- index --port 9000
@@ -340,6 +376,52 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
+
+### The throughput regressions
+
+The transport and the store have their own regressions, they are part of
+`cargo test --workspace`:
+
+| Regression | What it proves |
+|---|---|
+| `wire::tests::a_chunk_is_smaller_in_the_compact_format` | the compact format is at least three times smaller than the JSON document, and the bytes survive the round trip |
+| `wire::tests::the_two_formats_describe_the_same_chunk` | a client of the second version reads the answer of a peer of the first version and the other way round |
+| `wire::tests::a_batch_with_trailing_bytes_is_refused` | a peer cannot smuggle data past the decoder with trailing bytes |
+| `wire::tests::a_batch_that_announces_too_many_chunks_is_refused` | a peer cannot make the receiver reserve the memory of a huge batch |
+| `wire::tests::a_batch_that_announces_too_many_bytes_is_refused` | the size of a batch is bounded on the receiving side as well |
+| `wire::tests::a_descriptor_with_an_unknown_flag_is_refused` | an unknown flag of the compact format is refused |
+| `node::tests::the_compact_format_is_negotiated` | a peer of the first protocol version still gets the JSON answer, a peer that announces the compact format gets the cheap one |
+| `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
+| `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
+| `node::tests::a_batch_of_chunks_is_answered_in_one_message` | the chunks of a batch travel in a single answer |
+| `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
+| `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
+| `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
+| `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
+| `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
+| `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
+| `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
+
+### The measurement of a transfer
+
+`whorrent-node bench` measures the traffic of a whole transfer inside the
+simulator of the engine — no socket is opened, so the numbers describe the
+protocol and not the machine:
+
+The output names the size of the content, the number of messages, the number
+of packets, the number of relayed packets, the number of bytes on the wire
+and the ratio between the bytes on the wire and the size of the content.
+
+The overhead is above two because the answer of a batch travels twice: once
+over the private route and once over the reply path.  Everything above that
+is the framing, the onion headers and the requests.
+
+The same counters are available to the program itself
+(`Engine::overlay_stats()`), and they are the numbers the regression
+`engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.  The
+counters of the *time* of a transfer are not part of the measurement: the
+simulator has a virtual clock, and the wall clock of the sandbox says more
+about the runner than about the protocol.
 
 ---
 
@@ -425,6 +507,14 @@ These are not footnotes, they are the most important part of this document.
     an older version of the client cannot be read any more: the content has
     to be downloaded again.  The hash of the descriptor keeps the mix-up
     from being silent.
+15. **The mid latency shaping is the ceiling of the throughput.**  The delay
+    is applied per message, and a transfer now needs two messages per batch
+    of chunks — but the rate (6 messages per second by default) still
+    decides how long a transfer takes: a file of 4 GiB with chunks of
+    256 KiB is 16384 chunks, and a batch carries at most 1 MiB, so the
+    transfer needs about 8192 messages and therefore more than twenty
+    minutes of shaping delay.  Raising `jitter_rate` trades the timing
+    privacy of the transfer for its speed.
 
 ---
 
@@ -440,7 +530,7 @@ These are not footnotes, they are the most important part of this document.
 | A provider cannot change the plan of a content | the content id is the hash of the whole chunk plan (index, length and hash of every chunk) | the provider still decides *whether* it serves the content at all |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk keystream | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
-| No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
+| No traffic analysis by packet size | fixed size frames + a compact wire format | the number of packets still leaks the number of chunks |
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
 | A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
 

@@ -258,6 +258,24 @@ pub struct TorrentStatus {
     pub error: Option<String>,
 }
 
+/// The traffic of the whole overlay of an engine.
+///
+/// The counters of the overlay describe the traffic of a transfer: the
+/// requests of the client, the answers of the provider and the packets of
+/// the relays.  They are what the throughput of a transfer is measured
+/// with.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OverlayStats {
+    /// Number of messages that the overlay sent.
+    pub messages: u64,
+    /// Number of packets that the overlay sent.
+    pub packets: u64,
+    /// Number of bytes that the overlay put on the wire.
+    pub bytes: u64,
+    /// Number of packets that the overlay relayed.
+    pub relayed: u64,
+}
+
 /// Aggregated diagnostics of the running engine.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Diagnostics {
@@ -705,6 +723,23 @@ impl Engine {
             .iter()
             .map(|item| item.status.clone())
             .collect()
+    }
+
+    /// The traffic of the whole overlay.
+    ///
+    /// The overlay is the directory, the provider and the relays of the in
+    /// process network.  Their counters together describe the traffic of a
+    /// transfer.
+    pub fn overlay_stats(&self) -> OverlayStats {
+        let mut stats = OverlayStats::default();
+        for node in &self.overlay_nodes {
+            let node_stats = node.stats();
+            stats.messages += node_stats.messages_sent;
+            stats.packets += node_stats.packets_sent;
+            stats.bytes += node_stats.bytes_sent;
+            stats.relayed += node_stats.packets_relayed;
+        }
+        stats
     }
 
     /// Diagnostics of the running engine.
@@ -2034,5 +2069,55 @@ mod tests {
         }
         assert!(engine.list_torrents().is_empty());
         engine.shutdown();
+    }
+
+    #[test]
+    fn the_wire_overhead_of_a_transfer_stays_small() {
+        // The compact wire format carries the chunks as raw bytes.  The
+        // JSON document of the first protocol version spent five to seven
+        // bytes of the wire for every byte of the content, so a transfer
+        // that went back to the JSON document would be an order of
+        // magnitude more expensive.
+        let mut config = temp_config("overhead");
+        // The measurement describes the protocol and not the traffic
+        // analysis defence, so the frames are not padded.
+        config.privacy = PrivacyLevel::Standard;
+        let engine = Engine::new(config).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        let mut completed = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while completed < status.chunk_count && std::time::Instant::now() < deadline {
+            engine.tick();
+            completed = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.completed)
+                .unwrap_or(0);
+        }
+        assert_eq!(
+            completed, status.chunk_count,
+            "the transfer has to finish"
+        );
+
+        let traffic = engine.overlay_stats();
+        engine.shutdown();
+        assert!(traffic.bytes > 0, "the transfer has to produce traffic");
+        assert!(
+            traffic.messages > 0,
+            "the transfer has to produce messages"
+        );
+        // The answer of the content travels twice - over the private route
+        // and over the reply path - so the overhead is above two.  It has
+        // to stay below eight.
+        let overhead = traffic.bytes as f64 / status.size as f64;
+        assert!(
+            overhead < 8.0,
+            "the wire overhead of the transfer is {overhead:.3} ({:?})",
+            traffic
+        );
     }
 }

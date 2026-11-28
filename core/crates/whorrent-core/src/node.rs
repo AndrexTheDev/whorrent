@@ -350,6 +350,14 @@ pub fn serve_chunk_batch(
 pub struct NodeStats {
     /// Packets sent by this node.
     pub packets_sent: u64,
+    /// Messages sent by this node.
+    ///
+    /// A message is a request or an answer; it may be split into several
+    /// frames.  The counter is what the throughput of a transfer is
+    /// measured with.
+    pub messages_sent: u64,
+    /// Bytes that this node put on the wire.
+    pub bytes_sent: u64,
     /// Packets received by this node.
     pub packets_received: u64,
     /// Packets that were relayed for other nodes.
@@ -364,6 +372,11 @@ pub struct NodeStats {
     pub emitted_frame_sizes: VecDeque<usize>,
     /// Total number of frames this node emitted.
     pub emitted_frames: u64,
+    /// Answers that were written in the compact format.
+    pub answers_compact: u64,
+    /// Answers that fell back to the JSON document of the first protocol
+    /// version.
+    pub answers_legacy: u64,
 }
 
 impl NodeStats {
@@ -822,6 +835,21 @@ impl Node {
         payload: RequestPayload,
         timeout: Duration,
     ) -> Result<Message> {
+        self.request_version(hops, payload, timeout, wire::WIRE_VERSION)
+    }
+
+    /// Send a request with a given wire version and wait for the response.
+    ///
+    /// The wire version decides the format of the answer: a peer that
+    /// announces the compact format gets the compact answer, a peer of the
+    /// first protocol version gets the JSON document that it understands.
+    fn request_version(
+        &self,
+        hops: &[RouteHop],
+        payload: RequestPayload,
+        timeout: Duration,
+        wire_version: u8,
+    ) -> Result<Message> {
         if hops.is_empty() {
             return Err(Error::InvalidArgument("a request needs at least one hop".into()));
         }
@@ -857,7 +885,7 @@ impl Node {
                 reply_path,
                 request_id,
                 payload: payload.clone(),
-                wire_version: wire::WIRE_VERSION,
+                wire_version,
             };
             if let Err(error) = self.send_message(hops, &envelope) {
                 last_error = error;
@@ -963,11 +991,19 @@ impl Node {
         if delay > 0 {
             crate::net::sleep(Duration::from_millis(delay));
         }
+        {
+            // The counter of the messages counts the messages, not the
+            // frames: a message that is split into fragments is still one
+            // message.
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.messages_sent += 1;
+        }
         for padded in frames {
             let onion = wrap_onion(hops, &padded)?;
             {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
+                stats.bytes_sent += onion.len() as u64;
                 stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
@@ -1294,14 +1330,25 @@ impl Node {
         // version.  A message that the compact format does not know falls
         // back to the JSON document as well: the peer detects the format by
         // the first byte of the answer.
-        let plaintext = if compact {
+        let (plaintext, legacy) = if compact {
             match wire::encode(message) {
-                Ok(plaintext) => plaintext,
-                Err(_) => serde_json::to_vec(message)?,
+                Ok(plaintext) => (plaintext, false),
+                // A message that the compact format does not know falls
+                // back to the JSON document: the peer detects the format by
+                // the first byte of the answer.
+                Err(_) => (serde_json::to_vec(message)?, true),
             }
         } else {
-            serde_json::to_vec(message)?
+            (serde_json::to_vec(message)?, true)
         };
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            if legacy {
+                stats.answers_legacy += 1;
+            } else {
+                stats.answers_compact += 1;
+            }
+        }
         let aead = Aead::new(*session_key);
         let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
         let mut payload = Vec::with_capacity(RESPONSE_HEADER_LEN + sealed.len());
@@ -1325,11 +1372,19 @@ impl Node {
                 addr: info.addr.clone(),
             })
             .collect();
+        {
+            // The counter of the messages counts the messages, not the
+            // frames: a message that is split into fragments is still one
+            // message.
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.messages_sent += 1;
+        }
         for padded in frames {
             let onion = wrap_onion(&hops, &padded)?;
             {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
+                stats.bytes_sent += onion.len() as u64;
                 stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
@@ -2081,6 +2136,99 @@ mod tests {
             server.poll_once();
         }
         network.log().iter().map(|record| record.size).sum()
+    }
+
+    #[test]
+    fn the_two_generations_of_the_protocol_talk_to_each_other() {
+        // A client of the first protocol version announces the wire version
+        // zero and has to receive the JSON document that it understands.
+        // A client of the second version announces the compact format and
+        // has to receive the compact answer.  Both have to receive the
+        // chunk itself.
+        let network = SimNetwork::new([47u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data: data.clone() }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        let request = || RequestPayload::Chunk {
+            index: 0,
+            proof: test_proof(0),
+            extra: Vec::new(),
+        };
+
+        let legacy = client
+            .request_version(&hops, request(), Duration::from_secs(2), 0)
+            .expect("the request of the first version is answered");
+        assert_eq!(server.stats().answers_legacy, 1);
+        assert_eq!(server.stats().answers_compact, 0);
+        match legacy {
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data: decoded },
+                ..
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(decoded, data);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        let compact = client
+            .request_version(
+                &hops,
+                request(),
+                Duration::from_secs(2),
+                wire::WIRE_VERSION,
+            )
+            .expect("the request of the second version is answered");
+        assert_eq!(server.stats().answers_compact, 1);
+        assert_eq!(server.stats().answers_legacy, 1);
+        match compact {
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data: decoded },
+                ..
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(decoded, data);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_that_the_compact_format_does_not_know_falls_back_to_json() {
+        // The compact format carries the bulk data.  An answer that it does
+        // not know - the list of the nodes of the directory, for example -
+        // is written as the JSON document of the first protocol version.
+        // The receiver detects the format by the first byte of the answer,
+        // so the peer that asked for it still gets its answer.
+        let network = SimNetwork::new([48u8; 32]);
+        let (client, server) = build_pair(&network);
+        server.set_directory(server.identity.info.clone());
+        server.register_node(server.identity.info.clone());
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request_version(
+                &hops,
+                RequestPayload::NodeList,
+                Duration::from_secs(2),
+                wire::WIRE_VERSION,
+            )
+            .expect("the node list is answered");
+        assert_eq!(server.stats().answers_legacy, 1);
+        assert_eq!(server.stats().answers_compact, 0);
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Nodes { nodes },
+                ..
+            } => {
+                assert!(
+                    !nodes.is_empty(),
+                    "the directory has to answer with its nodes"
+                );
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
     }
 
     #[test]

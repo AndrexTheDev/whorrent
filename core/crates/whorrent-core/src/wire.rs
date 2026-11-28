@@ -185,9 +185,19 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 return Err(Error::Protocol("the compact batch is truncated".into()));
             }
             let count = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes")) as usize;
+            // The batch of a peer that is honest is small.  A peer that
+            // announces a huge batch must not make the receiver reserve
+            // the memory of the whole batch.
+            if count > crate::node::MAX_CHUNK_BATCH {
+                return Err(Error::Protocol(format!(
+                    "the compact batch announces {count} chunks, at most {} are allowed",
+                    crate::node::MAX_CHUNK_BATCH
+                )));
+            }
             let mut offset = 6usize;
-            let mut chunks: Vec<ChunkData> = Vec::with_capacity(count.min(1024));
-            for _ in 0..count {
+            let mut chunks: Vec<ChunkData> = Vec::with_capacity(count);
+            let mut bytes = 0usize;
+            for position in 0..count {
                 if raw.len() < offset + 12 {
                     return Err(Error::Protocol(
                         "the compact batch is truncated".into(),
@@ -203,6 +213,17 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                         "the compact batch is truncated".into(),
                     ));
                 }
+                // The first chunk of a batch is the one that the request
+                // asked for, it is never refused because of its size: the
+                // limit of the batch only bounds what is sent along.
+                if position > 0 && bytes + len > crate::node::MAX_BATCH_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "the compact batch carries {} bytes, at most {} are allowed",
+                        bytes + len,
+                        crate::node::MAX_BATCH_BYTES
+                    )));
+                }
+                bytes += len;
                 let data = raw[offset..offset + len].to_vec();
                 offset += len;
                 chunks.push(ChunkData { index, data });
@@ -405,6 +426,114 @@ mod tests {
                 assert_eq!(secret, Some([3u8; crate::torrent::SECRET_LEN]));
             }
             other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_with_trailing_bytes_is_refused() {
+        // A peer that appends bytes to a batch tries to smuggle data past
+        // the decoder of the receiver.
+        let message = Message::Response {
+            request_id: 7,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![ChunkData {
+                    index: 1,
+                    data: vec![7u8; 32],
+                }],
+            },
+        };
+        let mut compact = encode(&message).expect("the message can be encoded");
+        compact.extend_from_slice(b"tail");
+        let error = decode(&compact, 7).expect_err("the trailing bytes must be refused");
+        assert!(
+            error.to_string().contains("trailing"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_announces_too_many_chunks_is_refused() {
+        // The count comes from the network.  A peer that announces four
+        // billion chunks must not make the receiver reserve the memory of
+        // the whole batch.
+        let mut raw = vec![COMPACT_TAG, KIND_CHUNKS];
+        raw.extend_from_slice(&u32::MAX.to_be_bytes());
+        let error = decode(&raw, 1).expect_err("the huge batch must be refused");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_announces_too_many_bytes_is_refused() {
+        // The first chunk may be large, the chunks that follow are bounded
+        // by the limit of a batch.
+        let mut raw = vec![COMPACT_TAG, KIND_CHUNKS];
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        let size = crate::node::MAX_BATCH_BYTES + 1;
+        raw.extend_from_slice(&0u64.to_be_bytes());
+        raw.extend_from_slice(&(size as u32).to_be_bytes());
+        raw.extend_from_slice(&vec![0u8; size]);
+        raw.extend_from_slice(&1u64.to_be_bytes());
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.push(0u8);
+        let error = decode(&raw, 1).expect_err("the huge batch must be refused");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_descriptor_with_an_unknown_flag_is_refused() {
+        let mut raw = vec![COMPACT_TAG, KIND_DESCRIPTOR];
+        raw.extend_from_slice(&4u32.to_be_bytes());
+        raw.extend_from_slice(b"blob");
+        raw.push(7u8);
+        let error = decode(&raw, 1).expect_err("the unknown flag must be refused");
+        assert!(
+            error.to_string().contains("flag"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_compact_kind_is_refused() {
+        let raw = vec![COMPACT_TAG, 0x7f];
+        let error = decode(&raw, 1).expect_err("the unknown kind must be refused");
+        assert!(
+            error.to_string().contains("kind"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_two_formats_describe_the_same_chunk() {
+        // The interoperability of the two generations of the protocol: a
+        // client of the second version reads the answer of a peer of the
+        // first version and the other way round.
+        let data = vec![5u8; 1000];
+        let message = Message::Response {
+            request_id: 11,
+            payload: ResponsePayload::Chunk {
+                index: 2,
+                data: data.clone(),
+            },
+        };
+        let json = serde_json::to_vec(&message).expect("the message can be encoded");
+        let compact = encode(&message).expect("the message can be encoded");
+        for document in [json, compact] {
+            match decode(&document, 11).expect("the message can be decoded") {
+                Message::Response {
+                    payload: ResponsePayload::Chunk { index, data: decoded },
+                    ..
+                } => {
+                    assert_eq!(index, 2);
+                    assert_eq!(decoded, data);
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
         }
     }
 }

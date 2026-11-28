@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! whorrent-node demo                 run the full loopback demonstration
+//! whorrent-node bench                measure the throughput of a transfer
 //! whorrent-node selftest             run the eight adversarial QA scenarios
 //! whorrent-node search <query>       query a split PIR index (two shards)
 //! whorrent-node index --port 9000    run an index shard
@@ -26,6 +27,7 @@ fn main() {
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
     let result = match command.as_str() {
         "demo" => demo(),
+        "bench" => bench(),
         "selftest" => selftest(),
         "search" => search(&args[1..]),
         "index" => index_server(&args[1..]),
@@ -39,7 +41,7 @@ fn main() {
             Ok(())
         }
         other => Err(format!(
-            "unknown command '{other}' (try demo, selftest, search, index, info)"
+            "unknown command '{other}' (try demo, bench, selftest, search, index, info)"
         )),
     };
     if let Err(error) = result {
@@ -123,6 +125,80 @@ fn demo() -> Result<(), String> {
         diagnostics.store.blocks, diagnostics.store.pool_blocks, diagnostics.store.total_bytes
     );
     engine.shutdown();
+    Ok(())
+}
+
+/// Measure the throughput of a transfer.
+///
+/// The measurement runs inside the simulator of the engine: no socket is
+/// opened and the numbers are reproducible.  The privacy level is
+/// `standard`, so the numbers describe the protocol and not the traffic
+/// analysis defence: the frames are not padded and the sender does not
+/// wait.
+fn bench() -> Result<(), String> {
+    let data_dir = std::env::temp_dir().join("whorrent-bench");
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let config = EngineConfig {
+        data_dir: data_dir.to_string_lossy().to_string(),
+        privacy: PrivacyLevel::Standard,
+        background_threads: true,
+        ..EngineConfig::randomised()
+    };
+    let engine = Engine::new(config).map_err(|error| error.to_string())?;
+    let hits = engine
+        .search("whorrent")
+        .map_err(|error| error.to_string())?;
+    let hit = hits
+        .first()
+        .ok_or_else(|| "the demo catalogue is empty".to_string())?;
+    let status = engine
+        .add_torrent(&hit.magnet_uri)
+        .map_err(|error| error.to_string())?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut completed = 0u64;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Some(current) = engine.list_torrents().first() {
+            completed = current.completed;
+            if current.state == whorrent_core::engine::TorrentStateKind::Seeding {
+                break;
+            }
+        }
+    }
+
+    let traffic = engine.overlay_stats();
+    engine.shutdown();
+    let overhead = if status.size > 0 {
+        traffic.bytes as f64 / status.size as f64
+    } else {
+        0.0
+    };
+    println!("== whorrent benchmark ==");
+    println!(
+        "  content           : {} bytes in {} chunks",
+        status.size, status.chunk_count
+    );
+    println!("  chunks stored     : {completed}");
+    println!("  messages sent     : {}", traffic.messages);
+    println!("  packets sent      : {}", traffic.packets);
+    println!("  packets relayed   : {}", traffic.relayed);
+    println!("  bytes on the wire : {}", traffic.bytes);
+    println!("  wire overhead     : {overhead:.3} of the payload");
+    if completed < status.chunk_count {
+        return Err("the transfer did not finish".into());
+    }
+    // The answer of a batch of chunks travels twice - over the private
+    // route and over the reply path - so the payload is copied twice and
+    // the overhead is above two.  The JSON document of the first protocol
+    // version would spend five to seven bytes of the wire for every byte
+    // of the content.
+    const EXPECTED_OVERHEAD: f64 = 8.0;
+    if overhead > EXPECTED_OVERHEAD {
+        println!(
+            "  warning           : the overhead is above {EXPECTED_OVERHEAD}, the wire format regressed"
+        );
+    }
     Ok(())
 }
 
