@@ -419,10 +419,14 @@ is the framing, the onion headers and the requests.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
-`engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.  The
-counters of the *time* of a transfer are not part of the measurement: the
-simulator has a virtual clock, and the wall clock of the sandbox says more
-about the runner than about the protocol.
+`engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.
+
+The wall clock is the one number of the list that is **not** a property of
+the protocol: the simulator has a virtual clock, so the wall clock of the
+runner says more about the runner than about the protocol.  The delay of the
+mid latency shaping is not part of the measurement either — the measurement
+runs with the privacy level `standard`, so the frames are not padded and
+the sender does not wait.
 
 ---
 

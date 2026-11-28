@@ -188,6 +188,10 @@ fn bench() -> Result<(), String> {
     println!("  messages sent     : {}", traffic.messages);
     println!("  packets sent      : {}", traffic.packets);
     println!("  packets relayed   : {}", traffic.relayed);
+    println!(
+        "  packets on the wire: {}",
+        traffic.packets + traffic.relayed
+    );
     println!("  onion layers      : {}", traffic.layers);
     println!("  bytes on the wire : {}", traffic.bytes);
     println!("  wire overhead     : {overhead:.3} of the payload");

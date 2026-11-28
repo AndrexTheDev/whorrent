@@ -269,8 +269,14 @@ pub struct OverlayStats {
     /// Number of messages that the overlay sent.
     pub messages: u64,
     /// Number of packets that the overlay sent.
+    ///
+    /// A packet that a relay forwarded is counted by the relay, so the
+    /// packets of a transfer are counted once per hop.
     pub packets: u64,
     /// Number of bytes that the overlay put on the wire.
+    ///
+    /// Every byte that a node sends is counted, a forwarded packet
+    /// included: the payload of a message is copied once per hop.
     pub bytes: u64,
     /// Number of onion layers that the overlay created.
     pub layers: u64,

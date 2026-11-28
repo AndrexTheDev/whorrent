@@ -1061,6 +1061,9 @@ impl Node {
             {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_relayed += 1;
+                // The forwarded packet is traffic of this node as well: the
+                // measurement of the traffic of a transfer has to count it.
+                stats.bytes_sent += inner.len() as u64;
             }
             self.net.send(&next_addr, &inner);
             return Ok(());
