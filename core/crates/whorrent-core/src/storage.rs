@@ -855,10 +855,12 @@ mod tests {
         let key = [3u8; 32];
         let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
         let entry = store.put_chunk(&key, 0, &payload).unwrap();
-        // The mask block of the chunk is cut in half.
+        // The block of the pool is longer than the chunk, it is cut so that
+        // it is shorter than the chunk.
         let block = store.read_raw(&entry.mask_a.path).unwrap();
+        assert!(block.len() > payload.len());
         store
-            .write_raw(&entry.mask_a.path, &block[..block.len() / 2])
+            .write_raw(&entry.mask_a.path, &block[..payload.len() / 2])
             .unwrap();
         let error = store
             .get_chunk(&key, &entry)
