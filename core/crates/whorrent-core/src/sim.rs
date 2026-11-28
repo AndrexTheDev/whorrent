@@ -640,6 +640,15 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     })
 }
 
+/// Whether the log of the simulator holds every packet of the scenario.
+///
+/// The log only keeps the most recent packets, so a scenario that inspects
+/// it must not claim a result when the log was truncated: a violation that
+/// fell out of the log would go unnoticed.
+fn log_is_complete(network: &crate::net::SimNetwork) -> bool {
+    network.recorded_packets() as usize == network.log().len()
+}
+
 /// Scenario 3: liveness ping leak.
 pub fn scenario_liveness_leak() -> Result<ScenarioResult> {
     let overlay = TestOverlay::build([31u8; 32], 8, qa_config(true))?;
@@ -680,7 +689,9 @@ pub fn scenario_liveness_leak() -> Result<ScenarioResult> {
         .map(|hop| hop.addr.clone())
         .unwrap_or_default();
 
-    let passed = direct_to_private_hop == 0 && direct_to_destination == 0;
+    let passed = log_is_complete(&overlay.network)
+        && direct_to_private_hop == 0
+        && direct_to_destination == 0;
     Ok(ScenarioResult {
         id: "liveness_leak".into(),
         title: "Liveness ping leak".into(),
@@ -734,7 +745,10 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
     // The sample of the sizes has to cover every frame of this scenario,
     // otherwise the invariant would only be checked for a part of them.
     let covered = sizes.len() as u64 == frames;
-    let passed = constant && distinct.contains(&expected) && covered;
+    let passed = constant
+        && distinct.contains(&expected)
+        && covered
+        && log_is_complete(&overlay.network);
     Ok(ScenarioResult {
         id: "padding_frames".into(),
         title: "Padding and frame inspection".into(),

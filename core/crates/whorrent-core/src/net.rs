@@ -25,6 +25,13 @@ use crate::transport::NodeAddr;
 /// exactly as a socket drops them when its own buffer overflows.
 pub const MAX_QUEUED_PACKETS: usize = 1024;
 
+/// Largest number of packets that the simulator keeps in its log.
+///
+/// The log is a sample of the traffic that the QA scenarios inspect.  It
+/// must not grow for the whole lifetime of a client that runs the
+/// simulator.
+pub const MAX_RECORDED_PACKETS: usize = 4096;
+
 /// A bounded queue of packets.
 ///
 /// The queue never grows beyond its capacity: a packet that does not fit is
@@ -118,7 +125,12 @@ struct SimState {
     inboxes: HashMap<NodeAddr, VecDeque<SimPacket>>,
     endpoints: HashMap<NodeAddr, EndpointState>,
     dropped: u64,
-    log: Vec<PacketRecord>,
+    log: VecDeque<PacketRecord>,
+    /// Number of packets that were recorded in total.
+    ///
+    /// The log itself only holds the most recent packets, the counter
+    /// keeps the total number.
+    recorded: u64,
 }
 
 /// A recorded packet of the simulated network.
@@ -150,7 +162,8 @@ impl SimNetwork {
                 inboxes: HashMap::new(),
                 endpoints: HashMap::new(),
                 dropped: 0,
-                log: Vec::new(),
+                log: VecDeque::new(),
+                recorded: 0,
             })),
         }
     }
@@ -194,13 +207,30 @@ impl SimNetwork {
     }
 
     /// The recorded packets (used by the QA scenarios).
+    ///
+    /// Only the most recent packets are kept: the client that runs the
+    /// simulator for hours would otherwise collect one record per packet
+    /// for the whole lifetime of the process.
     pub fn log(&self) -> Vec<PacketRecord> {
-        self.inner.lock().expect("sim network poisoned").log.clone()
+        self.inner
+            .lock()
+            .expect("sim network poisoned")
+            .log
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The number of packets that were recorded in total.
+    pub fn recorded_packets(&self) -> u64 {
+        self.inner.lock().expect("sim network poisoned").recorded
     }
 
     /// Forget the recorded packets.
     pub fn clear_log(&self) {
-        self.inner.lock().expect("sim network poisoned").log.clear();
+        let mut state = self.inner.lock().expect("sim network poisoned");
+        state.log.clear();
+        state.recorded = 0;
     }
 }
 
@@ -244,12 +274,19 @@ impl Net for SimHandle {
         let extra = state.rng.below((jitter as usize).max(1) + 1) as u64;
         let now = state.clock;
         let deliver_at = now + latency + extra;
-        state.log.push(PacketRecord {
+        state.log.push_back(PacketRecord {
             from: self.addr.clone(),
             to: to.clone(),
             size: data.len(),
             at: now,
         });
+        state.recorded += 1;
+        // The log only holds the most recent packets: a client that runs
+        // the simulator for hours would otherwise collect one record per
+        // packet for the whole lifetime of the process.
+        while state.log.len() > MAX_RECORDED_PACKETS {
+            state.log.pop_front();
+        }
         if let Some(inbox) = state.inboxes.get_mut(to) {
             inbox.push_back(SimPacket {
                 deliver_at,
@@ -426,6 +463,30 @@ mod tests {
             assert_eq!(packet.1, vec![index as u8; 8]);
         }
         assert!(receiver.try_recv().is_err(), "the queue is empty");
+    }
+
+    #[test]
+    fn the_log_of_the_simulator_is_bounded() {
+        // A client that runs the simulator for hours would otherwise
+        // collect one record per packet for the whole lifetime of the
+        // process.
+        let network = SimNetwork::new([9u8; 32]);
+        let sender = network.create_node("127.0.0.1");
+        let receiver = network.create_node("127.0.0.1");
+        let target = receiver.my_addr();
+        for _ in 0..(MAX_RECORDED_PACKETS + 100) {
+            sender.send(&target, &[1u8; 16]);
+        }
+        assert!(
+            network.log().len() <= MAX_RECORDED_PACKETS,
+            "the log holds {} records",
+            network.log().len()
+        );
+        // The counter knows the whole traffic, the log is only a sample.
+        assert!(network.recorded_packets() > MAX_RECORDED_PACKETS as u64);
+        network.clear_log();
+        assert!(network.log().is_empty());
+        assert_eq!(network.recorded_packets(), 0);
     }
 
     #[test]
