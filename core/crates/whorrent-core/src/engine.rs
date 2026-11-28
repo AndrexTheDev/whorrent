@@ -1008,7 +1008,7 @@ impl Engine {
         // end.  A failure in the middle must not leave a half written file
         // of cleartext behind.
         let temporary = export_temporary_path(target);
-        match write_export(&self.store, &descriptor, &stored, &temporary) {
+        match write_export(&self.store, &storage_key, &descriptor, &stored, &temporary) {
             Ok(bytes) => {
                 move_into_place(&temporary, target)?;
                 Ok(bytes)
@@ -1065,6 +1065,7 @@ fn move_into_place(temporary: &std::path::Path, target: &std::path::Path) -> Res
 /// every chunk has to match the hash and the length of the plan.
 fn write_export(
     store: &BlindedStore,
+    storage_key: &[u8; 32],
     descriptor: &TorrentDescriptor,
     stored: &StoredTorrent,
     target: &std::path::Path,
@@ -1077,7 +1078,7 @@ fn write_export(
             .iter()
             .find(|item| item.index == chunk.index)
             .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
-        let data = store.get_chunk(entry)?;
+        let data = store.get_chunk(storage_key, entry)?;
         let digest = crate::crypto::sha3_512(&data);
         if digest != chunk.hash {
             return Err(Error::Crypto("chunk integrity check failed".into()));

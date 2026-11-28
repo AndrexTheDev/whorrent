@@ -8,7 +8,7 @@
 //! | scenario | attack | invariant |
 //! |---|---|---|
 //! | `sybil_eclipse` | 30 % of the nodes drop every packet | a descriptor resolves over at least one disjoint, honest path |
-//! | `disk_forensics` | transfers that end in a crash and a torn write | no file of the store contains a plaintext name or chunk |
+//! | `disk_forensics` | transfers that end in a crash and a torn write, and an attack with a suspected plaintext | no file of the store contains a plaintext name or chunk, the pool of the masks does not confirm the suspected file |
 //! | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a private route hop directly |
 //! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 //! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
@@ -536,15 +536,17 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
 
     // The effective mask of every chunk is different.  The blocks of the
     // pool are shared, so two chunks can pick the same pair of blocks; the
-    // nonce of the chunk is what keeps the masks apart.  A known plaintext
-    // would otherwise reveal the mask of every other chunk of the same pair.
+    // keystream of the chunk is what keeps the masks apart.  A known
+    // plaintext would otherwise reveal the mask of every other chunk of the
+    // same pair.
     let mut effective = Vec::new();
     for entry in &entries {
         let mask_a = store.read_raw(&entry.mask_a.path)?;
         let mask_b = store.read_raw(&entry.mask_b.path)?;
         let len = entry.len as usize;
+        let keystream = crate::storage::chunk_keystream(&key, &entry.nonce, entry.index, len);
         let mask: Vec<u8> = (0..len)
-            .map(|index| mask_a[index] ^ mask_b[index] ^ entry.nonce[index % entry.nonce.len()])
+            .map(|index| mask_a[index] ^ mask_b[index] ^ keystream[index])
             .collect();
         effective.push(mask);
     }
@@ -553,6 +555,40 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         .enumerate()
         .all(|(index, mask)| !effective[index + 1..].iter().any(|other| other == mask));
 
+    // An attacker who owns the pool of the masks must not be able to
+    // confirm a suspected plaintext: the pool is in the clear on the disk,
+    // so the attacker can try every pair of blocks.  The remainder of such
+    // a try is the keystream of the chunk, which is derived from the
+    // secret of the content and therefore unknown.  A short repeating nonce
+    // would be recognisable here, and the attacker would be able to read
+    // the file.
+    let pool: Vec<String> = store
+        .list_files()?
+        .into_iter()
+        .filter(|path| path.starts_with("pool/"))
+        .collect();
+    let suspected = &payload[..chunk_size];
+    let blinded = store.read_raw(&entries[0].block.path)?;
+    let mut confirmed = false;
+    for first in &pool {
+        for second in &pool {
+            if first == second {
+                continue;
+            }
+            let block_a = store.read_raw(first)?;
+            let block_b = store.read_raw(second)?;
+            let remainder: Vec<u8> = (0..suspected.len())
+                .map(|index| {
+                    blinded[index] ^ block_a[index] ^ block_b[index] ^ suspected[index]
+                })
+                .collect();
+            // The keystream is a pseudo random stream: it does not repeat.
+            if crate::storage::has_short_period(&remainder, 12) {
+                confirmed = true;
+            }
+        }
+    }
+
     // Simulate a crash with a torn write: the last block file is truncated.
     let torn = entries.last().expect("chunks").block.path.clone();
     let data = store.read_raw(&torn)?;
@@ -560,11 +596,12 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
 
     let report = store.audit(&hashes, &[secret_title.clone()])?;
     // The torn write must be detected by the integrity check.
-    let restored = store.get_chunk(entries.last().expect("chunks"))?;
+    let restored = store.get_chunk(&key, entries.last().expect("chunks"))?;
     let torn_detected = crate::crypto::sha3_512(&restored) != *hashes.last().expect("hashes");
 
     let pool_shared = pool_after_first == pool_after_second;
-    let passed = report.clean && torn_detected && masks_differ && unique_masks && pool_shared;
+    let passed =
+        report.clean && torn_detected && masks_differ && unique_masks && pool_shared && !confirmed;
     if let Some(directory) = directory {
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -574,13 +611,13 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         passed,
         summary: if passed {
             format!(
-                "{} files scanned, no plaintext chunk and no readable name on disk, the torn write was detected, the pool of {} masks is shared and every chunk has its own mask",
+                "{} files scanned, no plaintext chunk and no readable name on disk, the torn write was detected, the pool of {} masks is shared, every chunk has its own mask and the pool does not confirm a suspected plaintext",
                 report.files_scanned, pool_after_second
             )
         } else {
             format!(
-                "the audit found {} plaintext leaks and {} name leaks (pool shared: {}, masks differ: {}, masks unique: {})",
-                report.plaintext_leaks, report.name_leaks, pool_shared, masks_differ, unique_masks
+                "the audit found {} plaintext leaks and {} name leaks (pool shared: {}, masks differ: {}, masks unique: {}, suspected plaintext confirmed: {})",
+                report.plaintext_leaks, report.name_leaks, pool_shared, masks_differ, unique_masks, confirmed
             )
         },
         metrics: serde_json::json!({
@@ -593,6 +630,7 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
             "pool_shared_between_contents": pool_shared,
             "masks_of_a_chunk_differ": masks_differ,
             "mask_of_every_chunk_unique": unique_masks,
+            "suspected_plaintext_confirmed": confirmed,
             "second_content_key_differs": second.block.path != entries[0].block.path,
         }),
     })

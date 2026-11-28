@@ -287,6 +287,56 @@ pub struct BlindedStore {
     root: PathBuf,
 }
 
+/// The keystream that hides the mask of a chunk.
+///
+/// The pool of the masks is in the clear on the disk, so the
+/// perturbation that makes the effective mask of a chunk unique has to
+/// be secret.  A short nonce that repeats would not be: an attacker who
+/// owns the pool could try every pair of blocks and recognise the
+/// nonce in the remainder, which would let them confirm a suspected
+/// plaintext — and read the file.  The keystream is therefore derived
+/// from the key of the content (the magnet secret) and from the nonce
+/// of the chunk, so it is different for every chunk and unknown to
+/// everybody who does not hold the secret.
+pub fn chunk_keystream(
+    torrent_key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    index: u64,
+    len: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut material = Vec::with_capacity(NONCE_LEN + 8 + 4);
+        material.extend_from_slice(nonce);
+        material.extend_from_slice(&index.to_be_bytes());
+        material.extend_from_slice(&counter.to_be_bytes());
+        let block = crate::crypto::hmac_sha3_512(torrent_key, &material);
+        out.extend_from_slice(&block);
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// Whether a byte stream repeats with a short period.
+///
+/// The keystream that hides the mask of a chunk is a pseudo random stream:
+/// it does not repeat with a short period.  A nonce that repeats would be
+/// recognisable, and an attacker who owns the pool could use it to confirm
+/// a suspected plaintext.
+pub fn has_short_period(data: &[u8], period: usize) -> bool {
+    if period == 0 || data.len() <= period {
+        return false;
+    }
+    for index in period..data.len() {
+        if data[index] != data[index % period] {
+            return false;
+        }
+    }
+    true
+}
+
 impl BlindedStore {
     /// Open (or create) a store at the given root directory.
     pub fn open(root: impl Into<PathBuf>, seed: [u8; 32]) -> Result<Self> {
@@ -411,22 +461,18 @@ impl BlindedStore {
 
     /// The effective mask of a chunk.
     ///
-    /// The two blocks of the pool are combined with the nonce of the chunk.
-    /// The blocks are shared between all the chunks, so two chunks can pick
-    /// the same pair of blocks: the nonce makes the effective mask of every
-    /// chunk different.  Without it a known plaintext would reveal the mask
-    /// of every other chunk that uses the same pair of blocks.
-    fn effective_mask(
-        mask_a: &[u8],
-        mask_b: &[u8],
-        nonce: &[u8; NONCE_LEN],
-        len: usize,
-    ) -> Vec<u8> {
+    /// The two blocks of the pool are combined with the keystream of the
+    /// chunk.  The blocks are shared between all the chunks, so two chunks
+    /// can pick the same pair of blocks: the keystream makes the effective
+    /// mask of every chunk different.  Without it a known plaintext would
+    /// reveal the mask of every other chunk that uses the same pair of
+    /// blocks.
+    fn effective_mask(mask_a: &[u8], mask_b: &[u8], keystream: &[u8], len: usize) -> Vec<u8> {
         let mut mask = vec![0u8; len];
         for (index, byte) in mask.iter_mut().enumerate() {
             let a = mask_a.get(index).copied().unwrap_or(0);
             let b = mask_b.get(index).copied().unwrap_or(0);
-            *byte = a ^ b ^ nonce[index % nonce.len()];
+            *byte = a ^ b ^ keystream.get(index).copied().unwrap_or(0);
         }
         mask
     }
@@ -449,7 +495,8 @@ impl BlindedStore {
         fill_random(&mut nonce)?;
         let block_a = self.backend.read(&mask_a.path)?;
         let block_b = self.backend.read(&mask_b.path)?;
-        let mask = Self::effective_mask(&block_a, &block_b, &nonce, data.len());
+        let keystream = chunk_keystream(torrent_key, &nonce, index, data.len());
+        let mask = Self::effective_mask(&block_a, &block_b, &keystream, data.len());
         let mut blinded = data.to_vec();
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
@@ -471,11 +518,24 @@ impl BlindedStore {
     }
 
     /// Reconstruct a chunk from its blinded representation.
-    pub fn get_chunk(&self, entry: &ChunkEntry) -> Result<Vec<u8>> {
+    ///
+    /// The key of the content is needed: the keystream of the mask is
+    /// derived from it, so a chunk cannot be read without the secret of the
+    /// content.
+    pub fn get_chunk(&self, torrent_key: &[u8; 32], entry: &ChunkEntry) -> Result<Vec<u8>> {
         let mut blinded = self.backend.read(&entry.block.path)?;
         let block_a = self.backend.read(&entry.mask_a.path)?;
         let block_b = self.backend.read(&entry.mask_b.path)?;
-        let mask = Self::effective_mask(&block_a, &block_b, &entry.nonce, blinded.len());
+        // A mask block that is shorter than the chunk would leave the
+        // plaintext of the missing bytes in the clear: the store refuses to
+        // serve the chunk instead of handing out a partly readable file.
+        if block_a.len() < blinded.len() || block_b.len() < blinded.len() {
+            return Err(Error::Protocol(
+                "the mask of the chunk is shorter than the chunk".into(),
+            ));
+        }
+        let keystream = chunk_keystream(torrent_key, &entry.nonce, entry.index, blinded.len());
+        let mask = Self::effective_mask(&block_a, &block_b, &keystream, blinded.len());
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }
@@ -769,13 +829,96 @@ mod tests {
         let key = [5u8; 32];
         let payload: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
         let entry = store.put_chunk(&key, 0, &payload).unwrap();
-        let restored = store.get_chunk(&entry).unwrap();
+        let restored = store.get_chunk(&key, &entry).unwrap();
         assert_eq!(restored, payload);
 
         // The stored file must not contain the plaintext.
         let raw = store.read_raw(&entry.block.path).unwrap();
         assert!(find_bytes(&raw, &payload).is_none());
         assert_eq!(entry.hash, sha3_512(&payload));
+    }
+
+    #[test]
+    fn a_chunk_with_a_short_mask_is_not_served() {
+        // A mask block that is shorter than the chunk would leave the
+        // plaintext of the missing bytes in the clear.  The store refuses to
+        // serve the chunk instead of handing out a partly readable file.
+        let store = temp_store("shortmask");
+        let key = [3u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        // The mask block of the chunk is cut in half.
+        let block = store.read_raw(&entry.mask_a.path).unwrap();
+        store
+            .write_raw(&entry.mask_a.path, &block[..block.len() / 2])
+            .unwrap();
+        let error = store
+            .get_chunk(&key, &entry)
+            .expect_err("the mask of the chunk is too short");
+        assert!(
+            error.to_string().contains("mask"),
+            "unexpected error: {error}"
+        );
+        // The intact chunk is still served.
+        let entry = store.put_chunk(&key, 1, &payload).unwrap();
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+    }
+
+    #[test]
+    fn the_pool_does_not_confirm_a_suspected_plaintext() {
+        // An attacker who owns the pool of the masks — it is in the clear on
+        // the disk — must not be able to confirm that the store holds a file
+        // they suspect.  They can try every pair of blocks; the remainder of
+        // such a try is the keystream of the chunk, which is derived from
+        // the secret of the content.  A short repeating nonce would be
+        // recognisable here, and the attacker would be able to read the
+        // file.
+        let store = temp_store("suspect");
+        let key = [17u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let blinded = store.read_raw(&entry.block.path).unwrap();
+        let pool: Vec<String> = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .filter(|path| path.starts_with("pool/"))
+            .collect();
+        assert!(pool.len() >= 2, "the pool holds more than one block");
+        let mut confirmed = false;
+        for first in &pool {
+            for second in &pool {
+                if first == second {
+                    continue;
+                }
+                let block_a = store.read_raw(first).unwrap();
+                let block_b = store.read_raw(second).unwrap();
+                let remainder: Vec<u8> = (0..payload.len())
+                    .map(|index| {
+                        blinded[index] ^ block_a[index] ^ block_b[index] ^ payload[index]
+                    })
+                    .collect();
+                if has_short_period(&remainder, NONCE_LEN) {
+                    confirmed = true;
+                }
+            }
+        }
+        assert!(!confirmed, "the pool confirmed the suspected plaintext");
+    }
+
+    #[test]
+    fn a_chunk_cannot_be_read_without_the_secret_of_the_content() {
+        // The keystream of the mask is derived from the key of the content:
+        // a chunk that is read with another key does not come back.
+        let store = temp_store("wrongkey");
+        let key = [19u8; 32];
+        let other = [20u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 241) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+        let wrong = store.get_chunk(&other, &entry).unwrap();
+        assert_ne!(wrong, payload, "the wrong key must not read the chunk");
+        assert_ne!(wrong, vec![0u8; payload.len()]);
     }
 
     #[test]
@@ -850,7 +993,7 @@ mod tests {
             assert_ne!(entry.mask_a.path, entry.mask_b.path);
             let raw = store.read_raw(&entry.block.path).unwrap();
             assert!(find_bytes(&raw, &payload).is_none());
-            assert_eq!(store.get_chunk(&entry).unwrap(), payload);
+            assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
         }
     }
 

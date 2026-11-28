@@ -181,12 +181,23 @@ slot vector is refused with a reason instead of taking the process down.
 ### Layer 3 — plausible deniability storage
 
 Every byte that reaches the disk is blinded: a chunk `s` is stored as
-`s XOR r1 XOR r2 XOR n`, where `r1` and `r2` come from a **shared pool** of
-random blocks that is reused by different contents and `n` is a random nonce
+`s XOR r1 XOR r2 XOR k`, where `r1` and `r2` come from a **shared pool** of
+random blocks that is reused by different contents and `k` is a keystream
 that belongs to the chunk.  The pool has a fixed size, so the number of
 blocks on the disk does not reveal how many chunks a content has, and the
-nonce makes the effective mask of every chunk unique — a known plaintext
+keystream makes the effective mask of every chunk unique — a known plaintext
 does not unblind the other chunks that share the same pair of blocks.
+
+The keystream is derived from the **magnet secret** and from the nonce of
+the chunk, not from the nonce alone.  This matters: the pool is in the clear
+on the disk, so an attacker who owns it can try every pair of blocks and
+compute what the chunk would look like for a file they suspect.  With a
+short nonce that repeats, the remainder of such an attempt is the nonce,
+which is recognisable — the attacker would be able to *confirm* that the
+store holds the file they suspect and to read it.  A keystream that only the
+holder of the secret can compute leaves them with indistinguishable noise.
+The `disk_forensics` scenario runs that attack against the store and fails
+if a pair of blocks confirms the suspected file.
 
 The key of the store is derived from the **magnet secret**, not from the
 content id: the content id is public, and a key that was derived from it
@@ -195,6 +206,12 @@ files.  File names are the SHA3-512 digest of that secret, the descriptor is
 encrypted *and* blinded (`[32 byte random padding][blinded ciphertext]`).  A
 forensic analysis of the directory finds nothing but indistinguishable noise
 — that is the property the `disk_forensics` scenario asserts.
+
+A store that was written by an older version cannot be read by a newer one:
+the mask of a chunk is derived from the secret of the content now, so such a
+store has to be downloaded again.  The hash of the descriptor protects the
+user from a silent mix-up — a chunk that does not match the plan is refused
+instead of being written into an exported file.
 
 ### Layer 4 — adaptive mid latency mode
 
@@ -306,7 +323,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | Scenario | Attack | Invariant |
 |---|---|---|
 | `sybil_eclipse` | 30 % of the nodes swallow every packet | the descriptor resolves over at least one disjoint, honest path |
-| `disk_forensics` | a transfer ends in a crash with a torn write | no file of the store contains a plaintext chunk or a readable name, the torn write is detected |
+| `disk_forensics` | a transfer ends in a crash with a torn write, and the pool of the masks is attacked with a suspected plaintext | no file of the store contains a plaintext chunk or a readable name, the torn write is detected, the pool does not confirm the suspected file |
 | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 | `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor and a descriptor with changed chunk lengths are rejected as well |
@@ -406,7 +423,7 @@ These are not footnotes, they are the most important part of this document.
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
 | Only the holder of the magnet secret can download the content | every chunk request carries a proof of the knowledge of the secret | a *discoverable* content hands out its secret, so it is public to everybody who reaches the provider |
 | A provider cannot change the plan of a content | the content id is the hash of the whole chunk plan (index, length and hash of every chunk) | the provider still decides *whether* it serves the content at all |
-| No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
+| No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk keystream | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
