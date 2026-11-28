@@ -1260,10 +1260,12 @@ fn write_export(
     Ok(written)
 }
 
+/// The provider of a magnet link: the node, the route and the identifier of
+/// the descriptor.
+type MagnetProvider = (Option<NodeId>, Option<[u8; 32]>, Option<[u8; 16]>);
+
 /// Provider information carried by a magnet link.
-fn magnet_provider(
-    magnet: &Magnet,
-) -> Option<(Option<NodeId>, Option<[u8; 32]>, Option<[u8; 16]>)> {
+fn magnet_provider(magnet: &Magnet) -> Option<MagnetProvider> {
     if magnet.provider_node.is_none() && magnet.provider_route.is_none() {
         return None;
     }

@@ -259,7 +259,7 @@ pub struct KeyPair {
 
 impl fmt::Debug for KeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "KeyPair(public={})", hex::encode(&self.public))
+        write!(f, "KeyPair(public={})", hex::encode(self.public))
     }
 }
 

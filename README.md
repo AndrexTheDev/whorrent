@@ -352,7 +352,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 |---|---|
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
-| `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
+| `cargo clippy --workspace --all-targets` | the linter runs over the whole workspace; the step is advisory, so a finding does not fail the pipeline |
 | `whorrent-node selftest` | the eight adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `whorrent-node bench` | the traffic of a transfer is measured and published as a notice of the run |
@@ -361,6 +361,17 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
 | `npx playwright test tests/server.spec.js` | the static server of the console stays inside its directory and survives a malformed request |
+
+### The C ABI of the core
+
+`whorrent-core` exposes a small C ABI (`wh_alloc`, `wh_free`, `wh_engine_start`,
+`wh_search`, …) for the consumers that cannot use the Rust API.  Every
+function that reads a buffer of the caller or writes through a pointer of the
+caller is `unsafe` and documents the contract that the caller has to uphold —
+a pointer that is not valid is undefined behaviour, and the type system says
+so.  The Android client does not use that ABI: the JNI bridge of
+`whorrent-ffi` calls the Rust API directly and only converts the answer into
+a JSON string.
 
 ### The adversarial self test
 

@@ -33,6 +33,14 @@ pub extern "C" fn wh_alloc(len: usize) -> *mut u8 {
 }
 
 /// Release a buffer that was returned by this library.
+///
+/// # Safety
+///
+/// The pointer has to be the pointer of a buffer that was returned by
+/// [`wh_alloc`] or by one of the functions that return a buffer, and the
+/// length has to be the length of that buffer.  A buffer that is released
+/// twice, or a pointer that does not belong to this library, is undefined
+/// behaviour.
 #[no_mangle]
 pub unsafe extern "C" fn wh_free(pointer: *mut u8, len: usize) {
     if pointer.is_null() {
@@ -69,6 +77,12 @@ fn return_error(error: &Error, out_len: *mut usize) -> *mut u8 {
     return_json(&payload, out_len)
 }
 
+/// The bytes of the caller as a slice.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for as
+/// long as the slice lives.  A null pointer is an empty slice.
 unsafe fn slice_from<'a>(pointer: *const u8, len: usize) -> &'a [u8] {
     if pointer.is_null() {
         return &[];
@@ -86,9 +100,15 @@ fn engine_of(handle: i64) -> Result<Arc<Engine>, Error> {
 /// Start an engine with the given JSON configuration.
 ///
 /// Returns a positive handle or `-1` when the engine could not be started.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_engine_start(config: *const u8, len: usize) -> i64 {
-    let raw = unsafe { slice_from(config, len) };
+pub unsafe extern "C" fn wh_engine_start(config: *const u8, len: usize) -> i64 {
+    let raw = slice_from(config, len);
     let parsed: EngineConfig = match serde_json::from_slice(raw) {
         Ok(parsed) => parsed,
         Err(_) => return -1,
@@ -134,8 +154,14 @@ pub extern "C" fn wh_tick(handle: i64) -> i32 {
 }
 
 /// Search the index.  Returns a JSON array of hits.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_search(
+pub unsafe extern "C" fn wh_search(
     handle: i64,
     query: *const u8,
     len: usize,
@@ -145,7 +171,7 @@ pub extern "C" fn wh_search(
         Ok(engine) => engine,
         Err(error) => return return_error(&error, out_len),
     };
-    let raw = unsafe { slice_from(query, len) };
+    let raw = slice_from(query, len);
     let query = String::from_utf8_lossy(raw).to_string();
     match engine.search(&query) {
         Ok(hits) => return_json(&hits, out_len),
@@ -154,8 +180,14 @@ pub extern "C" fn wh_search(
 }
 
 /// Add a torrent by magnet link.  Returns the torrent status as JSON.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_add_torrent(
+pub unsafe extern "C" fn wh_add_torrent(
     handle: i64,
     magnet: *const u8,
     len: usize,
@@ -165,7 +197,7 @@ pub extern "C" fn wh_add_torrent(
         Ok(engine) => engine,
         Err(error) => return return_error(&error, out_len),
     };
-    let raw = unsafe { slice_from(magnet, len) };
+    let raw = slice_from(magnet, len);
     let magnet = String::from_utf8_lossy(raw).to_string();
     match engine.add_torrent(&magnet) {
         Ok(status) => return_json(&status, out_len),
@@ -174,8 +206,13 @@ pub extern "C" fn wh_add_torrent(
 }
 
 /// List the known torrents as JSON.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_list_torrents(handle: i64, out_len: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn wh_list_torrents(handle: i64, out_len: *mut usize) -> *mut u8 {
     match engine_of(handle) {
         Ok(engine) => return_json(&engine.list_torrents(), out_len),
         Err(error) => return_error(&error, out_len),
@@ -183,8 +220,13 @@ pub extern "C" fn wh_list_torrents(handle: i64, out_len: *mut usize) -> *mut u8 
 }
 
 /// Diagnostics of the running engine as JSON.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_diagnostics(handle: i64, out_len: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn wh_diagnostics(handle: i64, out_len: *mut usize) -> *mut u8 {
     match engine_of(handle) {
         Ok(engine) => return_json(&engine.diagnostics(), out_len),
         Err(error) => return_error(&error, out_len),
@@ -192,8 +234,14 @@ pub extern "C" fn wh_diagnostics(handle: i64, out_len: *mut usize) -> *mut u8 {
 }
 
 /// Pause a transfer.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_pause(
+pub unsafe extern "C" fn wh_pause(
     handle: i64,
     id: *const u8,
     len: usize,
@@ -203,7 +251,7 @@ pub extern "C" fn wh_pause(
         Ok(engine) => engine,
         Err(error) => return return_error(&error, out_len),
     };
-    let raw = unsafe { slice_from(id, len) };
+    let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
     match engine.pause(&id) {
         Ok(status) => return_json(&status, out_len),
@@ -212,8 +260,14 @@ pub extern "C" fn wh_pause(
 }
 
 /// Resume a transfer.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_resume(
+pub unsafe extern "C" fn wh_resume(
     handle: i64,
     id: *const u8,
     len: usize,
@@ -223,7 +277,7 @@ pub extern "C" fn wh_resume(
         Ok(engine) => engine,
         Err(error) => return return_error(&error, out_len),
     };
-    let raw = unsafe { slice_from(id, len) };
+    let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
     match engine.resume(&id) {
         Ok(status) => return_json(&status, out_len),
@@ -232,8 +286,14 @@ pub extern "C" fn wh_resume(
 }
 
 /// Cancel a transfer and wipe its blinded data.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_cancel(
+pub unsafe extern "C" fn wh_cancel(
     handle: i64,
     id: *const u8,
     len: usize,
@@ -243,7 +303,7 @@ pub extern "C" fn wh_cancel(
         Ok(engine) => engine,
         Err(error) => return return_error(&error, out_len),
     };
-    let raw = unsafe { slice_from(id, len) };
+    let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
     match engine.cancel(&id) {
         Ok(status) => return_json(&status, out_len),
@@ -252,15 +312,25 @@ pub extern "C" fn wh_cancel(
 }
 
 /// Run the adversarial self test and return the report as JSON.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_selftest(out_len: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn wh_selftest(out_len: *mut usize) -> *mut u8 {
     let report = crate::sim::run_self_test();
     return_json(&report, out_len)
 }
 
 /// Version information of the core.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
 #[no_mangle]
-pub extern "C" fn wh_version(out_len: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn wh_version(out_len: *mut usize) -> *mut u8 {
     let payload = serde_json::json!({
         "name": "whorrent-core",
         "version": env!("CARGO_PKG_VERSION"),

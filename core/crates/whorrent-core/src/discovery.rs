@@ -196,7 +196,7 @@ impl ShardDb {
             .filter(|(_, slot)| (**slot as usize) < slots.len())
             .map(|(word, slot)| (keyword_hash(word), *slot))
             .collect();
-        keywords.sort_by(|a, b| a.0.cmp(&b.0));
+        keywords.sort_by_key(|(hash, _)| *hash);
         ShardDb { slots, keywords }
     }
 
@@ -385,7 +385,7 @@ impl KeywordDirectory {
             let slot = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
             entries.push((hash, slot));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by_key(|(hash, _)| *hash);
         Ok(KeywordDirectory { entries })
     }
 
