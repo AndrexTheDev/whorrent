@@ -53,6 +53,15 @@ pub const KEYWORD_ENTRY_LEN: usize = 20;
 pub const KEYWORD_HASH_LEN: usize = 16;
 /// Magic bytes of the shard wire protocol.
 pub const SHARD_MAGIC: &[u8; 4] = b"WPIR";
+/// Largest index the client accepts.
+///
+/// The size of the index decides the size of the blind query: there is one
+/// scalar per slot.  A shard that announces a huge index would make the
+/// client allocate that amount of memory, so the announced size is bounded
+/// before anything is allocated.
+pub const MAX_INDEX_SLOTS: usize = 1 << 20;
+/// Largest keyword directory the client accepts (16 MiB).
+pub const MAX_KEYWORD_DIRECTORY: usize = 16 * 1024 * 1024;
 
 /// One entry of the replicated index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +191,9 @@ impl ShardDb {
     pub fn build(slots: Vec<IndexSlot>, keyword_map: &HashMap<String, u32>) -> Self {
         let mut keywords: Vec<([u8; KEYWORD_HASH_LEN], u32)> = keyword_map
             .iter()
+            // A keyword that points outside of the slot vector is broken and
+            // is dropped here, so that the database stays consistent.
+            .filter(|(_, slot)| (**slot as usize) < slots.len())
             .map(|(word, slot)| (keyword_hash(word), *slot))
             .collect();
         keywords.sort_by(|a, b| a.0.cmp(&b.0));
@@ -273,8 +285,13 @@ impl PirBackend for InProcessShard {
             .keywords
             .binary_search_by(|entry| entry.0.cmp(hash))
             .map_err(|_| Error::NotFound("keyword is not present in the index".into()))?;
-        let slot = self.db.keywords[index].1;
-        Ok(self.db.slots[slot as usize].to_bytes().to_vec())
+        let slot = self.db.keywords[index].1 as usize;
+        // A database whose keyword map points outside of the slot vector is
+        // broken, it must not take the process down with it.
+        let entry = self.db.slots.get(slot).ok_or_else(|| {
+            Error::Protocol("the keyword points outside of the index".into())
+        })?;
+        Ok(entry.to_bytes().to_vec())
     }
 }
 
@@ -423,6 +440,12 @@ impl DiscoveryClient {
             ));
         }
         let directory_raw = shards[0].keyword_directory()?;
+        if directory_raw.len() > MAX_KEYWORD_DIRECTORY {
+            return Err(Error::Protocol(format!(
+                "the keyword directory is {} bytes, at most {MAX_KEYWORD_DIRECTORY} are allowed",
+                directory_raw.len()
+            )));
+        }
         let directory = KeywordDirectory::parse(&directory_raw)?;
         Ok(DiscoveryClient {
             mode,
@@ -479,6 +502,14 @@ impl DiscoveryClient {
     /// Resolve a slot position without revealing it.
     pub fn resolve_slot(&self, slot_index: u32) -> Result<IndexSlot> {
         let count = self.shards[0].slot_count()?;
+        // The size of the index is a number of the shard, and the blind query
+        // has one scalar per slot.  A shard that announces a huge index must
+        // not be able to make the client allocate that amount of memory.
+        if count > MAX_INDEX_SLOTS {
+            return Err(Error::Protocol(format!(
+                "the index announces {count} slots, at most {MAX_INDEX_SLOTS} are allowed"
+            )));
+        }
         if slot_index as usize >= count {
             return Err(Error::NotFound("slot index out of range".into()));
         }
@@ -607,5 +638,152 @@ mod tests {
         let db = demo_db();
         let shard = Arc::new(InProcessShard::new(db));
         assert!(DiscoveryClient::new(DiscoveryMode::SplitPir, vec![shard], [2u8; 32]).is_err());
+    }
+
+    /// A shard that answers with a different number of slots than its
+    /// database holds.
+    struct LyingShard {
+        db: Arc<ShardDb>,
+        slots: usize,
+    }
+
+    impl PirBackend for LyingShard {
+        fn slot_count(&self) -> Result<usize> {
+            Ok(self.slots)
+        }
+
+        fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+            self.db.answer(scalars)
+        }
+
+        fn keyword_directory(&self) -> Result<Vec<u8>> {
+            Ok(self.db.keyword_directory())
+        }
+
+        fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
+            InProcessShard::new(self.db.clone()).slot_by_keyword_hash(hash)
+        }
+    }
+
+    #[test]
+    fn an_index_that_announces_too_many_slots_is_refused() {
+        // The size of the index decides the size of the blind query: a shard
+        // that announces a huge index must not make the client allocate that
+        // amount of memory.
+        let db = demo_db();
+        let lying = Arc::new(LyingShard {
+            db: db.clone(),
+            slots: u32::MAX as usize,
+        });
+        let honest = Arc::new(LyingShard { db: db.clone(), slots: 16 });
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![lying, honest],
+            [3u8; 32],
+        )
+        .unwrap();
+        let error = client
+            .resolve_keyword("file7")
+            .expect_err("the index is too large");
+        assert!(
+            error.to_string().contains("slots"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_index_with_too_many_slots_is_refused_before_the_query() {
+        // The bound is checked before anything is allocated, so the refusal
+        // costs nothing.
+        let db = demo_db();
+        let lying = Arc::new(LyingShard {
+            db: db.clone(),
+            slots: MAX_INDEX_SLOTS + 1,
+        });
+        let honest = Arc::new(LyingShard { db: db.clone(), slots: 16 });
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![lying, honest],
+            [4u8; 32],
+        )
+        .unwrap();
+        assert!(client.resolve_slot(3).is_err());
+    }
+
+    #[test]
+    fn a_keyword_that_points_outside_of_the_index_does_not_panic() {
+        // A broken database must not take the process down with it.
+        let mut slots = Vec::new();
+        for i in 0..4u32 {
+            slots.push(IndexSlot::new(
+                [i as u8; crate::torrent::CONTENT_ID_LEN],
+                [i as u8; 16],
+                crate::transport::NodeId::from_public_key(&[i as u8; 32]),
+                [i as u8; 32],
+                1024,
+                0,
+            ));
+        }
+        let mut keyword_map = HashMap::new();
+        keyword_map.insert("broken".to_string(), 99);
+        keyword_map.insert("fine".to_string(), 2);
+        let db = Arc::new(ShardDb::build(slots.clone(), &keyword_map));
+        // The broken keyword is dropped when the database is built.
+        assert_eq!(db.keywords.len(), 1);
+        let shard = InProcessShard::new(db);
+        assert!(shard
+            .slot_by_keyword_hash(&keyword_hash("broken"))
+            .is_err());
+        // The intact keyword still resolves.
+        assert!(shard
+            .slot_by_keyword_hash(&keyword_hash("fine"))
+            .is_ok());
+
+        // A database that is built by hand and points outside of the slot
+        // vector is refused as well, it does not panic either.
+        let broken = ShardDb {
+            slots,
+            keywords: vec![(keyword_hash("broken"), 99)],
+        };
+        let shard = InProcessShard::new(Arc::new(broken));
+        let error = shard
+            .slot_by_keyword_hash(&keyword_hash("broken"))
+            .expect_err("the keyword points outside of the index");
+        assert!(
+            error.to_string().contains("outside"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_keyword_directory_that_is_too_large_is_refused() {
+        // The directory is a download from the shard, it is bounded before
+        // it is parsed.
+        struct HugeDirectory;
+        impl PirBackend for HugeDirectory {
+            fn slot_count(&self) -> Result<usize> {
+                Ok(1)
+            }
+            fn blind_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
+                Ok(vec![0u8; SLOT_LEN])
+            }
+            fn keyword_directory(&self) -> Result<Vec<u8>> {
+                Ok(vec![0u8; MAX_KEYWORD_DIRECTORY + 1])
+            }
+            fn slot_by_keyword_hash(&self, _hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
+                Ok(vec![0u8; SLOT_LEN])
+            }
+        }
+        let shard = Arc::new(HugeDirectory);
+        let error = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![shard.clone(), shard],
+            [5u8; 32],
+        )
+        .expect_err("the directory is too large");
+        assert!(
+            error.to_string().contains("directory"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -84,6 +84,13 @@ server* lattice PIR with client hints is **not** implemented; the code returns
 keyword hash sent to one operator) exists, is labelled as such in the user
 interface and is never used silently.
 
+The operators are not trusted to be well behaved.  The size of the index is
+a number of the shard, and it decides the size of the blind query (one
+scalar per slot), so the client refuses an index that announces more than
+`2^20` slots — before anything is allocated.  The keyword directory that the
+shard hands out is bounded as well, and a keyword that points outside of the
+slot vector is refused with a reason instead of taking the process down.
+
 ### Layer 2 — embedded private transport
 
 * The **receiver** publishes a *private route*: a chain of relays that ends in
@@ -157,6 +164,15 @@ interface and is never used silently.
   as well, so a peer cannot make a receiver reserve gigabytes by announcing
   a huge message and then sending a few bytes.  A message that is spread
   over more fragments than that is malformed and is dropped.
+* The **packet queues of the UDP transport are bounded**.  A node that is
+  flooded with packets drops the ones that do not fit into its queue, the
+  same way a socket drops the packets that do not fit into its own buffer.
+  A queue that grows without a bound would let a peer that sends faster
+  than the node processes exhaust the memory of the node.
+* The **reader of the UDP socket survives its read timeout**.  The socket
+  wakes up every 200 milliseconds while it waits for a packet; a reader
+  that treated that as an error would stop the node from receiving
+  anything after the first pause of half a second.
 
 ### Layer 3 — plausible deniability storage
 

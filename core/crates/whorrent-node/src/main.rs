@@ -261,7 +261,14 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
                 .keywords
                 .binary_search_by(|entry| entry.0.cmp(&hash))
             {
-                Ok(index) => db.slots[db.keywords[index].1 as usize].to_bytes().to_vec(),
+                // A keyword that points outside of the slot vector is broken:
+                // the shard answers with an empty body instead of taking the
+                // process down.
+                Ok(index) => db
+                    .slots
+                    .get(db.keywords[index].1 as usize)
+                    .map(|slot| slot.to_bytes().to_vec())
+                    .unwrap_or_default(),
                 Err(_) => Vec::new(),
             }
         }
