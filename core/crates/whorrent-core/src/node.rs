@@ -14,7 +14,7 @@
 //! implementation, which makes it usable with the deterministic simulator as
 //! well as with real UDP sockets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -61,6 +61,13 @@ pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
 /// A directory that answers with a huge node list must not be able to
 /// exhaust the memory of the client.
 pub const MAX_ROUTING_TABLE: usize = 512;
+/// Largest number of frame sizes a node keeps for the padding inspection.
+///
+/// The counter of the emitted frames is exact, the list of the sizes is a
+/// sample of the most recent frames.  A node that relays a lot of traffic
+/// must not collect one entry per packet for the whole lifetime of the
+/// process.
+pub const MAX_EMITTED_FRAME_SIZES: usize = 1024;
 /// Largest number of hops a reply path may have.
 ///
 /// The reply path is chosen by the sender, but it reaches the receiver
@@ -209,7 +216,24 @@ pub struct NodeStats {
     /// Packets that were delivered to the local application.
     pub packets_delivered: u64,
     /// Sizes of the frames this node emitted (used by the padding invariant).
-    pub emitted_frame_sizes: Vec<usize>,
+    ///
+    /// Only the most recent frames are kept: a node that relays a lot of
+    /// traffic would otherwise collect one entry per packet for the whole
+    /// lifetime of the process.
+    pub emitted_frame_sizes: VecDeque<usize>,
+    /// Total number of frames this node emitted.
+    pub emitted_frames: u64,
+}
+
+impl NodeStats {
+    /// Remember the size of an emitted frame.
+    fn record_frame(&mut self, size: usize) {
+        self.emitted_frames = self.emitted_frames.saturating_add(1);
+        if self.emitted_frame_sizes.len() >= MAX_EMITTED_FRAME_SIZES {
+            self.emitted_frame_sizes.pop_front();
+        }
+        self.emitted_frame_sizes.push_back(size);
+    }
 }
 
 /// Configuration of a node.
@@ -779,7 +803,7 @@ impl Node {
             {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
-                stats.emitted_frame_sizes.push(padded.len());
+                stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
         }
@@ -1112,7 +1136,7 @@ impl Node {
             {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
-                stats.emitted_frame_sizes.push(padded.len());
+                stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
         }
@@ -1601,5 +1625,28 @@ mod tests {
         let frame = request_frame(&peer, Vec::new());
         assert!(node.handle_frame(&frame).is_err());
         assert_eq!(node.stats().packets_sent, before);
+    }
+
+    #[test]
+    fn the_diagnostics_of_a_node_stay_bounded() {
+        // A node that relays a lot of traffic must not collect one entry
+        // per packet for the whole lifetime of the process.  The counter
+        // stays exact, the list of the sizes is a sample.
+        let network = SimNetwork::new([23u8; 32]);
+        let node = build_node(&network, 1);
+        let total = MAX_EMITTED_FRAME_SIZES + 64;
+        {
+            let mut stats = node.stats.lock().expect("stats poisoned");
+            for size in 0..total {
+                stats.record_frame(size);
+            }
+            assert_eq!(stats.emitted_frame_sizes.len(), MAX_EMITTED_FRAME_SIZES);
+            assert_eq!(stats.emitted_frames, total as u64);
+            // The most recent frames are the ones that are kept.
+            assert_eq!(
+                *stats.emitted_frame_sizes.back().expect("the sample is not empty"),
+                total - 1
+            );
+        }
     }
 }

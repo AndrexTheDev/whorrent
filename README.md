@@ -126,7 +126,10 @@ interface and is never used silently.
   every layer copies the whole onion, so a reply path of thousands of hops
   would keep the receiver busy for minutes.  A reply path of more than
   16 hops is therefore malformed and is dropped before any work is done;
-  the same bound applies to every onion of the transport.
+  the same bound applies to every onion of the transport.  The
+  diagnostics of a node keep a sample of the most recent frame sizes
+  instead of one entry per packet, so a relay cannot grow the memory of
+  a node without a bound either.
 
 ### Layer 3 — plausible deniability storage
 

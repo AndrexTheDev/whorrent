@@ -664,8 +664,11 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
     }
 
     let mut sizes: Vec<usize> = Vec::new();
+    let mut frames = 0u64;
     for node in &overlay.nodes {
-        for size in node.stats().emitted_frame_sizes {
+        let stats = node.stats();
+        frames += stats.emitted_frames;
+        for size in stats.emitted_frame_sizes {
             sizes.push(size);
         }
     }
@@ -674,15 +677,17 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
 
     let constant = distinct.len() == 1;
     let expected = crate::transport::DEFAULT_FRAME_SIZE;
-    let passed = constant && distinct.contains(&expected);
+    // The sample of the sizes has to cover every frame of this scenario,
+    // otherwise the invariant would only be checked for a part of them.
+    let covered = sizes.len() as u64 == frames;
+    let passed = constant && distinct.contains(&expected) && covered;
     Ok(ScenarioResult {
         id: "padding_frames".into(),
         title: "Padding and frame inspection".into(),
         passed,
         summary: if passed {
             format!(
-                "all {} tunnel frames have exactly {expected} bytes, {} distinct packet sizes on the wire",
-                sizes.len(),
+                "all {frames} tunnel frames have exactly {expected} bytes, {} distinct packet sizes on the wire",
                 packets.len()
             )
         } else {
@@ -693,6 +698,7 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
             )
         },
         metrics: serde_json::json!({
+            "frames_emitted": frames,
             "frames_inspected": sizes.len(),
             "distinct_frame_sizes": distinct.len(),
             "expected_frame_size": expected,
