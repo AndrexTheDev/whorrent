@@ -267,8 +267,8 @@ fn demo_shard_db() -> std::sync::Arc<ShardDb> {
     let mut slots: Vec<IndexSlot> = Vec::new();
     let mut keywords: HashMap<String, u32> = HashMap::new();
     for (index, (file_name, title)) in entries.iter().enumerate() {
-        let digest = whorrent_core::crypto::sha3_256(file_name.as_bytes());
-        let mut magnet = [0u8; 32];
+        let digest = whorrent_core::crypto::sha3_512(file_name.as_bytes());
+        let mut magnet = [0u8; whorrent_core::torrent::CONTENT_ID_LEN];
         magnet.copy_from_slice(&digest);
         let mut descriptor_id = [0u8; 16];
         descriptor_id.copy_from_slice(&digest[..16]);

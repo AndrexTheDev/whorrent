@@ -4,32 +4,52 @@
 //! architecture deliberately replaces it with private routed channels, so the
 //! container format is private as well:
 //!
-//! * a *magnet* carries the content id (32 byte SHA3-256 of the descriptor)
+//! * a *magnet* carries the content id (64 byte SHA3-512 of the descriptor)
 //!   and a 20 byte secret that unlocks the encrypted descriptor,
-//! * the *descriptor* carries the name, the size and the SHA3-256 hash of
+//! * the *descriptor* carries the name, the size and the SHA3-512 hash of
 //!   every chunk,
 //! * the descriptor is only ever transferred inside the encrypted tunnel and
 //!   is stored XOR blinded on disk.
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::sha3_256;
+use crate::crypto::sha3_512;
 use crate::error::{Error, Result};
 
 /// Prefix of the private magnet scheme.
-pub const MAGNET_SCHEME: &str = "magnet:?xt=urn:whr:1220";
+pub const MAGNET_SCHEME: &str = "magnet:?xt=urn:whr";
+/// Length of a content id in bytes (SHA3-512).
+pub const CONTENT_ID_LEN: usize = 64;
+/// Length of the secret that unlocks the descriptor in bytes.
+pub const SECRET_LEN: usize = 20;
+/// Number of bytes that follow the scheme token of a magnet link.
+pub const MAGNET_BODY_LEN: usize = CONTENT_ID_LEN + SECRET_LEN;
+/// Number of digits of the length field of the magnet scheme.
+///
+/// The body is hexadecimal and may start with a digit, so the length is
+/// written with a fixed width.
+pub const MAGNET_LENGTH_DIGITS: usize = 4;
 /// Default chunk size (256 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 /// Version of the descriptor format.
 pub const DESCRIPTOR_VERSION: u32 = 1;
 
+/// The scheme token of a magnet link, including the length of its body.
+pub fn magnet_scheme() -> String {
+    format!(
+        "{MAGNET_SCHEME}:{:0width$}",
+        MAGNET_BODY_LEN,
+        width = MAGNET_LENGTH_DIGITS
+    )
+}
+
 /// A parsed magnet link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Magnet {
-    /// Content id (32 bytes).
-    pub info_hash: [u8; 32],
+    /// Content id (64 bytes).
+    pub info_hash: [u8; CONTENT_ID_LEN],
     /// Secret that unlocks the encrypted descriptor (20 bytes).
-    pub secret: [u8; 20],
+    pub secret: [u8; SECRET_LEN],
     /// Optional display name.
     pub name: Option<String>,
     /// Optional seed hints (`ws=host:port`).
@@ -44,7 +64,11 @@ pub struct Magnet {
 
 impl Magnet {
     /// Build a magnet link for a content id and secret.
-    pub fn new(info_hash: [u8; 32], secret: [u8; 20], name: Option<String>) -> Self {
+    pub fn new(
+        info_hash: [u8; CONTENT_ID_LEN],
+        secret: [u8; SECRET_LEN],
+        name: Option<String>,
+    ) -> Self {
         Magnet {
             info_hash,
             secret,
@@ -66,7 +90,9 @@ impl Magnet {
 
     /// Serialise into the magnet URI format.
     pub fn to_uri(&self) -> String {
-        let mut uri = String::from(MAGNET_SCHEME);
+        // The scheme token states how many bytes follow, so that the format
+        // stays readable when the length of the content id changes.
+        let mut uri = magnet_scheme();
         uri.push_str(&hex::encode(self.info_hash));
         uri.push_str(&hex::encode(self.secret));
         if let Some(name) = &self.name {
@@ -98,8 +124,8 @@ impl Magnet {
         if !trimmed.starts_with("magnet:") {
             return Err(Error::InvalidArgument("not a magnet link".into()));
         }
-        let mut info_hash: Option<[u8; 32]> = None;
-        let mut secret: Option<[u8; 20]> = None;
+        let mut info_hash: Option<[u8; CONTENT_ID_LEN]> = None;
+        let mut secret: Option<[u8; SECRET_LEN]> = None;
         let mut name = None;
         let mut seeds = Vec::new();
         let mut provider_node = None;
@@ -116,18 +142,43 @@ impl Magnet {
             match key {
                 "xt" => {
                     let raw = value.trim_start_matches("urn:");
-                    if let Some(rest) = raw.strip_prefix("whr:1220") {
-                        if rest.len() < 104 {
+                    if let Some(rest) = raw.strip_prefix("whr:") {
+                        // The token states the number of bytes that follow:
+                        // the content id and the secret.  The field has a
+                        // fixed width, because the hexadecimal body may start
+                        // with a digit.  The body is read as bytes, a magnet
+                        // link is untrusted input.
+                        let raw_bytes = rest.as_bytes();
+                        if raw_bytes.len() < MAGNET_LENGTH_DIGITS {
                             return Err(Error::InvalidArgument("truncated whr magnet".into()));
                         }
-                        let hash_bytes = hex::decode(&rest[0..64])
-                            .map_err(|_| Error::InvalidArgument("invalid magnet hash".into()))?;
-                        let secret_bytes = hex::decode(&rest[64..104])
-                            .map_err(|_| Error::InvalidArgument("invalid magnet secret".into()))?;
-                        let mut hash = [0u8; 32];
-                        hash.copy_from_slice(&hash_bytes);
-                        let mut sec = [0u8; 20];
-                        sec.copy_from_slice(&secret_bytes);
+                        let digits = &raw_bytes[..MAGNET_LENGTH_DIGITS];
+                        if !digits.iter().all(u8::is_ascii_digit) {
+                            return Err(Error::InvalidArgument(
+                                "invalid magnet length".into(),
+                            ));
+                        }
+                        let length: usize = std::str::from_utf8(digits)
+                            .ok()
+                            .and_then(|text| text.parse::<usize>().ok())
+                            .ok_or_else(|| {
+                                Error::InvalidArgument("invalid magnet length".into())
+                            })?;
+                        if length != MAGNET_BODY_LEN {
+                            return Err(Error::InvalidArgument(format!(
+                                "unsupported magnet length {length}, expected {MAGNET_BODY_LEN}"
+                            )));
+                        }
+                        let body = &raw_bytes[MAGNET_LENGTH_DIGITS..];
+                        if body.len() < length * 2 {
+                            return Err(Error::InvalidArgument("truncated whr magnet".into()));
+                        }
+                        let bytes = hex::decode(&body[..length * 2])
+                            .map_err(|_| Error::InvalidArgument("invalid magnet body".into()))?;
+                        let mut hash = [0u8; CONTENT_ID_LEN];
+                        hash.copy_from_slice(&bytes[..CONTENT_ID_LEN]);
+                        let mut sec = [0u8; SECRET_LEN];
+                        sec.copy_from_slice(&bytes[CONTENT_ID_LEN..]);
                         info_hash = Some(hash);
                         secret = Some(sec);
                     } else if let Some(rest) = raw.strip_prefix("btih:") {
@@ -136,7 +187,7 @@ impl Magnet {
                         // BitTorrent compatible.
                         let bytes = hex::decode(rest)
                             .map_err(|_| Error::InvalidArgument("invalid btih hash".into()))?;
-                        info_hash = Some(sha3_256(&bytes));
+                        info_hash = Some(sha3_512(&bytes));
                     }
                 }
                 "dn" => name = Some(url_decode(value)),
@@ -190,7 +241,7 @@ impl Magnet {
 ///
 /// The secret travels inside the encrypted tunnel (or inside a shared magnet
 /// link), the blind index never learns it.
-pub fn descriptor_key_from_secret(secret: &[u8; 20]) -> [u8; 32] {
+pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
     crate::crypto::derive_key(secret, b"whorrent-descriptor-v1")
 }
 
@@ -234,8 +285,8 @@ pub fn url_decode(input: &str) -> String {
 pub struct ChunkDescriptor {
     /// Index of the chunk inside the content.
     pub index: u64,
-    /// SHA3-256 hash of the plaintext chunk.
-    pub hash: [u8; 32],
+    /// SHA3-512 hash of the plaintext chunk.
+    pub hash: [u8; CONTENT_ID_LEN],
     /// Size of the chunk in bytes.
     pub len: u32,
 }
@@ -252,7 +303,7 @@ pub struct TorrentDescriptor {
     /// Size of a full chunk in bytes.
     pub chunk_size: u32,
     /// Content id.
-    pub info_hash: [u8; 32],
+    pub info_hash: [u8; CONTENT_ID_LEN],
     /// Chunk list.
     pub chunks: Vec<ChunkDescriptor>,
 }
@@ -264,13 +315,13 @@ impl TorrentDescriptor {
     }
 
     /// Compute the content id from the chunk hashes.
-    pub fn compute_info_hash(&self) -> [u8; 32] {
-        let mut material = Vec::with_capacity(self.chunks.len() * 32);
+    pub fn compute_info_hash(&self) -> [u8; CONTENT_ID_LEN] {
+        let mut material = Vec::with_capacity(self.chunks.len() * CONTENT_ID_LEN);
         for chunk in &self.chunks {
             material.extend_from_slice(&chunk.hash);
         }
         material.extend_from_slice(&self.name.as_bytes());
-        sha3_256(&material)
+        sha3_512(&material)
     }
 
     /// Split a payload into chunk descriptors.
@@ -284,7 +335,7 @@ impl TorrentDescriptor {
             let piece = &payload[offset..end];
             chunks.push(ChunkDescriptor {
                 index,
-                hash: sha3_256(piece),
+                hash: sha3_512(piece),
                 len: piece.len() as u32,
             });
             offset = end;
@@ -295,7 +346,7 @@ impl TorrentDescriptor {
             name: name.to_string(),
             size: payload.len() as u64,
             chunk_size,
-            info_hash: [0u8; 32],
+            info_hash: [0u8; CONTENT_ID_LEN],
             chunks,
         };
         descriptor.info_hash = descriptor.compute_info_hash();
@@ -309,18 +360,38 @@ mod tests {
 
     #[test]
     fn magnet_round_trip() {
-        let magnet = Magnet::new([7u8; 32], [3u8; 20], Some("My Film".into()));
+        let magnet = Magnet::new([7u8; CONTENT_ID_LEN], [3u8; SECRET_LEN], Some("My Film".into()));
         let uri = magnet.to_uri();
         let parsed = Magnet::parse(&uri).unwrap();
         assert_eq!(parsed.info_hash, magnet.info_hash);
         assert_eq!(parsed.secret, magnet.secret);
         assert_eq!(parsed.name.as_deref(), Some("My Film"));
+        // The scheme token states the length of the body.
+        assert!(uri.starts_with(&format!("whr:{:04}", MAGNET_BODY_LEN)));
+    }
+
+    #[test]
+    fn magnets_that_start_with_digits_are_parsed() {
+        // The hexadecimal body may start with a digit, the length field must
+        // not swallow it.
+        let mut hash = [0u8; CONTENT_ID_LEN];
+        hash[0] = 0x12;
+        hash[1] = 0x34;
+        let magnet = Magnet::new(hash, [0u8; SECRET_LEN], None);
+        let parsed = Magnet::parse(&magnet.to_uri()).unwrap();
+        assert_eq!(parsed.info_hash, hash);
+    }
+
+    #[test]
+    fn magnets_of_an_unknown_length_are_rejected() {
+        let uri = format!("magnet:?xt=urn:whr:0052{}", "00".repeat(52));
+        assert!(Magnet::parse(&uri).is_err());
     }
 
     #[test]
     fn legacy_btih_magnets_are_accepted() {
         let parsed = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
-        assert_ne!(parsed.info_hash, [0u8; 32]);
+        assert_ne!(parsed.info_hash, [0u8; CONTENT_ID_LEN]);
     }
 
     #[test]

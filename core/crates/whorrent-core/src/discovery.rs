@@ -42,11 +42,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{sha3_256, SeededRng};
+use crate::crypto::{sha3_512, SeededRng};
 use crate::error::{Error, Result};
 
 /// Size of one index slot in bytes.
-pub const SLOT_LEN: usize = 128;
+pub const SLOT_LEN: usize = 160;
 /// Size of a keyword directory entry (16 byte keyword hash + 4 byte slot).
 pub const KEYWORD_ENTRY_LEN: usize = 20;
 /// Number of bytes of the keyword hash kept in the directory.
@@ -58,7 +58,7 @@ pub const SHARD_MAGIC: &[u8; 4] = b"WPIR";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexSlot {
     /// Content id (the magnet hash of the torrent).
-    pub magnet: [u8; 32],
+    pub magnet: [u8; crate::torrent::CONTENT_ID_LEN],
     /// Opaque identifier of the encrypted descriptor.
     pub descriptor_id: [u8; 16],
     /// Node id of the peer that serves the content.
@@ -74,7 +74,7 @@ pub struct IndexSlot {
 impl IndexSlot {
     /// Build a slot.
     pub fn new(
-        magnet: [u8; 32],
+        magnet: [u8; crate::torrent::CONTENT_ID_LEN],
         descriptor_id: [u8; 16],
         provider_node: crate::transport::NodeId,
         provider_route: [u8; 32],
@@ -94,29 +94,29 @@ impl IndexSlot {
     /// Serialise into the fixed size wire representation.
     pub fn to_bytes(self) -> [u8; SLOT_LEN] {
         let mut raw = [0u8; SLOT_LEN];
-        raw[0..32].copy_from_slice(&self.magnet);
-        raw[32..48].copy_from_slice(&self.descriptor_id);
-        raw[48..80].copy_from_slice(self.provider_node.as_bytes());
-        raw[80..112].copy_from_slice(&self.provider_route);
-        raw[112..120].copy_from_slice(&self.size.to_le_bytes());
-        raw[120..124].copy_from_slice(&self.flags.to_le_bytes());
+        raw[0..64].copy_from_slice(&self.magnet);
+        raw[64..80].copy_from_slice(&self.descriptor_id);
+        raw[80..112].copy_from_slice(self.provider_node.as_bytes());
+        raw[112..144].copy_from_slice(&self.provider_route);
+        raw[144..152].copy_from_slice(&self.size.to_le_bytes());
+        raw[152..156].copy_from_slice(&self.flags.to_le_bytes());
         raw
     }
 
     /// Parse the fixed size wire representation.
     pub fn from_bytes(raw: &[u8; SLOT_LEN]) -> Self {
-        let mut magnet = [0u8; 32];
-        magnet.copy_from_slice(&raw[0..32]);
+        let mut magnet = [0u8; crate::torrent::CONTENT_ID_LEN];
+        magnet.copy_from_slice(&raw[0..64]);
         let mut descriptor_id = [0u8; 16];
-        descriptor_id.copy_from_slice(&raw[32..48]);
+        descriptor_id.copy_from_slice(&raw[64..80]);
         let mut provider_node = [0u8; 32];
-        provider_node.copy_from_slice(&raw[48..80]);
+        provider_node.copy_from_slice(&raw[80..112]);
         let mut provider_route = [0u8; 32];
-        provider_route.copy_from_slice(&raw[80..112]);
+        provider_route.copy_from_slice(&raw[112..144]);
         let mut size_bytes = [0u8; 8];
-        size_bytes.copy_from_slice(&raw[112..120]);
+        size_bytes.copy_from_slice(&raw[144..152]);
         let mut flag_bytes = [0u8; 4];
-        flag_bytes.copy_from_slice(&raw[120..124]);
+        flag_bytes.copy_from_slice(&raw[152..156]);
         IndexSlot {
             magnet,
             descriptor_id,
@@ -162,7 +162,7 @@ pub fn normalise_keyword(keyword: &str) -> String {
 
 /// Hash of a normalised keyword, used as the directory key.
 pub fn keyword_hash(keyword: &str) -> [u8; KEYWORD_HASH_LEN] {
-    let digest = sha3_256(normalise_keyword(keyword).as_bytes());
+    let digest = sha3_512(normalise_keyword(keyword).as_bytes());
     let mut out = [0u8; KEYWORD_HASH_LEN];
     out.copy_from_slice(&digest[..KEYWORD_HASH_LEN]);
     out
@@ -541,7 +541,7 @@ mod tests {
         let mut slots = Vec::new();
         let mut keyword_map = HashMap::new();
         for i in 0..16u32 {
-            let magnet = [i as u8; 32];
+            let magnet = [i as u8; crate::torrent::CONTENT_ID_LEN];
             slots.push(IndexSlot::new(
                 magnet,
                 [i as u8; 16],
@@ -576,7 +576,7 @@ mod tests {
         )
         .unwrap();
         let slot = client.resolve_keyword("file7").unwrap();
-        assert_eq!(slot.magnet, [7u8; 32]);
+        assert_eq!(slot.magnet, [7u8; crate::torrent::CONTENT_ID_LEN]);
         assert_eq!(slot.size, 1024 * 7);
     }
 

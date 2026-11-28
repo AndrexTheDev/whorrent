@@ -28,9 +28,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{derive_key, fill_random, sha3_256, Aead};
+use crate::crypto::{derive_key, fill_random, sha3_512, Aead};
 use crate::error::{Error, Result};
-use crate::torrent::TorrentDescriptor;
+use crate::torrent::{TorrentDescriptor, CONTENT_ID_LEN};
 
 /// Size of a pool block in bytes.
 pub const POOL_BLOCK_SIZE: usize = 64 * 1024;
@@ -67,8 +67,8 @@ pub struct ChunkEntry {
     pub mask_b: FileRef,
     /// Plaintext length.
     pub len: u32,
-    /// SHA3-256 hash of the plaintext chunk.
-    pub hash: [u8; 32],
+    /// SHA3-512 hash of the plaintext chunk.
+    pub hash: [u8; CONTENT_ID_LEN],
 }
 
 /// Aggregated numbers about the store.
@@ -333,14 +333,14 @@ impl BlindedStore {
     fn chunk_name(torrent_key: &[u8; 32], index: u64) -> String {
         let mut material = torrent_key.to_vec();
         material.extend_from_slice(&index.to_be_bytes());
-        hex::encode(&sha3_256(&material)[..16])
+        hex::encode(&sha3_512(&material)[..16])
     }
 
     /// Deterministic, non guessable name of a descriptor file.
     fn descriptor_name(torrent_key: &[u8; 32]) -> String {
         let mut material = torrent_key.to_vec();
         material.extend_from_slice(b"descriptor");
-        hex::encode(&sha3_256(&material)[..16])
+        hex::encode(&sha3_512(&material)[..16])
     }
 
     /// Return (and create if needed) a pool block used as a mask.
@@ -348,7 +348,7 @@ impl BlindedStore {
         let mut material = torrent_key.to_vec();
         material.extend_from_slice(&index.to_be_bytes());
         material.push(selector);
-        let name = hex::encode(&sha3_256(&material)[..16]);
+        let name = hex::encode(&sha3_512(&material)[..16]);
         let path = self.pool_path(&name);
         if !self.backend.exists(&path) {
             let mut data = vec![0u8; POOL_BLOCK_SIZE];
@@ -391,7 +391,7 @@ impl BlindedStore {
             mask_a,
             mask_b,
             len: data.len() as u32,
-            hash: sha3_256(data),
+            hash: sha3_512(data),
         })
     }
 
@@ -488,12 +488,12 @@ impl BlindedStore {
 
     /// Forensic audit of the store.
     ///
-    /// `known_hashes` are the SHA3-256 hashes of the plaintext chunks that the
+    /// `known_hashes` are the SHA3-512 hashes of the plaintext chunks that the
     /// user knows about, `forbidden_strings` are strings that must not appear
     /// in any file (for example the torrent name).
     pub fn audit(
         &self,
-        known_hashes: &[[u8; 32]],
+        known_hashes: &[[u8; CONTENT_ID_LEN]],
         forbidden_strings: &[String],
     ) -> Result<ForensicsReport> {
         let files = self.list_files()?;
@@ -508,7 +508,7 @@ impl BlindedStore {
         };
         for relative in &files {
             let data = self.backend.read(relative)?;
-            let digest = sha3_256(&data);
+            let digest = sha3_512(&data);
             if known_hashes.iter().any(|known| *known == digest) {
                 report.plaintext_leaks += 1;
                 report.leaking_files.push(relative.clone());
@@ -603,9 +603,14 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
     entropy
 }
 
-/// Derive the storage key of a content from its magnet secret.
-pub fn storage_key(secret: &[u8; 20]) -> [u8; 32] {
-    derive_key(secret, b"whorrent-storage-v1")
+/// Derive the storage key of a content from its content id.
+///
+/// The key is derived from the content id (and not from the magnet secret)
+/// because a blind client only learns the secret when the descriptor
+/// arrives, while the blinded files have to be found under a stable name
+/// from the very first chunk on.
+pub fn storage_key(material: &[u8; 32]) -> [u8; 32] {
+    derive_key(material, b"whorrent-storage-v1")
 }
 
 /// Convenience helper used by the engine to keep a per content index of the
@@ -667,7 +672,7 @@ mod tests {
         // The stored file must not contain the plaintext.
         let raw = store.read_raw(&entry.block.path).unwrap();
         assert!(find_bytes(&raw, &payload).is_none());
-        assert_eq!(entry.hash, sha3_256(&payload));
+        assert_eq!(entry.hash, sha3_512(&payload));
     }
 
     #[test]

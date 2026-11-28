@@ -114,9 +114,9 @@ impl TestOverlay {
         let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
         let descriptor = TorrentDescriptor::from_bytes("Confidential Documentary", &payload, 16 * 1024);
         let mut secret = [0u8; 20];
-        secret.copy_from_slice(&crate::crypto::sha3_256(b"qa")[..20]);
+        secret.copy_from_slice(&crate::crypto::sha3_512(b"qa")[..20]);
         let mut descriptor_id = [0u8; 16];
-        descriptor_id.copy_from_slice(&crate::crypto::sha3_256(b"qa-descriptor")[..16]);
+        descriptor_id.copy_from_slice(&crate::crypto::sha3_512(b"qa-descriptor")[..16]);
         provider.publish_private_route(config.private_hops)?;
         provider.set_handler(Arc::new(QaProvider {
             descriptor: descriptor.clone(),
@@ -229,7 +229,7 @@ impl RequestHandler for QaProvider {
                 if *descriptor_id != self.descriptor_id {
                     return Err(Error::NotFound("unknown descriptor".into()));
                 }
-                let magnet = Magnet::new([0u8; 32], self.secret, None);
+                let magnet = Magnet::new([0u8; crate::torrent::CONTENT_ID_LEN], self.secret, None);
                 let aead = Aead::new(magnet.descriptor_key());
                 let plaintext = serde_json::to_vec(&self.descriptor)?;
                 let blob = aead.seal(&plaintext, b"descriptor")?;
@@ -389,14 +389,14 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         let _ = std::fs::remove_dir_all(&directory);
         (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
     };
-    let key = crate::storage::storage_key(&[7u8; 20]);
+    let key = crate::storage::storage_key(&[7u8; 32]);
 
     let secret_title = "Whorrent Confidential Documentary 2026".to_string();
     let mut payload = Vec::with_capacity(40 * 1024);
-    let mut block = crate::crypto::sha3_256(b"qa-payload");
+    let mut block = crate::crypto::sha3_512(b"qa-payload");
     while payload.len() < 40 * 1024 {
         payload.extend_from_slice(&block);
-        block = crate::crypto::sha3_256(&block);
+        block = crate::crypto::sha3_512(&block);
     }
     payload.truncate(40 * 1024);
     let chunk_size = 8 * 1024usize;
@@ -416,7 +416,7 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     let report = store.audit(&hashes, &[secret_title.clone()])?;
     // The torn write must be detected by the integrity check.
     let restored = store.get_chunk(entries.last().expect("chunks"))?;
-    let torn_detected = crate::crypto::sha3_256(&restored) != *hashes.last().expect("hashes");
+    let torn_detected = crate::crypto::sha3_512(&restored) != *hashes.last().expect("hashes");
 
     let passed = report.clean && torn_detected;
     if let Some(directory) = directory {

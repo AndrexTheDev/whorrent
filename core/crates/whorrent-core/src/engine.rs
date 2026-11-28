@@ -236,7 +236,7 @@ pub struct Engine {
     /// Known torrents.
     torrents: Mutex<Vec<TorrentEntry>>,
     /// Cache of search results (content id -> slot).
-    search_cache: Mutex<HashMap<[u8; 32], IndexSlot>>,
+    search_cache: Mutex<HashMap<[u8; crate::torrent::CONTENT_ID_LEN], IndexSlot>>,
     /// The nodes of the overlay (used by [`Engine::tick`]).
     overlay_nodes: Vec<Arc<Node>>,
     /// Stop flag.
@@ -249,7 +249,12 @@ impl Engine {
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>> {
         let mut seed_bytes = [0u8; 32];
         seed_bytes[..8].copy_from_slice(&config.seed.to_be_bytes());
-        let seed_bytes = crate::crypto::sha3_256(&seed_bytes);
+        let seed_bytes = {
+            let digest = crate::crypto::sha3_512(&seed_bytes);
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&digest[..32]);
+            seed
+        };
 
         let network = SimNetwork::new(seed_bytes);
         let node_config = NodeConfig {
@@ -467,8 +472,8 @@ impl Engine {
         let magnet = Magnet::parse(magnet_uri)?;
         // The local store key is derived from the content id, so that it
         // stays stable even when the magnet secret arrives later.
-        let mut key_material = [0u8; 20];
-        key_material.copy_from_slice(&magnet.info_hash[..20]);
+        let mut key_material = [0u8; 32];
+        key_material.copy_from_slice(&magnet.info_hash[..32]);
         let storage_key = crate::storage::storage_key(&key_material);
         let id = hex::encode(&magnet.info_hash[..8]);
 
@@ -581,7 +586,7 @@ impl Engine {
     /// Diagnostics of the running engine.
     pub fn diagnostics(&self) -> Diagnostics {
         let stats = self.node.stats();
-        let mut known_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         {
             let torrents = self.torrents.lock().expect("torrents poisoned");
@@ -780,6 +785,20 @@ impl Engine {
             (entry.storage_key, descriptor)
         };
         let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
+        // The chunk has to match the hash of the descriptor, a chunk that
+        // does not is never counted as transferred.
+        if let Some(expected) = descriptor
+            .chunks
+            .iter()
+            .find(|chunk| chunk.index == index)
+            .map(|chunk| chunk.hash)
+        {
+            if chunk_entry.hash != expected {
+                return Err(Error::Crypto(
+                    "the chunk does not match the hash of the descriptor".into(),
+                ));
+            }
+        }
         let stored = {
             let mut torrents = self.torrents.lock().expect("torrents poisoned");
             let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
@@ -828,7 +847,7 @@ impl Engine {
                 .find(|item| item.index == chunk.index)
                 .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
             let mut data = self.store.get_chunk(entry)?;
-            let digest = crate::crypto::sha3_256(&data);
+            let digest = crate::crypto::sha3_512(&data);
             if digest != chunk.hash {
                 return Err(Error::Crypto("chunk integrity check failed".into()));
             }
@@ -873,19 +892,19 @@ fn build_demo_catalogue(
     let mut content = None;
     for (index, (file_name, title)) in titles.iter().enumerate() {
         let mut payload = Vec::with_capacity(96 * 1024);
-        let mut block = crate::crypto::sha3_256(&[seed.as_slice(), file_name.as_bytes()].concat());
+        let mut block = crate::crypto::sha3_512(&[seed.as_slice(), file_name.as_bytes()].concat());
         while payload.len() < 96 * 1024 {
             payload.extend_from_slice(&block);
-            block = crate::crypto::sha3_256(&block);
+            block = crate::crypto::sha3_512(&block);
         }
         payload.truncate(96 * 1024);
         // The chunk size has to stay below the size of a mask block of the
         // blinded store (64 KiB), otherwise a chunk could not be stored.
         let descriptor = TorrentDescriptor::from_bytes(title, &payload, 32 * 1024);
         let mut secret = [0u8; 20];
-        secret.copy_from_slice(&crate::crypto::sha3_256(file_name.as_bytes())[..20]);
+        secret.copy_from_slice(&crate::crypto::sha3_512(file_name.as_bytes())[..20]);
         let mut descriptor_id = [0u8; 16];
-        descriptor_id.copy_from_slice(&crate::crypto::sha3_256(file_name.as_bytes())[..16]);
+        descriptor_id.copy_from_slice(&crate::crypto::sha3_512(file_name.as_bytes())[..16]);
         let mut magnet = Magnet::new(descriptor.info_hash, secret, Some(title.to_string()));
         magnet.provider_node = Some(provider_node);
         magnet.provider_route = Some(provider_route);

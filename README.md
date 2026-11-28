@@ -102,7 +102,7 @@ interface and is never used silently.
 
 Every byte that reaches the disk is blinded: a chunk `s` is stored as
 `s XOR r1 XOR r2`, where `r1` and `r2` come from a **shared pool** of random
-blocks that is reused by different contents.  File names are the SHA3-256
+blocks that is reused by different contents.  File names are the SHA3-512
 digest of the content key, the descriptor is encrypted *and* blinded
 (`[32 byte random padding][blinded ciphertext]`).  A forensic analysis of the
 directory finds nothing but indistinguishable noise — that is the property
