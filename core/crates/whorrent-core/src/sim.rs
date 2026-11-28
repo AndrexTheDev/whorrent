@@ -389,7 +389,7 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         let _ = std::fs::remove_dir_all(&directory);
         (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
     };
-    let key = crate::storage::storage_key(&[7u8; 32]);
+    let key = crate::storage::storage_key(&[7u8; 20]);
 
     let secret_title = "Whorrent Confidential Documentary 2026".to_string();
     let mut payload = Vec::with_capacity(40 * 1024);

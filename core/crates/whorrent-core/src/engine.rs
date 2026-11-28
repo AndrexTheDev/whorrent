@@ -214,7 +214,12 @@ pub struct ProviderContent {
 struct TorrentEntry {
     status: TorrentStatus,
     magnet: Magnet,
-    storage_key: [u8; 32],
+    /// Key of the blinded store, derived from the magnet secret.
+    ///
+    /// The secret arrives with the encrypted descriptor, so the key is only
+    /// known once the metadata has been resolved.  Nothing is stored before
+    /// that.
+    storage_key: Option<[u8; 32]>,
     descriptor: Option<TorrentDescriptor>,
     completed: BTreeSet<u64>,
     chunks: Vec<ChunkEntry>,
@@ -470,11 +475,8 @@ impl Engine {
     /// Add a torrent by magnet link and start the transfer.
     pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
         let magnet = Magnet::parse(magnet_uri)?;
-        // The local store key is derived from the content id, so that it
-        // stays stable even when the magnet secret arrives later.
-        let mut key_material = [0u8; 32];
-        key_material.copy_from_slice(&magnet.info_hash[..32]);
-        let storage_key = crate::storage::storage_key(&key_material);
+        // The key of the blinded store is derived from the magnet secret, it
+        // is not known before the descriptor arrives.
         let id = hex::encode(&magnet.info_hash[..8]);
 
         // Provider information: either carried by the magnet or looked up in
@@ -516,7 +518,7 @@ impl Engine {
                     error: None,
                 },
                 magnet: magnet.clone(),
-                storage_key,
+                storage_key: None,
                 descriptor: None,
                 completed: BTreeSet::new(),
                 chunks: Vec::new(),
@@ -575,7 +577,12 @@ impl Engine {
         // The blinded data is removed first: a cancellation that fails keeps
         // the torrent in the list, so that it can be tried again instead of
         // leaving files behind that nobody knows about.
-        self.store.forget(&storage_key)?;
+        //
+        // A torrent without a key never wrote anything to the disk, the
+        // descriptor was not fetched yet.
+        if let Some(storage_key) = storage_key {
+            self.store.forget(&storage_key)?;
+        }
         self.torrents
             .lock()
             .expect("torrents poisoned")
@@ -708,6 +715,11 @@ impl Engine {
                 .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
             entry.descriptor = Some(descriptor.clone());
             entry.magnet.secret = secret;
+            // The secret is known now, so the key of the blinded store can be
+            // derived from it.  Every chunk is blinded under this key, and
+            // the names of the files cannot be computed from the public
+            // content id any more.
+            entry.storage_key = Some(crate::storage::storage_key(&secret));
             entry.status.name = descriptor.name.clone();
             entry.status.size = descriptor.size;
             entry.status.chunk_count = descriptor.chunk_count();
@@ -799,23 +811,31 @@ impl Engine {
                 Some(descriptor) => descriptor.clone(),
                 None => return Ok(()),
             };
-            (entry.storage_key, descriptor)
+            // Without the secret there is no key, and without a key nothing
+            // is written to the disk.
+            let storage_key = match entry.storage_key {
+                Some(key) => key,
+                None => return Ok(()),
+            };
+            (storage_key, descriptor)
         };
-        let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
         // The chunk has to match the hash of the descriptor, a chunk that
-        // does not is never counted as transferred.
+        // does not is never counted as transferred.  The check happens
+        // before the chunk is written, a rejected chunk never reaches the
+        // disk and never leaves a file behind.
         if let Some(expected) = descriptor
             .chunks
             .iter()
             .find(|chunk| chunk.index == index)
             .map(|chunk| chunk.hash)
         {
-            if chunk_entry.hash != expected {
+            if crate::crypto::sha3_512(data) != expected {
                 return Err(Error::Crypto(
                     "the chunk does not match the hash of the descriptor".into(),
                 ));
             }
         }
+        let chunk_entry = self.store.put_chunk(&storage_key, index, data)?;
         let stored = {
             let torrents = self.torrents.lock().expect("torrents poisoned");
             let entry = match torrents.iter().find(|item| item.status.id == id) {
@@ -862,7 +882,10 @@ impl Engine {
                 .descriptor
                 .clone()
                 .ok_or_else(|| Error::NotFound("the descriptor was not fetched yet".into()))?;
-            (entry.storage_key, descriptor, entry.completed.clone())
+            let storage_key = entry
+                .storage_key
+                .ok_or_else(|| Error::NotFound("the descriptor was not fetched yet".into()))?;
+            (storage_key, descriptor, entry.completed.clone())
         };
         if (completed.len() as u64) < descriptor.chunk_count() {
             return Err(Error::InvalidArgument("the transfer is not complete".into()));

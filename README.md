@@ -101,12 +101,20 @@ interface and is never used silently.
 ### Layer 3 — plausible deniability storage
 
 Every byte that reaches the disk is blinded: a chunk `s` is stored as
-`s XOR r1 XOR r2`, where `r1` and `r2` come from a **shared pool** of random
-blocks that is reused by different contents.  File names are the SHA3-512
-digest of the content key, the descriptor is encrypted *and* blinded
-(`[32 byte random padding][blinded ciphertext]`).  A forensic analysis of the
-directory finds nothing but indistinguishable noise — that is the property
-the `disk_forensics` scenario asserts.
+`s XOR r1 XOR r2 XOR n`, where `r1` and `r2` come from a **shared pool** of
+random blocks that is reused by different contents and `n` is a random nonce
+that belongs to the chunk.  The pool has a fixed size, so the number of
+blocks on the disk does not reveal how many chunks a content has, and the
+nonce makes the effective mask of every chunk unique — a known plaintext
+does not unblind the other chunks that share the same pair of blocks.
+
+The key of the store is derived from the **magnet secret**, not from the
+content id: the content id is public, and a key that was derived from it
+would let anybody who knows the content id compute the names of the blinded
+files.  File names are the SHA3-512 digest of that secret, the descriptor is
+encrypted *and* blinded (`[32 byte random padding][blinded ciphertext]`).  A
+forensic analysis of the directory finds nothing but indistinguishable noise
+— that is the property the `disk_forensics` scenario asserts.
 
 ### Layer 4 — adaptive mid latency mode
 
@@ -270,7 +278,8 @@ These are not footnotes, they are the most important part of this document.
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
 | The sender does not learn the receiver | receiver published private route | the directory can hand out the route, but cannot read it |
 | Relays learn neither content nor the full path | per hop X25519 + ChaCha20-Poly1305 | a relay sees the size and the timing of its own traffic |
-| No readable names or plaintext on disk | XOR blinding + shared mask pool | a memory dump is not protected |
+| No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
+| The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the secret has to be shared with the receiver |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
 
 ---

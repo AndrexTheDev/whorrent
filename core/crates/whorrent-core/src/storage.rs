@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{derive_key, fill_random, sha3_512, Aead};
+use crate::crypto::{derive_key, fill_random, sha3_512, Aead, NONCE_LEN};
 use crate::error::{Error, Result};
 use crate::torrent::{TorrentDescriptor, CONTENT_ID_LEN};
 
@@ -70,6 +70,14 @@ pub struct ChunkEntry {
     pub mask_a: FileRef,
     /// Second mask block.
     pub mask_b: FileRef,
+    /// Nonce that makes the mask of this chunk unique.
+    ///
+    /// The blocks of the pool are shared between all the chunks, so two
+    /// chunks can pick the same pair of blocks.  Without a nonce a known
+    /// plaintext would reveal the mask of every other chunk that uses the
+    /// same pair.  The nonce is only known to the holder of the secret, it
+    /// lives in the encrypted descriptor.
+    pub nonce: [u8; NONCE_LEN],
     /// Plaintext length.
     pub len: u32,
     /// SHA3-512 hash of the plaintext chunk.
@@ -369,11 +377,9 @@ impl BlindedStore {
             let trimmed = entry.strip_suffix(".blk").unwrap_or(entry.as_str());
             names.push(trimmed.to_string());
         }
-        names.retain(|name| {
-            let path = self.pool_path(name);
-            Some(path.as_str()) != exclude
-        });
-        if names.len() < POOL_BLOCKS {
+        // The pool grows to its target size and never beyond it, the size of
+        // the pool does not depend on the number of chunks.
+        while names.len() < POOL_BLOCKS {
             let mut name_bytes = [0u8; 16];
             fill_random(&mut name_bytes)?;
             let name = hex::encode(name_bytes);
@@ -382,12 +388,42 @@ impl BlindedStore {
             self.backend.write(&self.pool_path(&name), &data)?;
             names.push(name);
         }
+        // The excluded block is not a candidate, the two masks of a chunk
+        // have to be different blocks.
+        let candidates: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                let path = self.pool_path(name.as_str());
+                Some(path.as_str()) != exclude
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Err(Error::Protocol("the pool has no block left".into()));
+        }
         let mut choice_bytes = [0u8; 8];
         fill_random(&mut choice_bytes)?;
-        let choice = u64::from_le_bytes(choice_bytes) as usize % names.len();
-        let path = self.pool_path(&names[choice]);
+        let choice = u64::from_le_bytes(choice_bytes) as usize % candidates.len();
+        let path = self.pool_path(&candidates[choice]);
         let len = self.backend.len(&path)? as u32;
         Ok(FileRef { path, len })
+    }
+
+    /// The effective mask of a chunk.
+    ///
+    /// The two blocks of the pool are combined with the nonce of the chunk.
+    /// The blocks are shared between all the chunks, so two chunks can pick
+    /// the same pair of blocks: the nonce makes the effective mask of every
+    /// chunk different.  Without it a known plaintext would reveal the mask
+    /// of every other chunk that uses the same pair of blocks.
+    fn effective_mask(mask_a: &[u8], mask_b: &[u8], nonce: &[u8; NONCE_LEN], len: usize) -> Vec<u8> {
+        let mut mask = vec![0u8; len];
+        for (index, byte) in mask.iter_mut().enumerate() {
+            let a = mask_a.get(index).copied().unwrap_or(0);
+            let b = mask_b.get(index).copied().unwrap_or(0);
+            *byte = a ^ b ^ nonce[index % nonce.len()];
+        }
+        mask
     }
 
     /// Store a chunk in blinded form and return its descriptor entry.
@@ -404,12 +440,14 @@ impl BlindedStore {
         }
         let mask_a = self.pool_block(None)?;
         let mask_b = self.pool_block(Some(mask_a.path.as_str()))?;
+        let mut nonce = [0u8; NONCE_LEN];
+        fill_random(&mut nonce)?;
+        let block_a = self.backend.read(&mask_a.path)?;
+        let block_b = self.backend.read(&mask_b.path)?;
+        let mask = Self::effective_mask(&block_a, &block_b, &nonce, data.len());
         let mut blinded = data.to_vec();
-        for reference in [&mask_a, &mask_b] {
-            let mask = self.backend.read(&reference.path)?;
-            for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
-                *byte ^= *mask_byte;
-            }
+        for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
         }
         let name = Self::chunk_name(torrent_key, index);
         self.backend.write(&self.block_path(&name), &blinded)?;
@@ -421,6 +459,7 @@ impl BlindedStore {
             },
             mask_a,
             mask_b,
+            nonce,
             len: data.len() as u32,
             hash: sha3_512(data),
         })
@@ -429,11 +468,11 @@ impl BlindedStore {
     /// Reconstruct a chunk from its blinded representation.
     pub fn get_chunk(&self, entry: &ChunkEntry) -> Result<Vec<u8>> {
         let mut blinded = self.backend.read(&entry.block.path)?;
-        for reference in [&entry.mask_a, &entry.mask_b] {
-            let mask = self.backend.read(&reference.path)?;
-            for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
-                *byte ^= *mask_byte;
-            }
+        let block_a = self.backend.read(&entry.mask_a.path)?;
+        let block_b = self.backend.read(&entry.mask_b.path)?;
+        let mask = Self::effective_mask(&block_a, &block_b, &entry.nonce, blinded.len());
+        for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
         }
         blinded.truncate(entry.len as usize);
         Ok(blinded)
@@ -657,14 +696,19 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
     entropy
 }
 
-/// Derive the storage key of a content from its content id.
+/// Derive the storage key of a content from its magnet secret.
 ///
-/// The key is derived from the content id (and not from the magnet secret)
-/// because a blind client only learns the secret when the descriptor
-/// arrives, while the blinded files have to be found under a stable name
-/// from the very first chunk on.
-pub fn storage_key(material: &[u8; 32]) -> [u8; 32] {
-    derive_key(material, b"whorrent-storage-v1")
+/// The key is derived from the **secret** and not from the content id: the
+/// content id is public (it is the hash of the descriptor and travels in the
+/// magnet link and in the blind index).  A key that is derived from a public
+/// value would let anybody who knows the content id compute the names of the
+/// blinded files, which would link the directory to the content and would
+/// reveal which pool blocks belong to which chunk.
+///
+/// The secret arrives with the encrypted descriptor, that is before the first
+/// chunk is transferred, so every chunk can be blinded under the same key.
+pub fn storage_key(secret: &[u8; 20]) -> [u8; 32] {
+    derive_key(secret, b"whorrent-storage-v1")
 }
 
 /// Convenience helper used by the engine to keep a per content index of the
@@ -803,6 +847,63 @@ mod tests {
             assert!(find_bytes(&raw, &payload).is_none());
             assert_eq!(store.get_chunk(&entry).unwrap(), payload);
         }
+    }
+
+    #[test]
+    fn the_mask_of_a_chunk_is_unique() {
+        // The blocks of the pool are shared, so two chunks can pick the same
+        // pair of blocks.  The nonce has to make the effective mask of every
+        // chunk different, otherwise a known plaintext would reveal the
+        // mask of every other chunk that uses the same pair.
+        let store = temp_store("unique-mask");
+        let key = [21u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut masks = Vec::new();
+        for index in 0..24u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            let block_a = store.read_raw(&entry.mask_a.path).unwrap();
+            let block_b = store.read_raw(&entry.mask_b.path).unwrap();
+            let mask = BlindedStore::effective_mask(&block_a, &block_b, &entry.nonce, payload.len());
+            assert_eq!(mask.len(), payload.len());
+            // The mask is not the plaintext and it is not the same twice.
+            assert_ne!(mask, payload);
+            assert!(!masks.contains(&mask));
+            masks.push(mask);
+        }
+    }
+
+    #[test]
+    fn the_pool_never_grows_beyond_its_size() {
+        // The number of blocks of the pool must not depend on the number of
+        // chunks that are stored, otherwise the size of the store would
+        // reveal how big a content is.
+        let store = temp_store("pool-bound");
+        let key = [19u8; 32];
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..40u64 {
+            store.put_chunk(&key, index, &payload).unwrap();
+        }
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.pool_blocks, POOL_BLOCKS);
+    }
+
+    #[test]
+    fn the_storage_key_depends_on_the_secret() {
+        // The content id is public, the key of the store must not be derived
+        // from it: anybody who knows the content id could otherwise compute
+        // the names of the blinded files and read the store.
+        let first = storage_key(&[1u8; 20]);
+        let second = storage_key(&[2u8; 20]);
+        assert_ne!(first, second);
+        assert_ne!(first, [0u8; 32]);
+
+        // Two contents with the same secret share the key, the files of one
+        // content cannot be mistaken for the files of another one.
+        let store = temp_store("key-privacy");
+        let payload: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let one = store.put_chunk(&first, 0, &payload).unwrap();
+        let two = store.put_chunk(&second, 0, &payload).unwrap();
+        assert_ne!(one.block.path, two.block.path);
     }
 
     #[test]
