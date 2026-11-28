@@ -62,7 +62,7 @@ function describeError(payload) {
 
 function renderSearch(hits) {
     const box = $('search-results');
-    box.innerHTML = '';
+    box.replaceChildren();
     if (!hits || hits.length === 0) {
         box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "whorrent".</p>';
         return;
@@ -76,8 +76,18 @@ function renderSearch(hits) {
         title.textContent = hit.magnet_uri ? hit.magnet_uri.slice(0, 46) + '…' : hit.magnet;
         card.appendChild(title);
 
+        // The answer of the index is not trusted: it is put into the page as
+        // text and never as markup.
         const meta = document.createElement('p');
-        meta.innerHTML = `<span class="badge">${hit.source}</span>${formatBytes(hit.size)} - index answer, the shards never saw the keyword`;
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = hit.source;
+        meta.appendChild(badge);
+        meta.appendChild(
+            document.createTextNode(
+                `${formatBytes(hit.size)} - index answer, the shards never saw the keyword`
+            )
+        );
         card.appendChild(meta);
 
         const actions = document.createElement('div');
@@ -111,7 +121,7 @@ async function runSearch() {
 
 function renderTransfers(torrents) {
     const box = $('transfer-list');
-    box.innerHTML = '';
+    box.replaceChildren();
     if (!torrents || torrents.length === 0) {
         box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
         return;
@@ -125,12 +135,19 @@ function renderTransfers(torrents) {
         title.textContent = torrent.name || torrent.id;
         card.appendChild(title);
 
+        // The reason of a failure is written by a peer: it is put into the
+        // page as text and never as markup.
         const state = document.createElement('p');
         const failed = torrent.state === 'failed';
-        state.innerHTML = `<span class="badge${failed ? ' badge-warn' : ''}">${torrent.state}</span>` +
-            `${torrent.completed}/${torrent.chunk_count} chunks`;
+        const badge = document.createElement('span');
+        badge.className = failed ? 'badge badge-warn' : 'badge';
+        badge.textContent = torrent.state;
+        state.appendChild(badge);
+        state.appendChild(
+            document.createTextNode(`${torrent.completed}/${torrent.chunk_count} chunks`)
+        );
         if (torrent.error) {
-            state.innerHTML += ` - ${torrent.error}`;
+            state.appendChild(document.createTextNode(` - ${torrent.error}`));
         }
         card.appendChild(state);
 
@@ -213,7 +230,7 @@ function renderPrivacy(diagnostics) {
 
 function renderAudit(report) {
     const box = $('audit-results');
-    box.innerHTML = '';
+    box.replaceChildren();
     if (!report || !report.scenarios) {
         box.innerHTML = '<p class="empty">The self test did not run yet.</p>';
         return;
@@ -224,7 +241,11 @@ function renderAudit(report) {
         card.dataset.scenario = scenario.id;
 
         const title = document.createElement('h3');
-        title.innerHTML = `<span class="badge${scenario.passed ? '' : ' badge-warn'}">${scenario.passed ? 'PASS' : 'FAIL'}</span>${scenario.title}`;
+        const badge = document.createElement('span');
+        badge.className = scenario.passed ? 'badge' : 'badge badge-warn';
+        badge.textContent = scenario.passed ? 'PASS' : 'FAIL';
+        title.appendChild(badge);
+        title.appendChild(document.createTextNode(scenario.title));
         card.appendChild(title);
 
         const summary = document.createElement('p');
@@ -337,6 +358,10 @@ async function boot() {
             'the same time.';
         connectTabs();
         connectActions();
+        // The rendering of a transfer is exposed for the test suite: the
+        // reason of a failure is written by a peer and has to reach the
+        // page as text.
+        window.__whorrentRenderTransfers = renderTransfers;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__whorrentTicks = 0;

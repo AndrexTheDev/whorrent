@@ -134,4 +134,30 @@ test.describe('Whorrent core in the browser', () => {
         await page.locator('.tab[data-tab="privacy"]').click();
         await expect(page.locator('#privacy-transport')).toContainText('paranoid');
     });
+
+    test('the reason of a failure of a peer is shown as text', async ({ page }) => {
+        // The reason of a failure is written by the peer that answered, it
+        // must never be interpreted as markup by the page.
+        const payload = '<img src=x onerror="window.__whorrentXss = true">';
+        await page.evaluate((message) => {
+            window.__whorrentXss = false;
+            window.__whorrentRenderTransfers([
+                {
+                    id: 'transfer-1',
+                    name: 'a content',
+                    state: 'failed',
+                    completed: 0,
+                    chunk_count: 4,
+                    error: message,
+                },
+            ]);
+        }, payload);
+
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer).toContainText(payload);
+        // The markup was not parsed: there is no element and no script ran.
+        expect(await page.locator('#transfer-list img').count()).toBe(0);
+        await page.waitForTimeout(250);
+        expect(await page.evaluate(() => window.__whorrentXss)).toBe(false);
+    });
 });

@@ -428,6 +428,7 @@ These are not footnotes, they are the most important part of this document.
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
+| A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
 
 ---
 
