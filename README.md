@@ -279,7 +279,7 @@ These are not footnotes, they are the most important part of this document.
 | The sender does not learn the receiver | receiver published private route | the directory can hand out the route, but cannot read it |
 | Relays learn neither content nor the full path | per hop X25519 + ChaCha20-Poly1305 | a relay sees the size and the timing of its own traffic |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
-| The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the secret has to be shared with the receiver |
+| The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
 
 ---

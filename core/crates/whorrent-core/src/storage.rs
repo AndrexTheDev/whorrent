@@ -416,7 +416,12 @@ impl BlindedStore {
     /// the same pair of blocks: the nonce makes the effective mask of every
     /// chunk different.  Without it a known plaintext would reveal the mask
     /// of every other chunk that uses the same pair of blocks.
-    fn effective_mask(mask_a: &[u8], mask_b: &[u8], nonce: &[u8; NONCE_LEN], len: usize) -> Vec<u8> {
+    fn effective_mask(
+        mask_a: &[u8],
+        mask_b: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        len: usize,
+    ) -> Vec<u8> {
         let mut mask = vec![0u8; len];
         for (index, byte) in mask.iter_mut().enumerate() {
             let a = mask_a.get(index).copied().unwrap_or(0);
@@ -863,7 +868,8 @@ mod tests {
             let entry = store.put_chunk(&key, index, &payload).unwrap();
             let block_a = store.read_raw(&entry.mask_a.path).unwrap();
             let block_b = store.read_raw(&entry.mask_b.path).unwrap();
-            let mask = BlindedStore::effective_mask(&block_a, &block_b, &entry.nonce, payload.len());
+            let mask =
+                BlindedStore::effective_mask(&block_a, &block_b, &entry.nonce, payload.len());
             assert_eq!(mask.len(), payload.len());
             // The mask is not the plaintext and it is not the same twice.
             assert_ne!(mask, payload);
