@@ -563,14 +563,24 @@ impl Engine {
 
     /// Remove a torrent and wipe its blinded data.
     pub fn cancel(&self, id: &str) -> Result<TorrentStatus> {
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
-        let index = torrents
-            .iter()
-            .position(|item| item.status.id == id)
-            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
-        let entry = torrents.remove(index);
-        self.store.forget(&entry.storage_key)?;
-        Ok(entry.status)
+        let (storage_key, status) = {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let index = torrents
+                .iter()
+                .position(|item| item.status.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            let entry = &torrents[index];
+            (entry.storage_key, entry.status.clone())
+        };
+        // The blinded data is removed first: a cancellation that fails keeps
+        // the torrent in the list, so that it can be tried again instead of
+        // leaving files behind that nobody knows about.
+        self.store.forget(&storage_key)?;
+        self.torrents
+            .lock()
+            .expect("torrents poisoned")
+            .retain(|item| item.status.id != id);
+        Ok(status)
     }
 
     /// All known torrents.
@@ -807,22 +817,34 @@ impl Engine {
             }
         }
         let stored = {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
-            let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = match torrents.iter().find(|item| item.status.id == id) {
                 Some(entry) => entry,
                 None => return Ok(()),
             };
-            entry.completed.insert(index);
-            entry.status.completed = entry.completed.len() as u64;
-            if !entry.chunks.iter().any(|item| item.index == index) {
-                entry.chunks.push(chunk_entry);
-            }
+            let mut chunks = entry.chunks.clone();
+            // A chunk that is stored again replaces its entry: the masks are
+            // picked at random, so the entry has to describe the file that is
+            // on the disk now.
+            chunks.retain(|item| item.index != index);
+            chunks.push(chunk_entry);
             StoredTorrent {
                 descriptor: descriptor.clone(),
-                chunks: entry.chunks.clone(),
+                chunks,
             }
         };
-        let _ = self.store.store_descriptor(&storage_key, &stored);
+        // The descriptor is written before the chunk counts as transferred:
+        // a chunk that is not described cannot be reconstructed, and the
+        // descriptor is what a cancellation needs to find the file again.
+        self.store.store_descriptor(&storage_key, &stored)?;
+        {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                entry.completed.insert(index);
+                entry.status.completed = entry.completed.len() as u64;
+                entry.chunks = stored.chunks;
+            }
+        }
         Ok(())
     }
 

@@ -34,6 +34,11 @@ use crate::torrent::{TorrentDescriptor, CONTENT_ID_LEN};
 
 /// Size of a pool block in bytes.
 pub const POOL_BLOCK_SIZE: usize = 64 * 1024;
+/// Number of blocks in the shared pool of random masks.
+pub const POOL_BLOCKS: usize = 16;
+/// Number of chunk indices that are scanned when a content is forgotten and
+/// its descriptor cannot be read.
+pub const FORGET_SCAN_LIMIT: u64 = 4096;
 
 /// Reference to a file inside the store.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,18 +349,36 @@ impl BlindedStore {
         hex::encode(&sha3_512(&material)[..16])
     }
 
-    /// Return (and create if needed) a pool block used as a mask.
-    fn pool_block(&self, torrent_key: &[u8; 32], index: u64, selector: u8) -> Result<FileRef> {
-        let mut material = torrent_key.to_vec();
-        material.extend_from_slice(&index.to_be_bytes());
-        material.push(selector);
-        let name = hex::encode(&sha3_512(&material)[..16]);
-        let path = self.pool_path(&name);
-        if !self.backend.exists(&path) {
+    /// Return a block of the shared pool of random masks.
+    ///
+    /// The pool is **shared between all contents**: the block is picked at
+    /// random, so the size of the pool does not reveal how many chunks a
+    /// content has.  The mapping from a chunk to its masks lives in the
+    /// descriptor, which is encrypted *and* blinded, so an observer of the
+    /// file system cannot follow it.
+    ///
+    /// `exclude` names a block that must not be picked, the two masks of a
+    /// chunk have to be different blocks.  Otherwise they would cancel each
+    /// other out and the plaintext would end up on the disk.
+    fn pool_block(&self, exclude: Option<&str>) -> Result<FileRef> {
+        let mut names = self.backend.list("pool")?;
+        names.retain(|name| {
+            let path = self.pool_path(name);
+            Some(path.as_str()) != exclude
+        });
+        if names.len() < POOL_BLOCKS {
+            let mut name_bytes = [0u8; 16];
+            fill_random(&mut name_bytes)?;
+            let name = hex::encode(name_bytes);
             let mut data = vec![0u8; POOL_BLOCK_SIZE];
             fill_random(&mut data)?;
-            self.backend.write(&path, &data)?;
+            self.backend.write(&self.pool_path(&name), &data)?;
+            names.push(name);
         }
+        let mut choice_bytes = [0u8; 8];
+        fill_random(&mut choice_bytes)?;
+        let choice = u64::from_le_bytes(choice_bytes) as usize % names.len();
+        let path = self.pool_path(&names[choice]);
         let len = self.backend.len(&path)? as u32;
         Ok(FileRef { path, len })
     }
@@ -372,8 +395,8 @@ impl BlindedStore {
                 "chunk is larger than the pool block size".into(),
             ));
         }
-        let mask_a = self.pool_block(torrent_key, index, 0)?;
-        let mask_b = self.pool_block(torrent_key, index, 1)?;
+        let mask_a = self.pool_block(None)?;
+        let mask_b = self.pool_block(Some(mask_a.path.as_str()))?;
         let mut blinded = data.to_vec();
         for reference in [&mask_a, &mask_b] {
             let mask = self.backend.read(&reference.path)?;
@@ -557,19 +580,42 @@ impl BlindedStore {
     /// Remove the blinded data of a single content (the pool blocks stay
     /// because they are shared with other contents).
     pub fn forget(&self, torrent_key: &[u8; 32]) -> Result<()> {
+        // The stored descriptor knows which chunks exist.  Scanning the
+        // indices one by one would stop at the first gap and leave the rest
+        // of the blinded data of a cancelled content on the disk.
+        let mut indices: Vec<u64> = Vec::new();
+        match self.load_descriptor(torrent_key) {
+            Ok(stored) => {
+                for chunk in &stored.chunks {
+                    indices.push(chunk.index);
+                }
+                for index in 0..stored.descriptor.chunk_count() {
+                    indices.push(index);
+                }
+            }
+            Err(_) => {
+                // The descriptor is gone (or was never written), the indices
+                // are searched within a bound.
+                for index in 0..FORGET_SCAN_LIMIT {
+                    indices.push(index);
+                }
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            let chunk = self.block_path(&Self::chunk_name(torrent_key, index));
+            if self.backend.exists(&chunk) {
+                self.backend.remove(&chunk)?;
+            }
+        }
+        // The descriptor is removed last: it is the only file that links a
+        // chunk to its masks, and a cancellation that is interrupted can be
+        // finished with another call.
         let name = Self::descriptor_name(torrent_key);
         let meta = self.meta_path(&name);
         if self.backend.exists(&meta) {
             self.backend.remove(&meta)?;
-        }
-        let mut index = 0u64;
-        loop {
-            let chunk = self.block_path(&Self::chunk_name(torrent_key, index));
-            if !self.backend.exists(&chunk) {
-                break;
-            }
-            self.backend.remove(&chunk)?;
-            index += 1;
         }
         Ok(())
     }
@@ -714,5 +760,68 @@ mod tests {
         let mut data = vec![0u8; 4096];
         fill_random(&mut data).unwrap();
         assert!(shannon_entropy(&data) > 7.5);
+    }
+
+    #[test]
+    fn the_pool_is_shared_between_contents() {
+        // The pool is shared, so its size does not reveal how many chunks a
+        // content has.
+        let store = temp_store("shared-pool");
+        let first = [11u8; 32];
+        let second = [12u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..8u64 {
+            store.put_chunk(&first, index, &payload).unwrap();
+        }
+        let after_first = store.stats().unwrap();
+        store.put_chunk(&second, 0, &payload).unwrap();
+        let after_second = store.stats().unwrap();
+        assert_eq!(after_first.pool_blocks, after_second.pool_blocks);
+        assert!(after_first.pool_blocks <= POOL_BLOCKS);
+        // The chunks of the second content live in the same pool.
+        assert!(after_second.blocks > after_first.blocks);
+    }
+
+    #[test]
+    fn the_two_masks_of_a_chunk_are_different() {
+        // Two masks that are the same block would cancel each other out and
+        // the plaintext would reach the disk.
+        let store = temp_store("masks");
+        let key = [13u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..16u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            assert_ne!(entry.mask_a.path, entry.mask_b.path);
+            let raw = store.read_raw(&entry.block.path).unwrap();
+            assert!(find_bytes(&raw, &payload).is_none());
+            assert_eq!(store.get_chunk(&entry).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn forgetting_a_content_removes_every_chunk() {
+        // A gap in the chunk indices must not leave blinded files behind.
+        let store = temp_store("forget");
+        let key = [17u8; 32];
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        store.put_chunk(&key, 0, &payload).unwrap();
+        store.put_chunk(&key, 2, &payload).unwrap();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 64);
+        let stored = StoredTorrent {
+            descriptor: descriptor.clone(),
+            chunks: Vec::new(),
+        };
+        store.store_descriptor(&key, &stored).unwrap();
+        assert!(store
+            .list_files()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("blocks/")));
+
+        store.forget(&key).unwrap();
+        // Nothing of the content is left, only the shared pool.
+        for path in store.list_files().unwrap() {
+            assert!(path.starts_with("pool/"), "{path} was not removed");
+        }
     }
 }
