@@ -1104,3 +1104,55 @@ pub fn local_compiled_route(engine: &Engine) -> Option<CompiledRoute> {
 pub fn local_node_info(engine: &Engine) -> NodeInfo {
     engine.node.identity.info.clone()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config(name: &str) -> EngineConfig {
+        let directory = std::env::temp_dir().join(format!("whorrent-engine-{name}"));
+        let _ = std::fs::remove_dir_all(&directory);
+        EngineConfig {
+            data_dir: directory.to_string_lossy().to_string(),
+            // The test drives the engine itself, no thread is spawned.
+            background_threads: false,
+            ..EngineConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_cancelled_torrent_leaves_no_blinded_data_behind() {
+        let engine = Engine::new(temp_config("cancel")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        // The chunks arrive while the engine is pumped.
+        let mut completed = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while completed == 0 && std::time::Instant::now() < deadline {
+            engine.tick();
+            completed = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.completed)
+                .unwrap_or(0);
+        }
+        assert!(completed > 0, "no chunk was transferred");
+
+        // The blinded data of the content is on the disk.
+        let files = engine.store.list_files().unwrap();
+        assert!(files.iter().any(|path| path.starts_with("blocks/")));
+        assert!(files.iter().any(|path| path.starts_with("meta/")));
+
+        // The cancellation removes every file that belongs to the content,
+        // only the shared pool of masks stays.
+        engine.cancel(&status.id).unwrap();
+        for path in engine.store.list_files().unwrap() {
+            assert!(path.starts_with("pool/"), "{path} was not removed");
+        }
+        assert!(engine.list_torrents().is_empty());
+        engine.shutdown();
+    }
+}
