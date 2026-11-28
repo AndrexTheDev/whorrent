@@ -286,6 +286,7 @@ pub struct ChunkDescriptor {
     /// Index of the chunk inside the content.
     pub index: u64,
     /// SHA3-512 hash of the plaintext chunk.
+    #[serde(with = "crate::crypto::digest")]
     pub hash: [u8; CONTENT_ID_LEN],
     /// Size of the chunk in bytes.
     pub len: u32,
@@ -303,6 +304,7 @@ pub struct TorrentDescriptor {
     /// Size of a full chunk in bytes.
     pub chunk_size: u32,
     /// Content id.
+    #[serde(with = "crate::crypto::digest")]
     pub info_hash: [u8; CONTENT_ID_LEN],
     /// Chunk list.
     pub chunks: Vec<ChunkDescriptor>,
@@ -401,5 +403,21 @@ mod tests {
         assert_eq!(descriptor.chunk_count(), 4);
         assert_eq!(descriptor.size, 1000);
         assert_eq!(descriptor.compute_info_hash(), descriptor.info_hash);
+    }
+
+    #[test]
+    fn a_descriptor_survives_a_json_round_trip() {
+        // The digests are 64 bytes long, they are carried through a format
+        // that has no native type for them.
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        let encoded = serde_json::to_string(&descriptor).unwrap();
+        let decoded: TorrentDescriptor = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.info_hash, descriptor.info_hash);
+        assert_eq!(decoded.chunks.len(), descriptor.chunks.len());
+        for (left, right) in decoded.chunks.iter().zip(descriptor.chunks.iter()) {
+            assert_eq!(left.hash, right.hash);
+            assert_eq!(left.index, right.index);
+        }
     }
 }

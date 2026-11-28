@@ -30,6 +30,38 @@ pub const NONCE_LEN: usize = 12;
 /// Length of a ChaCha20-Poly1305 authentication tag in bytes.
 pub const TAG_LEN: usize = 16;
 
+/// Serde support for the 64 byte digests of the content model.
+///
+/// `serde` implements `Serialize` and `Deserialize` for arrays of up to 32
+/// elements only, a SHA3-512 digest is 64 bytes long.  The digest travels as
+/// a list of bytes, exactly like the shorter digests did.
+pub mod digest {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialise a digest.
+    pub fn serialize<S: Serializer>(
+        value: &[u8; 64],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let slice: &[u8] = value;
+        slice.serialize(serializer)
+    }
+
+    /// Deserialise a digest.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<[u8; 64], D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        if bytes.len() != 64 {
+            return Err(D::Error::custom("a SHA3-512 digest has exactly 64 bytes"));
+        }
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+}
+
 /// SHA3-512 digest.
 pub fn sha3_512(data: &[u8]) -> [u8; HASH512_LEN] {
     let mut hasher = Sha3_512::new();

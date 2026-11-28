@@ -36,7 +36,9 @@ pub const FRAGMENT_HEADER_LEN: usize = 16;
 /// Largest message that may be reassembled (16 MiB).
 pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 /// Largest number of partially reassembled messages that are kept.
-pub const MAX_PENDING_MESSAGES: usize = 64;
+pub const MAX_PENDING_MESSAGES: usize = 16;
+/// Largest number of bytes that the reassembly buffers may occupy.
+pub const MAX_REASSEMBLY_BYTES: usize = 8 * 1024 * 1024;
 /// Default padded frame size (10 KiB, comfortably below the 32 KiB payload
 /// limit of the underlying app-call channel).
 pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
@@ -536,6 +538,11 @@ impl Mux {
         self.channels.len()
     }
 
+    /// Number of messages that are currently being reassembled.
+    pub fn pending_messages(&self) -> usize {
+        self.inbound.len()
+    }
+
     /// Encode an outbound frame.
     pub fn encode(&self, channel: u16, kind: FrameKind, payload: &[u8], pad_to: Option<usize>) -> Result<Vec<u8>> {
         encode_frame(
@@ -649,11 +656,14 @@ impl Mux {
             ));
         }
         let key = (frame.channel, message_id);
+        if !self.inbound.contains_key(&key) {
+            self.inbound.insert(key, Reassembly::new(total));
+        }
         let complete = {
             let buffer = self
                 .inbound
-                .entry(key)
-                .or_insert_with(|| Reassembly::new(total));
+                .get_mut(&key)
+                .expect("the reassembly buffer was just created");
             if buffer.total != total {
                 // The same id was reused with a different length, start over.
                 *buffer = Reassembly::new(total);
@@ -665,16 +675,26 @@ impl Mux {
                 None
             }
         };
+        if complete.is_some() {
+            self.inbound.remove(&key);
+        }
         // Abandoned messages (a peer that vanished half way through a large
-        // transfer) must not pile up, the buffer stays bounded.
-        if self.inbound.len() > MAX_PENDING_MESSAGES {
-            self.inbound.clear();
+        // transfer) must not pile up, and a peer that announces a huge message
+        // must not be able to exhaust the memory of the receiver.
+        let buffered: usize = self.inbound.values().map(|buffer| buffer.total).sum();
+        if self.inbound.len() > MAX_PENDING_MESSAGES || buffered > MAX_REASSEMBLY_BYTES {
+            let stale: Vec<(u16, u64)> = self
+                .inbound
+                .keys()
+                .copied()
+                .filter(|entry| *entry != key)
+                .collect();
+            for entry in stale {
+                self.inbound.remove(&entry);
+            }
         }
         match complete {
-            Some(complete) => {
-                self.inbound.remove(&key);
-                Ok(Some(complete))
-            }
+            Some(complete) => Ok(Some(complete)),
             None => Ok(None),
         }
     }
@@ -829,6 +849,27 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(messages.contains(&first));
         assert!(messages.contains(&second));
+    }
+
+    #[test]
+    fn the_reassembly_buffer_stays_bounded() {
+        // A peer that announces a huge message and then vanishes must not be
+        // able to fill the memory of the receiver.
+        let mut receiver = Mux::new();
+        for index in 0..40u32 {
+            let mut body = Vec::with_capacity(FRAGMENT_HEADER_LEN + 16);
+            body.extend_from_slice(&(4 * 1024 * 1024u32).to_be_bytes());
+            body.extend_from_slice(&(index * 16).to_be_bytes());
+            body.extend_from_slice(&index.to_be_bytes());
+            body.extend_from_slice(&[0u8; 16]);
+            let frame = Frame {
+                channel: 1,
+                kind: FrameKind::Fragment,
+                payload: body,
+            };
+            assert!(receiver.accept(&frame).unwrap().is_none());
+        }
+        assert!(receiver.pending_messages() <= MAX_PENDING_MESSAGES);
     }
 
     #[test]

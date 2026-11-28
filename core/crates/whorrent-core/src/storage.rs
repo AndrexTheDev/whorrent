@@ -68,6 +68,7 @@ pub struct ChunkEntry {
     /// Plaintext length.
     pub len: u32,
     /// SHA3-512 hash of the plaintext chunk.
+    #[serde(with = "crate::crypto::digest")]
     pub hash: [u8; CONTENT_ID_LEN],
 }
 
