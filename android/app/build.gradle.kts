@@ -74,4 +74,8 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.kotlinx.coroutines.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    // The unit tests of the client run on the JVM: they cover the parts
+    // that do not need the native core.
+    testImplementation(libs.junit)
 }

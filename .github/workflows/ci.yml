@@ -259,6 +259,16 @@ jobs:
             exit 1
           }
 
+      - name: Run the unit tests of the client
+        working-directory: android
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace test 2>&1 | tee /tmp/gradle-test.log || {
+            echo "::error title=the Android unit tests failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/gradle-test.log gradle
+            exit 1
+          }
+
       - name: Inspect the APK
         working-directory: android
         run: |

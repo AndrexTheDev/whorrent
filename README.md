@@ -313,6 +313,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
+| `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
 | `npx playwright test tests/server.spec.js` | the static server of the console stays inside its directory and survives a malformed request |
 
@@ -411,6 +412,11 @@ These are not footnotes, they are the most important part of this document.
     know can be used to reach hosts that are not part of the network.  A
     relay that only forwards to the nodes of its own routing table would
     remove this, that is not implemented.
+14. **The blinded store has a format version now.**  The mask of a chunk is
+    derived from the secret of the content, so a store that was written by
+    an older version of the client cannot be read any more: the content has
+    to be downloaded again.  The hash of the descriptor keeps the mix-up
+    from being silent.
 
 ---
 

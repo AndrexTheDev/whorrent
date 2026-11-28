@@ -14,6 +14,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.whorrent.core.Diagnostics
+import org.whorrent.core.EngineRun
+import org.whorrent.core.EngineSession
 import org.whorrent.core.NativeResult
 import org.whorrent.core.Parsers
 import org.whorrent.core.SearchHit
@@ -72,9 +74,21 @@ class WhorrentRepository(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var handle: Long = -1L
-
-    private var refreshJob: Job? = null
+    /**
+     * The engine that runs.
+     *
+     * The session keeps the handle and the refresh job together and
+     * serialises the changes: a start that overlaps with another one would
+     * leave the first engine running without anybody holding its handle.
+     */
+    private val session = EngineSession { run ->
+        run.refresh.cancel()
+        try {
+            WhorrentNative.nativeStop(run.handle)
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w(TAG, "the native core could not be stopped: ${error.message}")
+        }
+    }
 
     private val _torrents = MutableStateFlow<List<TorrentStatus>>(emptyList())
     val torrents: StateFlow<List<TorrentStatus>> = _torrents.asStateFlow()
@@ -93,7 +107,6 @@ class WhorrentRepository(context: Context) {
 
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
-        stop()
         val config = JSONObject().apply {
             put("data_dir", settings.dataDirectory)
             put("privacy", settings.privacy.id)
@@ -106,44 +119,45 @@ class WhorrentRepository(context: Context) {
             put("overlay_nodes", 8)
             put("background_threads", true)
         }
-        val started = try {
-            WhorrentNative.nativeStart(config.toString())
+        // The engine of a previous start is released first.  The whole
+        // change happens inside the session, so that two starts that
+        // overlap cannot leave the first engine running.
+        val run = try {
+            session.replace {
+                val handle = WhorrentNative.nativeStart(config.toString())
+                if (handle <= 0L) {
+                    null
+                } else {
+                    EngineRun(
+                        handle,
+                        scope.launch {
+                            while (true) {
+                                refresh()
+                                delay(1000)
+                            }
+                        }
+                    )
+                }
+            }
         } catch (error: UnsatisfiedLinkError) {
             _status.value = "the native core is missing"
             _lastError.value =
                 "libwhorrent_ffi.so was not found, build the native core with cargo-ndk"
             return@withContext false
         }
-        if (started <= 0L) {
+        if (run == null) {
             _status.value = "the engine could not be started"
             _lastError.value = "the native engine refused to start"
             return@withContext false
         }
-        handle = started
         _status.value = "connected"
         refresh()
-        refreshJob?.cancel()
-        refreshJob = scope.launch {
-            while (true) {
-                refresh()
-                delay(1000)
-            }
-        }
         true
     }
 
     /** Stop the native engine. */
     fun stop() {
-        refreshJob?.cancel()
-        refreshJob = null
-        if (handle > 0L) {
-            try {
-                WhorrentNative.nativeStop(handle)
-            } catch (error: UnsatisfiedLinkError) {
-                Log.w(TAG, "the native core could not be stopped: ${error.message}")
-            }
-            handle = -1L
-        }
+        session.close()
     }
 
     /** The version of the native core. */
@@ -155,7 +169,7 @@ class WhorrentRepository(context: Context) {
 
     /** Run a blind search. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
-        if (handle <= 0L) return@withContext emptyList()
+        val handle = session.running()?.handle ?: return@withContext emptyList()
         _status.value = "searching"
         val raw = try {
             WhorrentNative.nativeSearch(handle, query)
@@ -181,7 +195,7 @@ class WhorrentRepository(context: Context) {
 
     /** Add a torrent and start the transfer. */
     suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
-        if (handle <= 0L) return@withContext false
+        val handle = session.running()?.handle ?: return@withContext false
         val raw = try {
             WhorrentNative.nativeAddTorrent(handle, magnet)
         } catch (error: UnsatisfiedLinkError) {
@@ -200,13 +214,15 @@ class WhorrentRepository(context: Context) {
 
     /** Pause a transfer. */
     suspend fun pause(id: String) = withContext(Dispatchers.IO) {
-        if (handle > 0L) WhorrentNative.nativePause(handle, id)
+        val handle = session.running()?.handle
+        if (handle != null) WhorrentNative.nativePause(handle, id)
         refresh()
     }
 
     /** Resume a transfer. */
     suspend fun resume(id: String) = withContext(Dispatchers.IO) {
-        if (handle > 0L) WhorrentNative.nativeResume(handle, id)
+        val handle = session.running()?.handle
+        if (handle != null) WhorrentNative.nativeResume(handle, id)
         refresh()
     }
 
@@ -219,7 +235,7 @@ class WhorrentRepository(context: Context) {
      * about.  The reason is shown to the user.
      */
     suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
-        if (handle <= 0L) return@withContext
+        val handle = session.running()?.handle ?: return@withContext
         val raw = try {
             WhorrentNative.nativeCancel(handle, id)
         } catch (error: UnsatisfiedLinkError) {
@@ -257,7 +273,7 @@ class WhorrentRepository(context: Context) {
 
     /** Refresh the torrents and the diagnostics. */
     suspend fun refresh() = withContext(Dispatchers.IO) {
-        if (handle <= 0L) return@withContext
+        val handle = session.running()?.handle ?: return@withContext
         try {
             val torrents = Parsers.parseTorrents(WhorrentNative.nativeListTorrents(handle))
             if (torrents is NativeResult.Success) {
