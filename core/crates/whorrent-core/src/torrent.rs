@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(parsed.secret, magnet.secret);
         assert_eq!(parsed.name.as_deref(), Some("My Film"));
         // The scheme token states the length of the body.
-        assert!(uri.starts_with(&format!("whr:{:04}", MAGNET_BODY_LEN)));
+        assert!(uri.starts_with(&magnet_scheme()));
     }
 
     #[test]
