@@ -254,17 +254,23 @@ These are not footnotes, they are the most important part of this document.
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
    local operator learns that *somebody* talked to *somebody*.
-5. **The overlay in the demo and in the self test is simulated.**  The
+5. **The sender learns the address of the receiver.**  The private route is
+   sealed to the directory, so the directory cannot read it, but the route is
+   handed out to every sender that asks for it.  The exit of the route is the
+   receiver, with its address and its public key.  A sender therefore knows
+   whom it downloads from; what stays hidden from the directory is the chain
+   of relays in between.
+6. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-6. **The index operator learns the timing and the size of every query.**
+7. **The index operator learns the timing and the size of every query.**
    Blind queries hide the keyword, not the traffic pattern.
-7. **Content distribution is not implemented.**  There is no swarming, no
+8. **Content distribution is not implemented.**  There is no swarming, no
    piece selection and no incentive mechanism.  A single seeder serves the
    chunks.
-8. **The blinded store protects the metadata, not the running memory.**  A
+9. **The blinded store protects the metadata, not the running memory.**  A
    process dump of the running client contains the cleartext of the current
    transfer.
 
@@ -276,7 +282,7 @@ These are not footnotes, they are the most important part of this document.
 |---|---|---|
 | The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
-| The sender does not learn the receiver | receiver published private route | the directory can hand out the route, but cannot read it |
+| The directory does not learn the receiver | the private route is sealed to the directory | the sender learns the receiver: it is the exit of the route it fetched |
 | Relays learn neither content nor the full path | per hop X25519 + ChaCha20-Poly1305 | a relay sees the size and the timing of its own traffic |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |

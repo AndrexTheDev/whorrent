@@ -390,6 +390,7 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
     };
     let key = crate::storage::storage_key(&[7u8; 20]);
+    let other_key = crate::storage::storage_key(&[9u8; 20]);
 
     let secret_title = "Whorrent Confidential Documentary 2026".to_string();
     let mut payload = Vec::with_capacity(40 * 1024);
@@ -408,6 +409,38 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         entries.push(entry);
     }
 
+    // The pool of masks is shared between the contents: a second content
+    // must not make it grow, otherwise the size of the pool would reveal
+    // how many chunks a content has.
+    let pool_after_first = store.stats()?.pool_blocks;
+    let second = store.put_chunk(&other_key, 0, &payload[..chunk_size])?;
+    let pool_after_second = store.stats()?.pool_blocks;
+
+    // The two masks of a chunk are different blocks, otherwise they would
+    // cancel each other out and the plaintext would reach the disk.
+    let masks_differ = entries
+        .iter()
+        .all(|entry| entry.mask_a.path != entry.mask_b.path);
+
+    // The effective mask of every chunk is different.  The blocks of the
+    // pool are shared, so two chunks can pick the same pair of blocks; the
+    // nonce of the chunk is what keeps the masks apart.  A known plaintext
+    // would otherwise reveal the mask of every other chunk of the same pair.
+    let mut effective = Vec::new();
+    for entry in &entries {
+        let mask_a = store.read_raw(&entry.mask_a.path)?;
+        let mask_b = store.read_raw(&entry.mask_b.path)?;
+        let len = entry.len as usize;
+        let mask: Vec<u8> = (0..len)
+            .map(|index| mask_a[index] ^ mask_b[index] ^ entry.nonce[index % entry.nonce.len()])
+            .collect();
+        effective.push(mask);
+    }
+    let unique_masks = effective
+        .iter()
+        .enumerate()
+        .all(|(index, mask)| !effective[index + 1..].iter().any(|other| other == mask));
+
     // Simulate a crash with a torn write: the last block file is truncated.
     let torn = entries.last().expect("chunks").block.path.clone();
     let data = store.read_raw(&torn)?;
@@ -418,7 +451,8 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     let restored = store.get_chunk(entries.last().expect("chunks"))?;
     let torn_detected = crate::crypto::sha3_512(&restored) != *hashes.last().expect("hashes");
 
-    let passed = report.clean && torn_detected;
+    let pool_shared = pool_after_first == pool_after_second;
+    let passed = report.clean && torn_detected && masks_differ && unique_masks && pool_shared;
     if let Some(directory) = directory {
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -428,13 +462,13 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
         passed,
         summary: if passed {
             format!(
-                "{} files scanned, no plaintext chunk and no readable name on disk, the torn write was detected",
-                report.files_scanned
+                "{} files scanned, no plaintext chunk and no readable name on disk, the torn write was detected, the pool of {} masks is shared and every chunk has its own mask",
+                report.files_scanned, pool_after_second
             )
         } else {
             format!(
-                "the audit found {} plaintext leaks and {} name leaks",
-                report.plaintext_leaks, report.name_leaks
+                "the audit found {} plaintext leaks and {} name leaks (pool shared: {}, masks differ: {}, masks unique: {})",
+                report.plaintext_leaks, report.name_leaks, pool_shared, masks_differ, unique_masks
             )
         },
         metrics: serde_json::json!({
@@ -443,6 +477,11 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
             "name_leaks": report.name_leaks,
             "min_entropy_bits_per_byte": report.min_entropy,
             "torn_write_detected": torn_detected,
+            "pool_blocks": pool_after_second,
+            "pool_shared_between_contents": pool_shared,
+            "masks_of_a_chunk_differ": masks_differ,
+            "mask_of_every_chunk_unique": unique_masks,
+            "second_content_key_differs": second.block.path != entries[0].block.path,
         }),
     })
 }
