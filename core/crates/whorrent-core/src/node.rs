@@ -44,6 +44,23 @@ pub const RESPONSE_HEADER_LEN: usize = 9;
 pub const MAX_ROUTE_BLOB: usize = 64 * 1024;
 /// Largest number of routes that the directory keeps.
 pub const MAX_DIRECTORY_ROUTES: usize = 4096;
+/// Largest number of routes that a single publisher may keep.
+///
+/// The directory accepts a route from anybody who can seal it, so without
+/// this limit one publisher could fill the whole registry and lock out
+/// every other publisher.
+pub const MAX_ROUTES_PER_PUBLISHER: usize = 64;
+/// Largest number of bytes that the directory keeps for published routes.
+///
+/// The number of routes alone does not bound the memory of the directory: a
+/// blob may be up to [`MAX_ROUTE_BLOB`] bytes large, so 4096 routes would
+/// be 256 MiB.
+pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of nodes in the routing table of a node.
+///
+/// A directory that answers with a huge node list must not be able to
+/// exhaust the memory of the client.
+pub const MAX_ROUTING_TABLE: usize = 512;
 
 /// A route blob that a publisher deposited in the directory.
 ///
@@ -322,6 +339,11 @@ impl Node {
         if routing.iter().any(|entry| entry.node_id == info.node_id) {
             return;
         }
+        // The table is bounded: a directory that answers with a huge node
+        // list must not be able to exhaust the memory of the client.
+        if routing.len() >= MAX_ROUTING_TABLE {
+            return;
+        }
         routing.push(info);
     }
 
@@ -438,7 +460,21 @@ impl Node {
             blob: blob.clone(),
         };
         let hops = self.hops_to_node(&directory);
-        self.request(&hops, request, self.config.request_timeout)?;
+        // The route is only published when the directory confirms it.  A
+        // directory that refuses the route (the registry is full, the blob
+        // is malformed, the route id belongs to somebody else) answers with
+        // an error, and the publisher has to know about it: otherwise it
+        // would hand out a route that nobody can fetch.
+        match self.request(&hops, request, self.config.request_timeout)? {
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            } => {}
+            Message::Error { message, .. } => {
+                return Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            _ => return Err(Error::Protocol("unexpected directory response".into())),
+        }
         *self.private_route.lock().expect("route poisoned") = Some(route.clone());
         Ok(route)
     }
@@ -890,15 +926,54 @@ impl Node {
                 // publisher cannot take a route over: otherwise anybody who
                 // knows the route id could replace the route of a content
                 // with a route of their own and learn who downloads it.
-                if let Some(existing) = routes.get(route_id) {
-                    if existing.publisher != publisher {
-                        return Err(Error::InvalidArgument(
-                            "the route id belongs to another publisher".into(),
+                let owned_by_another = routes
+                    .get(route_id)
+                    .map(|existing| existing.publisher != publisher)
+                    .unwrap_or(false);
+                if owned_by_another {
+                    return Err(Error::InvalidArgument(
+                        "the route id belongs to another publisher".into(),
+                    ));
+                }
+                // One pass over the registry: the bytes it keeps, the routes
+                // of this publisher and the blob that a new route replaces.
+                let mut stored = 0usize;
+                let mut published = 0usize;
+                let mut replaced = 0usize;
+                let mut known = false;
+                for (id, route) in routes.iter() {
+                    stored += route.blob.len();
+                    if route.publisher == publisher {
+                        published += 1;
+                    }
+                    if id == route_id {
+                        known = true;
+                        replaced = route.blob.len();
+                    }
+                }
+                if !known {
+                    // A new route has to fit into the registry.  The registry
+                    // is bounded three times: by the number of routes, by
+                    // the number of routes of a single publisher and by the
+                    // number of bytes.  Otherwise one publisher could fill
+                    // the directory and lock everybody else out.
+                    if published >= MAX_ROUTES_PER_PUBLISHER {
+                        return Err(Error::Protocol(
+                            "the publisher published too many routes".into(),
                         ));
                     }
-                } else if routes.len() >= MAX_DIRECTORY_ROUTES {
+                    if routes.len() >= MAX_DIRECTORY_ROUTES {
+                        return Err(Error::Protocol(
+                            "the directory holds too many published routes".into(),
+                        ));
+                    }
+                }
+                // The memory of the directory is bounded by the bytes and
+                // not only by the number of routes.  A route that replaces
+                // another one frees the bytes of the old blob.
+                if stored - replaced + blob.len() > MAX_DIRECTORY_ROUTE_BYTES {
                     return Err(Error::Protocol(
-                        "the directory holds too many published routes".into(),
+                        "the directory holds too many route bytes".into(),
                     ));
                 }
                 routes.insert(
@@ -1037,9 +1112,17 @@ mod tests {
 
     /// Seal a route for the directory the way a publisher does.
     fn seal_route(directory: &Node, publisher: &Node, route: &PrivateRoute) -> Vec<u8> {
+        seal_route_with_keys(directory, &publisher.identity.keys, route)
+    }
+
+    /// Seal a route with a bare key pair, so that a test can play the part of
+    /// many publishers without building a node for every one of them.
+    fn seal_route_with_keys(
+        directory: &Node,
+        publisher: &KeyPair,
+        route: &PrivateRoute,
+    ) -> Vec<u8> {
         let shared = publisher
-            .identity
-            .keys
             .diffie_hellman(&directory.identity.keys.public())
             .unwrap();
         let key = derive_key(&shared, b"whorrent-directory-v1");
@@ -1048,9 +1131,51 @@ mod tests {
             .seal(&serde_json::to_vec(route).unwrap(), b"route")
             .unwrap();
         let mut blob = Vec::with_capacity(32 + sealed.len());
-        blob.extend_from_slice(&publisher.identity.keys.public());
+        blob.extend_from_slice(&publisher.public());
         blob.extend_from_slice(&sealed);
         blob
+    }
+
+    /// A publisher that is not a node: only the key pair matters for the
+    /// directory, the blob is sealed to it.
+    fn publisher_key(seed: u8) -> KeyPair {
+        KeyPair::from_secret([seed.max(1); 32])
+    }
+
+    fn route_of(publisher: &KeyPair, route_id: [u8; 32]) -> PrivateRoute {
+        PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: NodeId::from_public_key(&publisher.public()),
+                public_key: publisher.public(),
+                addr: NodeAddr::new("127.0.0.1", 1),
+            },
+            route_id,
+        }
+    }
+
+    /// A route with many hops: the sealed blob is big, but the route is a
+    /// perfectly valid one.
+    fn large_route_blob(
+        directory: &Node,
+        publisher: &KeyPair,
+        route_id: [u8; 32],
+        hops: usize,
+    ) -> Vec<u8> {
+        let mut route = route_of(publisher, route_id);
+        route.hops = (0..hops)
+            .map(|index| {
+                let mut public = [0u8; 32];
+                public[0] = index as u8;
+                public[1] = (index >> 8) as u8;
+                RouteHop {
+                    node_id: NodeId::from_public_key(&public),
+                    public_key: public,
+                    addr: NodeAddr::new("127.0.0.1", (2000 + (index % 1000)) as u16),
+                }
+            })
+            .collect();
+        seal_route_with_keys(directory, publisher, &route)
     }
 
     fn sample_route(publisher: &Node, route_id: [u8; 32]) -> PrivateRoute {
@@ -1166,22 +1291,27 @@ mod tests {
     fn the_directory_does_not_store_unbounded_routes() {
         let network = SimNetwork::new([6u8; 32]);
         let directory = build_node(&network, 1);
-        let publisher = build_node(&network, 2);
         directory.set_directory(directory.identity.info.clone());
 
+        // Many publishers fill the registry.  A single publisher may not do
+        // it alone, that is the point of the per publisher limit.
+        let publishers = MAX_DIRECTORY_ROUTES / MAX_ROUTES_PER_PUBLISHER + 2;
         let mut stored = 0usize;
-        for index in 0..(MAX_DIRECTORY_ROUTES + 8) {
-            let mut route_id = [0u8; 32];
-            route_id[0] = (index % 251) as u8;
-            route_id[1] = (index / 251) as u8;
-            route_id[2] = (index / (251 * 251)) as u8;
-            let route = sample_route(&publisher, route_id);
-            let payload = RequestPayload::PublishRoute {
-                route_id,
-                blob: seal_route(&directory, &publisher, &route),
-            };
-            if directory.handle_request(&[0u8; 32], payload).is_ok() {
-                stored += 1;
+        for publisher_index in 0..publishers {
+            let publisher = publisher_key(publisher_index as u8 + 1);
+            for route_index in 0..(MAX_ROUTES_PER_PUBLISHER + 4) {
+                let mut route_id = [0u8; 32];
+                route_id[0] = publisher_index as u8;
+                route_id[1] = route_index as u8;
+                route_id[2] = (route_index >> 8) as u8;
+                let route = route_of(&publisher, route_id);
+                let payload = RequestPayload::PublishRoute {
+                    route_id,
+                    blob: seal_route_with_keys(&directory, &publisher, &route),
+                };
+                if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                    stored += 1;
+                }
             }
         }
         assert_eq!(stored, MAX_DIRECTORY_ROUTES);
@@ -1189,5 +1319,169 @@ mod tests {
             directory.directory_routes.lock().unwrap().len(),
             MAX_DIRECTORY_ROUTES
         );
+    }
+
+    #[test]
+    fn a_publisher_cannot_fill_the_route_registry() {
+        // The directory accepts a route from anybody who can seal it, so a
+        // single publisher must not be able to lock every other publisher
+        // out of the registry.
+        let network = SimNetwork::new([8u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+
+        let flood = publisher_key(1);
+        let mut stored = 0usize;
+        for index in 0..(MAX_ROUTES_PER_PUBLISHER + 8) {
+            let mut route_id = [0u8; 32];
+            route_id[0] = index as u8;
+            route_id[1] = (index >> 8) as u8;
+            let route = route_of(&flood, route_id);
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                blob: seal_route_with_keys(&directory, &flood, &route),
+            };
+            if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, MAX_ROUTES_PER_PUBLISHER);
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_ROUTES_PER_PUBLISHER
+        );
+
+        // Another publisher is not affected by the flood.
+        let honest = publisher_key(2);
+        let route_id = [77u8; 32];
+        let route = route_of(&honest, route_id);
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: seal_route_with_keys(&directory, &honest, &route),
+        };
+        assert!(directory.handle_request(&[0u8; 32], payload).is_ok());
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_ROUTES_PER_PUBLISHER + 1
+        );
+    }
+
+    #[test]
+    fn the_directory_bounds_the_memory_of_the_route_registry() {
+        // The number of routes alone does not bound the memory: a blob may
+        // be up to MAX_ROUTE_BLOB bytes large, so 4096 of them would be
+        // 256 MiB.  The directory keeps the bytes bounded as well.
+        let network = SimNetwork::new([12u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+
+        // A route with many hops is a big blob, and a valid one.
+        let publisher = publisher_key(3);
+        let mut hops = 0usize;
+        while hops < 1000
+            && large_route_blob(&directory, &publisher, [0u8; 32], hops).len() + 1024
+                <= MAX_ROUTE_BLOB
+        {
+            hops += 1;
+        }
+        let blob = large_route_blob(&directory, &publisher, [0u8; 32], hops);
+        assert!(blob.len() <= MAX_ROUTE_BLOB);
+        assert!(
+            blob.len() > MAX_ROUTE_BLOB / 2,
+            "the blob has to be big, it is {} bytes",
+            blob.len()
+        );
+
+        // Every publisher contributes one big blob.  The byte limit has to
+        // stop the flood long before the number of routes does.
+        let mut accepted = 0usize;
+        let mut bytes = 0usize;
+        for publisher_index in 0..200u8 {
+            let publisher = publisher_key(publisher_index + 32);
+            let route_id = [publisher_index; 32];
+            let blob = large_route_blob(&directory, &publisher, route_id, hops);
+            let size = blob.len();
+            let payload = RequestPayload::PublishRoute { route_id, blob };
+            if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                accepted += 1;
+                bytes += size;
+            }
+        }
+        assert!(accepted > 0, "the flood has to be accepted at first");
+        assert!(
+            accepted < 200,
+            "the flood was not stopped, {accepted} routes were stored"
+        );
+        assert!(
+            bytes <= MAX_DIRECTORY_ROUTE_BYTES,
+            "the directory kept {bytes} bytes"
+        );
+        let routes = directory.directory_routes.lock().unwrap();
+        let stored: usize = routes.values().map(|route| route.blob.len()).sum();
+        assert!(stored <= MAX_DIRECTORY_ROUTE_BYTES);
+    }
+
+    #[test]
+    fn a_rejected_route_is_not_reported_as_published() {
+        // The publisher has to see the refusal of the directory, otherwise
+        // it hands out a route that nobody can fetch.
+        let network = SimNetwork::new([16u8; 32]);
+        let directory = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        publisher.set_directory(directory.identity.info.clone());
+        directory.set_directory(directory.identity.info.clone());
+        // The publisher has to poll the network while the request is
+        // pending, there is no background thread in a unit test.
+        let handles = vec![directory.clone(), publisher.clone()];
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        publisher.set_pump(pump);
+
+        // The publisher fills its quota in the registry.
+        for index in 0..MAX_ROUTES_PER_PUBLISHER {
+            let mut route_id = [0u8; 32];
+            route_id[0] = index as u8;
+            let route = route_of(&publisher.identity.keys, route_id);
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                blob: seal_route_with_keys(&directory, &publisher.identity.keys, &route),
+            };
+            directory.handle_request(&[0u8; 32], payload).unwrap();
+        }
+
+        // The next route of the publisher is refused by the directory, and
+        // the publisher has to report the refusal.
+        let error = publisher
+            .publish_private_route(0)
+            .expect_err("the directory refuses the route");
+        assert!(
+            error.to_string().contains("too many routes"),
+            "unexpected error: {error}"
+        );
+        // The route was not accepted, so it is not kept as the private
+        // route of the publisher either.
+        assert!(publisher.private_route().is_none());
+    }
+
+    #[test]
+    fn the_routing_table_of_a_node_is_bounded() {
+        // A directory that answers with a huge node list must not be able
+        // to exhaust the memory of the client.
+        let network = SimNetwork::new([14u8; 32]);
+        let node = build_node(&network, 1);
+        for index in 0..(MAX_ROUTING_TABLE + 32) {
+            let mut public = [0u8; 32];
+            public[0] = index as u8;
+            public[1] = (index >> 8) as u8;
+            node.add_node(NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", (1000 + (index % 1000)) as u16),
+            });
+        }
+        assert_eq!(node.routing_table().len(), MAX_ROUTING_TABLE);
     }
 }

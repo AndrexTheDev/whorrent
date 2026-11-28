@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The five scenarios below are the
+//! inside the deterministic simulator.  The six scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -12,6 +12,7 @@
 //! | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a private route hop directly |
 //! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 //! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
+//! | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and other publishers are not locked out |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,8 +157,21 @@ impl TestOverlay {
     fn fetch_provider_route(&self, node: &Node) -> Result<crate::transport::PrivateRoute> {
         let mut last = Error::NotFound("no usable private route".into());
         for _ in 0..8 {
-            let route = self.provider.publish_private_route(self.private_hops)?;
-            match node.fetch_private_route(route.route_id) {
+            // Every attempt publishes a new route: the receiver may have
+            // picked the requester as a relay, such a route is unusable.
+            // If the directory refuses the route (the publisher reached its
+            // quota) the route that is published already is used again.
+            let route_id = match self.provider.publish_private_route(self.private_hops) {
+                Ok(route) => route.route_id,
+                Err(error) => {
+                    last = error;
+                    match self.provider.private_route() {
+                        Some(route) => route.route_id,
+                        None => return Err(last),
+                    }
+                }
+            };
+            match node.fetch_private_route(route_id) {
                 Ok(route) => return Ok(route),
                 Err(error) => last = error,
             }
@@ -692,6 +706,75 @@ pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 6: a publisher that floods the directory.
+pub fn scenario_route_flood() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([67u8; 32], 8, qa_config(true))?;
+
+    // The provider publishes route after route.  The directory accepts a
+    // route from anybody who can seal it, so the registry has to stay
+    // inside its bounds: one publisher may not fill it.
+    let mut accepted = 0usize;
+    for _ in 0..(crate::node::MAX_ROUTES_PER_PUBLISHER + 8) {
+        if overlay
+            .provider
+            .publish_private_route(overlay.private_hops)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+    }
+
+    let flood_publisher = overlay.provider.identity.keys.public();
+    let (routes, bytes, flood_routes) = {
+        let registry = overlay
+            .directory
+            .directory_routes
+            .lock()
+            .expect("routes poisoned");
+        let bytes: usize = registry.values().map(|route| route.blob.len()).sum();
+        let flood_routes = registry
+            .values()
+            .filter(|route| route.publisher == flood_publisher)
+            .count();
+        (registry.len(), bytes, flood_routes)
+    };
+
+    // The flood did not lock out the other publishers: the client can still
+    // publish a route of its own.
+    let honest_accepted = overlay
+        .client
+        .publish_private_route(overlay.private_hops)
+        .is_ok();
+
+    let publisher_bounded = flood_routes <= crate::node::MAX_ROUTES_PER_PUBLISHER;
+    let bytes_bounded = bytes <= crate::node::MAX_DIRECTORY_ROUTE_BYTES;
+    let passed =
+        accepted > 0 && publisher_bounded && bytes_bounded && honest_accepted;
+    Ok(ScenarioResult {
+        id: "route_flood".into(),
+        title: "A publisher that floods the directory".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the publisher tried to fill the directory, the registry kept {flood_routes} routes at {bytes} bytes and another publisher was not locked out"
+            )
+        } else {
+            format!(
+                "accepted: {accepted}, routes of the flood publisher: {flood_routes}, bytes: {bytes}, other publisher accepted: {honest_accepted}"
+            )
+        },
+        metrics: serde_json::json!({
+            "routes_accepted_before_the_limit": accepted,
+            "routes_in_the_registry": routes,
+            "routes_of_the_flood_publisher": flood_routes,
+            "bytes_in_the_registry": bytes,
+            "routes_per_publisher_limit": crate::node::MAX_ROUTES_PER_PUBLISHER,
+            "byte_limit": crate::node::MAX_DIRECTORY_ROUTE_BYTES,
+            "other_publisher_still_accepted": honest_accepted,
+        }),
+    })
+}
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
@@ -701,6 +784,7 @@ pub fn run_self_test() -> SelfTestReport {
         scenario_liveness_leak,
         scenario_padding_frames,
         scenario_descriptor_substitution,
+        scenario_route_flood,
     ] {
         let result = match scenario() {
             Ok(result) => result,
@@ -720,7 +804,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    5
+    6
 }
 
 /// Guard against unused imports in release builds.

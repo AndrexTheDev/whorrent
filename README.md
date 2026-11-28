@@ -107,6 +107,11 @@ interface and is never used silently.
   of its own content and can therefore encrypt whatever it likes — is
   rejected, and a chunk that the accepted descriptor does not describe is
   never written to the disk.
+* The **directory is bounded**.  Anybody who can seal a blob may deposit a
+  route, so the registry limits the number of routes, the number of routes
+  of a single publisher and the number of bytes it keeps.  Without these
+  limits one publisher could fill the directory and lock every other
+  publisher out of it.
 
 ### Layer 3 — plausible deniability storage
 
@@ -160,7 +165,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the five adversarial scenarios
+# the six adversarial scenarios
 cargo run -p whorrent-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -222,7 +227,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
 | `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
-| `whorrent-node selftest` | the five adversarial scenarios hold |
+| `whorrent-node selftest` | the six adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
@@ -230,7 +235,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 
 ### The adversarial self test
 
-`whorrent-node selftest` runs five deterministic scenarios inside the
+`whorrent-node selftest` runs six deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -240,6 +245,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 | `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor is rejected as well |
+| `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
 
 ---
 
@@ -286,6 +292,14 @@ These are not footnotes, they are the most important part of this document.
 9. **The blinded store protects the metadata, not the running memory.**  A
    process dump of the running client contains the cleartext of the current
    transfer.
+10. **The directory can be spammed.**  A route is accepted from every
+   publisher that can seal it, so an attacker may fill the registry with
+   useless routes.  The registry is bounded (number of routes, number of
+   routes per publisher, number of bytes), so the damage is bounded and the
+   memory of the directory stays finite — but a determined attacker with
+   many identities can still push legitimate routes out.  A directory that
+   authenticates its publishers (a rendezvous point with an identity
+   infrastructure) would not have this problem; that is not implemented.
 
 ---
 
