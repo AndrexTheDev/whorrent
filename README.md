@@ -101,6 +101,12 @@ interface and is never used silently.
   address of the sender to the receiver.
 * The two halves are disjoint, the reply path never reuses a forward hop: a
   node that appears on both sides would learn both endpoints.
+* The **descriptor is bound to the content id** that was asked for.  The
+  content id is the hash of the chunk list of the descriptor, so a provider
+  that seals the descriptor of a *different* content — it knows the secret
+  of its own content and can therefore encrypt whatever it likes — is
+  rejected, and a chunk that the accepted descriptor does not describe is
+  never written to the disk.
 
 ### Layer 3 — plausible deniability storage
 
@@ -154,7 +160,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the four adversarial scenarios
+# the five adversarial scenarios
 cargo run -p whorrent-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -216,7 +222,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
 | `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
-| `whorrent-node selftest` | the four adversarial scenarios hold |
+| `whorrent-node selftest` | the five adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
@@ -224,7 +230,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 
 ### The adversarial self test
 
-`whorrent-node selftest` runs four deterministic scenarios inside the
+`whorrent-node selftest` runs five deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -233,6 +239,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `disk_forensics` | a transfer ends in a crash with a torn write | no file of the store contains a plaintext chunk or a readable name, the torn write is detected |
 | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
+| `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor is rejected as well |
 
 ---
 

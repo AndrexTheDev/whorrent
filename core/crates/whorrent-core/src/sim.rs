@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The four scenarios below are the
+//! inside the deterministic simulator.  The five scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -11,6 +11,7 @@
 //! | `disk_forensics` | transfers that end in a crash and a torn write | no file of the store contains a plaintext name or chunk |
 //! | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a private route hop directly |
 //! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
+//! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,8 @@ struct TestOverlay {
     stop: Arc<AtomicBool>,
     private_hops: usize,
     descriptor_id: [u8; 16],
+    content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    secret: [u8; crate::torrent::SECRET_LEN],
 }
 
 impl TestOverlay {
@@ -133,6 +136,8 @@ impl TestOverlay {
             stop,
             private_hops: config.private_hops,
             descriptor_id,
+            content_id: descriptor.info_hash,
+            secret,
         })
     }
 
@@ -196,11 +201,29 @@ impl TestOverlay {
                 if descriptor.chunk_count() == 0 {
                     return Err(Error::Protocol("the descriptor is empty".into()));
                 }
+                // The descriptor has to belong to the content that was
+                // asked for, a provider must not be able to substitute
+                // another content.
+                descriptor.verify_content_id(&self.content_id)?;
                 Ok(blob)
             }
             Message::Error { message, .. } => Err(Error::Protocol(message)),
             _ => Err(Error::Protocol("unexpected response".into())),
         }
+    }
+
+    /// Make the provider serve a different descriptor.
+    ///
+    /// The provider keeps the secret of the content that was asked for, so
+    /// the substituted descriptor is delivered in a blob that decrypts
+    /// without an error.  Only the binding between the descriptor and the
+    /// content id can detect the swap.
+    fn substitute_descriptor(&self, descriptor: TorrentDescriptor) {
+        self.provider.set_handler(Arc::new(QaProvider {
+            descriptor,
+            descriptor_id: self.descriptor_id,
+            secret: self.secret,
+        }));
     }
 }
 
@@ -601,6 +624,74 @@ pub fn scenario_padding_frames() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 5: descriptor substitution by a malicious provider.
+pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([53u8; 32], 8, qa_config(true))?;
+
+    // The honest provider is accepted.  This is the positive control of the
+    // scenario: a client that rejects everything would pass the negative
+    // checks below without ever talking to a provider.
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+    let honest_accepted = overlay
+        .fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()))
+        .is_ok();
+
+    // The provider now serves a *valid* descriptor of a different content.
+    // The blob is sealed with the secret of the requested content, so the
+    // client decrypts it without an error and every structural check
+    // passes: only the binding between the descriptor and the content id
+    // can reject the substitution.
+    let other_payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 241) as u8).collect();
+    let other = TorrentDescriptor::from_bytes(
+        "Whorrent Unrelated Documentary",
+        &other_payload,
+        16 * 1024,
+    );
+    overlay.substitute_descriptor(other.clone());
+    let substitution =
+        overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()));
+    let substitution_rejected = substitution.is_err();
+    let substitution_reason = substitution
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+
+    // A descriptor that does not match its own content id is rejected as
+    // well: the chunk list was swapped behind the back of the hash.
+    let mut forged = other.clone();
+    forged.chunks[0].hash = crate::crypto::sha3_512(b"a different chunk");
+    overlay.substitute_descriptor(forged);
+    let forgery =
+        overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()));
+    let forgery_rejected = forgery.is_err();
+    let forgery_reason = forgery.err().map(|error| error.to_string()).unwrap_or_default();
+
+    let passed = honest_accepted && substitution_rejected && forgery_rejected;
+    Ok(ScenarioResult {
+        id: "descriptor_substitution".into(),
+        title: "Descriptor substitution by a malicious provider".into(),
+        passed,
+        summary: if passed {
+            "the honest descriptor was accepted, the descriptor of another content and a forged descriptor were both rejected".to_string()
+        } else {
+            format!(
+                "honest descriptor accepted: {honest_accepted}, substituted descriptor rejected: {substitution_rejected}, forged descriptor rejected: {forgery_rejected}"
+            )
+        },
+        metrics: serde_json::json!({
+            "honest_descriptor_accepted": honest_accepted,
+            "substituted_descriptor_rejected": substitution_rejected,
+            "substitution_error": substitution_reason,
+            "forged_descriptor_rejected": forgery_rejected,
+            "forgery_error": forgery_reason,
+            "requested_content_id": hex::encode(overlay.content_id),
+            "substituted_content_id": hex::encode(other.info_hash),
+        }),
+    })
+}
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
@@ -609,6 +700,7 @@ pub fn run_self_test() -> SelfTestReport {
         scenario_disk_forensics,
         scenario_liveness_leak,
         scenario_padding_frames,
+        scenario_descriptor_substitution,
     ] {
         let result = match scenario() {
             Ok(result) => result,
@@ -628,7 +720,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    4
+    5
 }
 
 /// Guard against unused imports in release builds.

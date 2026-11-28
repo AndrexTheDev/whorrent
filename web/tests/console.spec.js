@@ -111,14 +111,15 @@ test.describe('Whorrent core in the browser', () => {
         await page.locator('#audit-button').click();
 
         const scenarios = page.locator('#audit-results .scenario');
-        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(4);
-        for (let index = 0; index < 4; index += 1) {
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(5);
+        for (let index = 0; index < 5; index += 1) {
             await expect(scenarios.nth(index)).toContainText('PASS');
         }
         await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
         await expect(scenarios.nth(1)).toContainText('Disk forensics audit');
         await expect(scenarios.nth(2)).toContainText('Liveness ping leak');
         await expect(scenarios.nth(3)).toContainText('Padding and frame inspection');
+        await expect(scenarios.nth(4)).toContainText('Descriptor substitution by a malicious provider');
     });
 
     test('the privacy level can be changed at runtime', async ({ page }) => {

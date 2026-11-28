@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! whorrent-node demo                 run the full loopback demonstration
-//! whorrent-node selftest             run the four adversarial QA scenarios
+//! whorrent-node selftest             run the five adversarial QA scenarios
 //! whorrent-node search <query>       query a split PIR index (two shards)
 //! whorrent-node index --port 9000    run an index shard
 //! whorrent-node info                 print version information

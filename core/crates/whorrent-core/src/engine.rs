@@ -270,7 +270,7 @@ pub struct Engine {
     /// The blinded store.
     pub store: Arc<BlindedStore>,
     /// Content served by this node.
-    provider: Mutex<Option<ProviderContent>>,
+    provider: Arc<Mutex<Option<ProviderContent>>>,
     /// Known torrents.
     torrents: Mutex<Vec<TorrentEntry>>,
     /// Cache of search results (content id -> slot).
@@ -416,18 +416,20 @@ impl Engine {
             node: client.clone(),
             discovery,
             store,
-            provider: Mutex::new(None),
+            provider: Arc::new(Mutex::new(None)),
             torrents: Mutex::new(Vec::new()),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
             stop,
         });
 
-        // The seeder serves the demo catalogue.
+        // The seeder serves the demo catalogue.  The handler shares the
+        // content with the engine, so there is only one state: a change of
+        // the served descriptor is seen by both the seeder and the client.
         if let Some(content) = catalogue {
-            *engine.provider.lock().expect("provider poisoned") = Some(content.clone());
+            *engine.provider.lock().expect("provider poisoned") = Some(content);
             provider.set_handler(Arc::new(SeederHandler {
-                content: Mutex::new(Some(content)),
+                content: engine.provider.clone(),
             }));
         }
 
@@ -1041,8 +1043,11 @@ fn build_demo_catalogue(
 }
 
 /// Handler that answers chunk and descriptor requests of the seeder.
+///
+/// The content is shared with the engine, so the seeder always serves what
+/// the engine knows about the content.
 struct SeederHandler {
-    content: Mutex<Option<ProviderContent>>,
+    content: Arc<Mutex<Option<ProviderContent>>>,
 }
 
 impl RequestHandler for SeederHandler {
@@ -1193,6 +1198,65 @@ mod tests {
         assert_eq!(resumed.state, TorrentStateKind::Downloading);
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_provider_cannot_substitute_the_descriptor_of_another_content() {
+        // A provider knows the secret of its content and can therefore seal
+        // the descriptor of a *different* content.  The client has to bind
+        // the descriptor to the content id it asked for, otherwise it would
+        // store the chunks of the wrong content under the name of the
+        // content it wanted.
+        let engine = Engine::new(temp_config("substitute")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        // The provider swaps the descriptor behind the back of the client.
+        // The blob is sealed with the secret of the magnet, so it decrypts
+        // without an error and every structural check passes.
+        {
+            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let content = provider.as_mut().expect("the engine serves a content");
+            content.descriptor = TorrentDescriptor::from_bytes(
+                "an unrelated documentary",
+                b"a completely different payload",
+                4096,
+            );
+        }
+
+        // The descriptor is dropped, so the next attempt fetches it again.
+        {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.descriptor = None;
+            entry.status.state = TorrentStateKind::Paused;
+        }
+
+        let error = engine
+            .resume(&status.id)
+            .expect_err("the substituted descriptor has to be rejected");
+        assert!(
+            error.to_string().contains("another content"),
+            "unexpected error: {error}"
+        );
+        // The failure stays visible and the transfer can be retried.
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the torrent stays in the list");
+        assert!(
+            listed[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("another content"),
+            "the reason of the failure has to be visible: {:?}",
+            listed[0].error
+        );
         engine.shutdown();
     }
 
