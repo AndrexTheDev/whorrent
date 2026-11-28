@@ -230,6 +230,10 @@ class WhorrentRepository(context: Context) {
         if (root == null || !root.optBoolean("ok", false)) {
             _lastError.value = root?.optString("message")
                 ?: "the blinded data of the torrent could not be removed"
+        } else {
+            // The blinded data is gone, an old reason must not stay on the
+            // screen.
+            _lastError.value = null
         }
         refresh()
     }
