@@ -261,9 +261,10 @@ These are not footnotes, they are the most important part of this document.
 5. **The receiver of a route is not hidden.**  The private route is sealed to
    the publisher and the directory, but the directory has to open it to hand
    it out to a sender, and the exit of the route *is* the receiver, with its
-   address and its public key.  The directory and every sender therefore
-   learn whom they are talking to.  Hiding the receiver would need a
-   rendezvous point instead of the exit of the route, that is not
+   address and its public key.  The slot of the index names the provider as
+   well.  The directory and the index therefore know whom they serve, and
+   every sender knows whom it downloads from.  Hiding the receiver would
+   need a rendezvous point instead of the exit of the route, that is not
    implemented.
 6. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
