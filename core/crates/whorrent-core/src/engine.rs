@@ -272,6 +272,8 @@ pub struct OverlayStats {
     pub packets: u64,
     /// Number of bytes that the overlay put on the wire.
     pub bytes: u64,
+    /// Number of onion layers that the overlay created.
+    pub layers: u64,
     /// Number of packets that the overlay relayed.
     pub relayed: u64,
 }
@@ -737,6 +739,7 @@ impl Engine {
             stats.messages += node_stats.messages_sent;
             stats.packets += node_stats.packets_sent;
             stats.bytes += node_stats.bytes_sent;
+            stats.layers += node_stats.onion_layers;
             stats.relayed += node_stats.packets_relayed;
         }
         stats
@@ -2109,6 +2112,13 @@ mod tests {
         assert!(
             traffic.messages > 0,
             "the transfer has to produce messages"
+        );
+        // Every packet carries one onion layer per hop of its route, and a
+        // route is bounded.
+        assert!(
+            traffic.layers <= traffic.packets * crate::node::MAX_REPLY_PATH as u64,
+            "a packet carries more onion layers than a route has hops: {:?}",
+            traffic
         );
         // The answer of the content travels twice - over the private route
         // and over the reply path - so the overhead is above two.  It has

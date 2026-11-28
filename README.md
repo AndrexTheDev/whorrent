@@ -409,8 +409,9 @@ simulator of the engine — no socket is opened, so the numbers describe the
 protocol and not the machine:
 
 The output names the size of the content, the number of messages, the number
-of packets, the number of relayed packets, the number of bytes on the wire
-and the ratio between the bytes on the wire and the size of the content.
+of packets, the number of relayed packets, the number of onion layers, the
+number of bytes on the wire, the ratio between the bytes on the wire and the
+size of the content, and the wall clock of the transfer.
 
 The overhead is above two because the answer of a batch travels twice: once
 over the private route and once over the reply path.  Everything above that

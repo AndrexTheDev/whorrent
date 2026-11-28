@@ -155,17 +155,22 @@ fn bench() -> Result<(), String> {
         .add_torrent(&hit.magnet_uri)
         .map_err(|error| error.to_string())?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(120);
     let mut completed = 0u64;
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    loop {
         if let Some(current) = engine.list_torrents().first() {
             completed = current.completed;
             if current.state == whorrent_core::engine::TorrentStateKind::Seeding {
                 break;
             }
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let elapsed = started.elapsed();
 
     let traffic = engine.overlay_stats();
     engine.shutdown();
@@ -183,8 +188,10 @@ fn bench() -> Result<(), String> {
     println!("  messages sent     : {}", traffic.messages);
     println!("  packets sent      : {}", traffic.packets);
     println!("  packets relayed   : {}", traffic.relayed);
+    println!("  onion layers      : {}", traffic.layers);
     println!("  bytes on the wire : {}", traffic.bytes);
     println!("  wire overhead     : {overhead:.3} of the payload");
+    println!("  wall clock        : {:.3} s", elapsed.as_secs_f64());
     if completed < status.chunk_count {
         return Err("the transfer did not finish".into());
     }

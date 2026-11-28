@@ -358,6 +358,11 @@ pub struct NodeStats {
     pub messages_sent: u64,
     /// Bytes that this node put on the wire.
     pub bytes_sent: u64,
+    /// Onion layers that this node created.
+    ///
+    /// Every hop of a route adds one layer, so the number of the layers is
+    /// the number of the copies that the payload of a message costs.
+    pub onion_layers: u64,
     /// Packets received by this node.
     pub packets_received: u64,
     /// Packets that were relayed for other nodes.
@@ -1004,6 +1009,7 @@ impl Node {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
                 stats.bytes_sent += onion.len() as u64;
+                stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
@@ -1385,6 +1391,7 @@ impl Node {
                 let mut stats = self.stats.lock().expect("stats poisoned");
                 stats.packets_sent += 1;
                 stats.bytes_sent += onion.len() as u64;
+                stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded.len());
             }
             self.net.send(&hops[0].addr, &onion);
