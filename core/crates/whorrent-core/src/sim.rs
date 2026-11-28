@@ -227,9 +227,11 @@ impl TestOverlay {
                 if descriptor.chunk_count() == 0 {
                     return Err(Error::Protocol("the descriptor is empty".into()));
                 }
-                // The descriptor has to belong to the content that was
-                // asked for, a provider must not be able to substitute
-                // another content.
+                // The plan of the descriptor has to fit together and the
+                // descriptor has to belong to the content that was asked
+                // for: a provider must not be able to substitute another
+                // content or to change the plan of this one.
+                descriptor.validate()?;
                 descriptor.verify_content_id(&self.content_id)?;
                 Ok(blob)
             }
@@ -751,16 +753,30 @@ pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
     let forgery_rejected = forgery.is_err();
     let forgery_reason = forgery.err().map(|error| error.to_string()).unwrap_or_default();
 
-    let passed = honest_accepted && substitution_rejected && forgery_rejected;
+    // A descriptor whose chunk lengths were changed is rejected as well: the
+    // content id binds the whole plan of the content, not only its hashes.
+    // A provider that could change the lengths would hand out a file that
+    // does not match the content id.
+    let mut resized = other.clone();
+    resized.chunks[0].len = 1;
+    overlay.substitute_descriptor(resized);
+    let resize = overlay.fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private.clone()));
+    let resize_rejected = resize.is_err();
+    let resize_reason = resize.err().map(|error| error.to_string()).unwrap_or_default();
+
+    let passed = honest_accepted
+        && substitution_rejected
+        && forgery_rejected
+        && resize_rejected;
     Ok(ScenarioResult {
         id: "descriptor_substitution".into(),
         title: "Descriptor substitution by a malicious provider".into(),
         passed,
         summary: if passed {
-            "the honest descriptor was accepted, the descriptor of another content and a forged descriptor were both rejected".to_string()
+            "the honest descriptor was accepted, the descriptor of another content, a forged descriptor and a descriptor with changed chunk lengths were all rejected".to_string()
         } else {
             format!(
-                "honest descriptor accepted: {honest_accepted}, substituted descriptor rejected: {substitution_rejected}, forged descriptor rejected: {forgery_rejected}"
+                "honest descriptor accepted: {honest_accepted}, substituted descriptor rejected: {substitution_rejected}, forged descriptor rejected: {forgery_rejected}, resized descriptor rejected: {resize_rejected}"
             )
         },
         metrics: serde_json::json!({
@@ -769,6 +785,8 @@ pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
             "substitution_error": substitution_reason,
             "forged_descriptor_rejected": forgery_rejected,
             "forgery_error": forgery_reason,
+            "resized_descriptor_rejected": resize_rejected,
+            "resize_error": resize_reason,
             "requested_content_id": hex::encode(overlay.content_id),
             "substituted_content_id": hex::encode(other.info_hash),
         }),

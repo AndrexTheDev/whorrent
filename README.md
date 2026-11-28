@@ -102,11 +102,16 @@ interface and is never used silently.
 * The two halves are disjoint, the reply path never reuses a forward hop: a
   node that appears on both sides would learn both endpoints.
 * The **descriptor is bound to the content id** that was asked for.  The
-  content id is the hash of the chunk list of the descriptor, so a provider
-  that seals the descriptor of a *different* content — it knows the secret
-  of its own content and can therefore encrypt whatever it likes — is
-  rejected, and a chunk that the accepted descriptor does not describe is
-  never written to the disk.
+  content id is the hash of the whole chunk plan of the descriptor — the
+  index and the length of every chunk, its hash, the size of the content
+  and its name — so a provider that seals the descriptor of a *different*
+  content — it knows the secret of its own content and can therefore
+  encrypt whatever it likes — is rejected, and a chunk that the accepted
+  descriptor does not describe is never written to the disk.  Because the
+  plan is part of the content id, a provider cannot change the length of a
+  chunk either: the exported file always matches the content id that was
+  asked for.  A descriptor whose plan does not fit together is refused
+  with a reason the user can see.
 * The **directory is bounded**.  Anybody who can seal a blob may deposit a
   route, so the registry limits the number of routes, the number of routes
   of a single publisher and the number of bytes it keeps.  Without these
@@ -262,7 +267,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `disk_forensics` | a transfer ends in a crash with a torn write | no file of the store contains a plaintext chunk or a readable name, the torn write is detected |
 | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
-| `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor is rejected as well |
+| `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor and a descriptor with changed chunk lengths are rejected as well |
 | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
@@ -358,6 +363,7 @@ These are not footnotes, they are the most important part of this document.
 | The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
 | Only the holder of the magnet secret can download the content | every chunk request carries a proof of the knowledge of the secret | a *discoverable* content hands out its secret, so it is public to everybody who reaches the provider |
+| A provider cannot change the plan of a content | the content id is the hash of the whole chunk plan (index, length and hash of every chunk) | the provider still decides *whether* it serves the content at all |
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |

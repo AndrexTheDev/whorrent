@@ -8,6 +8,8 @@
 //!   and a 20 byte secret that unlocks the encrypted descriptor,
 //! * the *descriptor* carries the name, the size and the SHA3-512 hash of
 //!   every chunk,
+//! * the content id is the hash of the **whole chunk plan**, so a provider
+//!   cannot change the plan of a content without invalidating it,
 //! * the descriptor is only ever transferred inside the encrypted tunnel and
 //!   is stored XOR blinded on disk.
 
@@ -33,9 +35,12 @@ pub const MAGNET_LENGTH_DIGITS: usize = 4;
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 /// Version of the descriptor format.
 ///
-/// Version 2 carries the SHA3-512 digests, version 1 carried the SHA3-256
-/// ones and is not compatible with it.
-pub const DESCRIPTOR_VERSION: u32 = 2;
+/// Version 3 binds the whole chunk plan — the index and the length of every
+/// chunk — into the content id.  Version 2 carried the SHA3-512 digests but
+/// hashed only the digests into the content id, so a provider could change
+/// the lengths of the chunks without invalidating the content id.  Version 1
+/// carried the SHA3-256 digests and is not compatible with it.
+pub const DESCRIPTOR_VERSION: u32 = 3;
 
 /// The scheme token of a magnet link, including the length of its body.
 pub fn magnet_scheme() -> String {
@@ -359,9 +364,9 @@ impl TorrentDescriptor {
 
     /// Check that the descriptor belongs to the content with the given id.
     ///
-    /// The content id is the hash of the chunk list, so a descriptor that
-    /// does not match it does not describe the content that was asked for.
-    /// A provider knows the secret of its content and could seal the
+    /// The content id is the hash of the whole chunk plan, so a descriptor
+    /// that does not match it does not describe the content that was asked
+    /// for.  A provider knows the secret of its content and could seal the
     /// descriptor of another content: without this check the client would
     /// store the chunks of the wrong content under the name of the content
     /// it wanted.
@@ -379,14 +384,68 @@ impl TorrentDescriptor {
         Ok(())
     }
 
-    /// Compute the content id from the chunk hashes.
+    /// Compute the content id from the chunk plan.
+    ///
+    /// The content id is the commitment of the client to the whole plan of
+    /// the content: the index and the length of every chunk together with
+    /// its hash, the size of the content and its name.  A provider that
+    /// serves a descriptor therefore cannot change any part of the plan
+    /// without invalidating the content id of the magnet link.
     pub fn compute_info_hash(&self) -> [u8; CONTENT_ID_LEN] {
-        let mut material = Vec::with_capacity(self.chunks.len() * CONTENT_ID_LEN);
+        // The capacity is not reserved: the number of chunks comes from the
+        // network, a reservation would be an allocation the peer could ask
+        // for.
+        let mut material: Vec<u8> = Vec::new();
         for chunk in &self.chunks {
+            material.extend_from_slice(&chunk.index.to_be_bytes());
+            material.extend_from_slice(&chunk.len.to_be_bytes());
             material.extend_from_slice(&chunk.hash);
         }
-        material.extend_from_slice(&self.name.as_bytes());
+        material.extend_from_slice(&self.chunk_size.to_be_bytes());
+        material.extend_from_slice(&self.size.to_be_bytes());
+        material.extend_from_slice(self.name.as_bytes());
         sha3_512(&material)
+    }
+
+    /// Check that the descriptor describes a content at all.
+    ///
+    /// The descriptor comes from the provider, so every field of it is under
+    /// the control of a remote peer.  A descriptor whose plan does not fit
+    /// together — a size that does not match the chunk list, chunk indices
+    /// that skip a chunk, a chunk that does not fit into the chunk size — is
+    /// refused here, before the client acts on it.
+    pub fn validate(&self) -> Result<()> {
+        if self.chunk_size == 0 {
+            return Err(Error::Protocol("the descriptor has no chunk size".into()));
+        }
+        let mut total: u64 = 0;
+        for (position, chunk) in self.chunks.iter().enumerate() {
+            // The indices have to be consecutive: the client asks for the
+            // chunks by their position in the plan.
+            if chunk.index != position as u64 {
+                return Err(Error::Protocol(
+                    "the chunk indices of the descriptor are not consecutive".into(),
+                ));
+            }
+            if chunk.len == 0 || chunk.len > self.chunk_size {
+                return Err(Error::Protocol(
+                    "a chunk of the descriptor does not fit into the chunk size".into(),
+                ));
+            }
+            // Every chunk but the last one is a full chunk.
+            if position + 1 < self.chunks.len() && chunk.len != self.chunk_size {
+                return Err(Error::Protocol(
+                    "a chunk of the descriptor is shorter than the chunk size".into(),
+                ));
+            }
+            total = total.saturating_add(chunk.len as u64);
+        }
+        if total != self.size {
+            return Err(Error::Protocol(
+                "the size of the descriptor does not match its chunk list".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Split a payload into chunk descriptors.
@@ -537,6 +596,67 @@ mod tests {
             0,
             &proof
         ));
+    }
+
+    #[test]
+    fn the_content_id_binds_the_whole_chunk_plan() {
+        // The content id is the commitment of the client to the plan of the
+        // content.  A provider that changes the length of a chunk, the size
+        // of the content or the name would produce a file that does not
+        // match the content id, so the client has to notice the change.
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+
+        // The length of a chunk belongs to the plan.
+        let mut resized = descriptor.clone();
+        resized.chunks[0].len = 1;
+        assert_ne!(resized.compute_info_hash(), descriptor.info_hash);
+        assert!(resized.verify_content_id(&descriptor.info_hash).is_err());
+
+        // The size of the content belongs to the plan.
+        let mut inflated = descriptor.clone();
+        inflated.size = u64::MAX;
+        assert_ne!(inflated.compute_info_hash(), descriptor.info_hash);
+        assert!(inflated.verify_content_id(&descriptor.info_hash).is_err());
+
+        // And so does the name.
+        let mut renamed = descriptor.clone();
+        renamed.name = "another name".into();
+        assert_ne!(renamed.compute_info_hash(), descriptor.info_hash);
+        assert!(renamed.verify_content_id(&descriptor.info_hash).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_that_does_not_fit_together_is_refused() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        // The honest descriptor fits together.
+        assert!(descriptor.validate().is_ok());
+
+        // A size that does not match the chunk list.
+        let mut wrong_size = descriptor.clone();
+        wrong_size.size = 4096;
+        assert!(wrong_size.validate().is_err());
+
+        // Chunk indices that skip a chunk.
+        let mut skipped = descriptor.clone();
+        skipped.chunks[1].index = 7;
+        assert!(skipped.validate().is_err());
+
+        // A chunk that is larger than the chunk size.
+        let mut oversized = descriptor.clone();
+        oversized.chunks[0].len = 4096;
+        assert!(oversized.validate().is_err());
+
+        // A chunk without a length.
+        let mut empty = descriptor.clone();
+        empty.chunks[0].len = 0;
+        assert!(empty.validate().is_err());
+
+        // A content without a chunk size.
+        let mut unsized = descriptor.clone();
+        unsized.chunk_size = 0;
+        assert!(unsized.validate().is_err());
     }
 
     #[test]
