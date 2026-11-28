@@ -39,6 +39,14 @@ pub const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_PENDING_MESSAGES: usize = 16;
 /// Largest number of bytes that the reassembly buffers may occupy.
 pub const MAX_REASSEMBLY_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of layers an onion may have.
+///
+/// An onion carries one encrypted layer per hop and every layer copies the
+/// whole inner onion, so the cost of the construction grows quadratically
+/// with the number of hops.  A route of this network has a handful of hops
+/// at most, so a deeper onion is not a route but an attempt to burn the
+/// cpu of the node that has to build or to relay it.
+pub const MAX_ONION_HOPS: usize = 16;
 /// Default padded frame size (10 KiB, comfortably below the 32 KiB payload
 /// limit of the underlying app-call channel).
 pub const DEFAULT_FRAME_SIZE: usize = 10 * 1024;
@@ -286,6 +294,13 @@ pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
     if hops.is_empty() {
         return Err(Error::InvalidArgument("an onion needs at least one hop".into()));
     }
+    if hops.len() > MAX_ONION_HOPS {
+        return Err(Error::InvalidArgument(format!(
+            "an onion has {} layers, at most {} are allowed",
+            hops.len(),
+            MAX_ONION_HOPS
+        )));
+    }
     let mut current = payload.to_vec();
     for index in (0..hops.len()).rev() {
         let hop = &hops[index];
@@ -304,6 +319,15 @@ pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
         } else {
             (hop.addr.clone(), hop.node_id)
         };
+        // The address of the next hop travels inside the header of the
+        // onion, and the header has a constant size.  An address that does
+        // not fit would be cut off silently and the onion would be sent to
+        // the wrong host, so it is refused here.
+        if next_addr.host.len() > ONION_HOST_LEN {
+            return Err(Error::InvalidArgument(
+                "the address of the next hop does not fit into the onion header".into(),
+            ));
+        }
         let mut salt = [0u8; 16];
         fill_random(&mut salt)?;
         let header = OnionHeader {
@@ -336,7 +360,12 @@ pub fn unwrap_onion(secret: &[u8; 32], node_id: NodeId, layer: &[u8]) -> Result<
         return Err(Error::Protocol("onion layer truncated".into()));
     }
     let cipher_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-    if rest.len() < 4 + cipher_len {
+    // The length comes from the network, so it may claim more than the
+    // layer holds.  The comparison is written without an addition: on a 32
+    // bit target (the browser build) `4 + cipher_len` would wrap around
+    // and the slice below would panic.
+    let available = rest.len() - 4;
+    if cipher_len > available {
         return Err(Error::Protocol("onion ciphertext truncated".into()));
     }
     let ciphertext = &rest[4..4 + cipher_len];
@@ -771,6 +800,69 @@ mod tests {
         let last = wrapped.len() - 1;
         wrapped[last] ^= 0xff;
         assert!(unwrap_onion(&secret_a, hop_a.node_id, &wrapped).is_err());
+    }
+
+    #[test]
+    fn an_onion_with_too_many_layers_is_refused() {
+        // Every layer copies the whole onion, so the cost of the onion
+        // grows quadratically with the number of hops.  A route of this
+        // network has a handful of hops, a deeper onion is an attempt to
+        // burn the cpu of the node that has to build it.
+        let hops: Vec<RouteHop> = (0..(MAX_ONION_HOPS + 1))
+            .map(|index| {
+                let mut public = [0u8; 32];
+                public[0] = index as u8;
+                let info = NodeInfo {
+                    node_id: NodeId::from_public_key(&public),
+                    public_key: public,
+                    addr: NodeAddr::new("127.0.0.1", 1234),
+                };
+                RouteHop::from(&info)
+            })
+            .collect();
+        let error = wrap_onion(&hops, b"payload")
+            .expect_err("an onion with too many layers is refused");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+        // The bound itself is still allowed.
+        wrap_onion(&hops[..MAX_ONION_HOPS], b"payload")
+            .expect("an onion inside the bounds is built");
+    }
+
+    #[test]
+    fn an_onion_with_a_truncated_ciphertext_is_refused() {
+        // The length of the ciphertext comes from the network.  It may not
+        // be added to the length of the layer: on a 32 bit target the sum
+        // would wrap around and the slice below would panic.
+        let (hop_a, secret_a) = hop([31u8; 32]);
+        let mut wrapped = wrap_onion(&[hop_a.clone()], b"payload").unwrap();
+        let header = 4 + ONION_HEADER_LEN;
+        // The four bytes that carry the length of the ciphertext.
+        wrapped[header..header + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(unwrap_onion(&secret_a, hop_a.node_id, &wrapped).is_err());
+        // The same with a length that is only slightly too large.
+        let too_large = (wrapped.len() - header - 4 + 1) as u32;
+        wrapped[header..header + 4].copy_from_slice(&too_large.to_le_bytes());
+        assert!(unwrap_onion(&secret_a, hop_a.node_id, &wrapped).is_err());
+    }
+
+    #[test]
+    fn an_onion_with_an_address_that_does_not_fit_is_refused() {
+        // The address of the next hop travels in the header of the onion
+        // and the header has a constant size.  An address that is too long
+        // would be cut off silently and the onion would end up at the
+        // wrong host.
+        let (hop_a, _) = hop([32u8; 32]);
+        let mut hop_b = hop_a.clone();
+        hop_b.addr = NodeAddr::new("a".repeat(ONION_HOST_LEN + 1), 1234);
+        let error = wrap_onion(&[hop_a, hop_b], b"payload")
+            .expect_err("the address does not fit into the header");
+        assert!(
+            error.to_string().contains("onion header"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

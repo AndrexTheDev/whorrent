@@ -120,6 +120,13 @@ interface and is never used silently.
   never shared with it, unless the provider chooses to hand out the
   secret of a *discoverable* content — which is what the demo catalogue
   does, so that a blind search is able to download it.
+* The **reply path is bounded**.  The reply path is chosen by the sender,
+  but it reaches the receiver through the network, so every peer decides
+  how long it is.  The answer is wrapped into one onion layer per hop and
+  every layer copies the whole onion, so a reply path of thousands of hops
+  would keep the receiver busy for minutes.  A reply path of more than
+  16 hops is therefore malformed and is dropped before any work is done;
+  the same bound applies to every onion of the transport.
 
 ### Layer 3 — plausible deniability storage
 
@@ -173,7 +180,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the seven adversarial scenarios
+# the eight adversarial scenarios
 cargo run -p whorrent-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -235,7 +242,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
 | `cargo clippy --workspace --all-targets` | the linter is clean (advisory step) |
-| `whorrent-node selftest` | the seven adversarial scenarios hold |
+| `whorrent-node selftest` | the eight adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
@@ -243,7 +250,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 
 ### The adversarial self test
 
-`whorrent-node selftest` runs seven deterministic scenarios inside the
+`whorrent-node selftest` runs eight deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -255,6 +262,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor is rejected as well |
 | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
+| `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 
 ---
 
@@ -310,14 +318,31 @@ These are not footnotes, they are the most important part of this document.
    authenticates its publishers (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented.
 11. **A discoverable content is public to everybody who can reach the
-   provider.**  A provider may hand out the secret of a content together
-   with the descriptor, so that a client which found the content with a
-   blind search is able to download it — that is the default of the demo
-   catalogue.  The directory and the index know the route id of every
-   content and can therefore reach the provider, so they can download a
-   discoverable content as well.  A content whose provider keeps its
-   secret (`discoverable: false`) is not exposed that way: only a holder
-   of the magnet link may ask for its chunks.
+    provider.**  A provider may hand out the secret of a content together
+    with the descriptor, so that a client which found the content with a
+    blind search is able to download it — that is the default of the demo
+    catalogue.  The directory and the index know the route id of every
+    content and can therefore reach the provider, so they can download a
+    discoverable content as well.  A content whose provider keeps its
+    secret (`discoverable: false`) is not exposed that way: only a holder
+    of the magnet link may ask for its chunks.
+12. **The receiver of a request sends the first packet of the answer to a
+    host of the choice of the sender.**  The reply path is part of the
+    request, so the peer decides where the answer starts.  The receiver
+    cannot verify that the peer really owns that host, so a request can be
+    used to make the node emit a packet to an arbitrary address.  The
+    number of hops is bounded (at most 16) and a path that is longer is
+    dropped, so the work stays finite — but the first hop of the reply
+    path is not checked against the routing table.
+13. **A relay can be used to send a packet to an arbitrary address.**  The
+    next hop of a layer travels inside the header of the onion, and every
+    node publishes its public key, so anybody can build a layer that makes
+    a relay forward a packet to a host of the choice of the attacker.  The
+    size of such a packet is bounded by the size of a datagram, so there is
+    no amplification — but a node that forwards to addresses it does not
+    know can be used to reach hosts that are not part of the network.  A
+    relay that only forwards to the nodes of its own routing table would
+    remove this, that is not implemented.
 
 ---
 
@@ -333,6 +358,7 @@ These are not footnotes, they are the most important part of this document.
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk nonce | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames | the number of packets still leaks the number of chunks |
+| A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
 
 ---
 

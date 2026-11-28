@@ -111,8 +111,8 @@ test.describe('Whorrent core in the browser', () => {
         await page.locator('#audit-button').click();
 
         const scenarios = page.locator('#audit-results .scenario');
-        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(7);
-        for (let index = 0; index < 7; index += 1) {
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(8);
+        for (let index = 0; index < 8; index += 1) {
             await expect(scenarios.nth(index)).toContainText('PASS');
         }
         await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
@@ -122,6 +122,7 @@ test.describe('Whorrent core in the browser', () => {
         await expect(scenarios.nth(4)).toContainText('Descriptor substitution by a malicious provider');
         await expect(scenarios.nth(5)).toContainText('A publisher that floods the directory');
         await expect(scenarios.nth(6)).toContainText('A peer that knows the route but not the secret');
+        await expect(scenarios.nth(7)).toContainText('A peer that asks for a huge reply path');
     });
 
     test('the privacy level can be changed at runtime', async ({ page }) => {

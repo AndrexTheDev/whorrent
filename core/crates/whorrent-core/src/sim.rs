@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The seven scenarios below are the
+//! inside the deterministic simulator.  The eight scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -14,6 +14,7 @@
 //! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
 //! | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and other publishers are not locked out |
 //! | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
+//! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,10 +26,14 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::Aead;
 use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
-use crate::node::{Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload};
+use crate::node::{
+    Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload, CONTROL_CHANNEL,
+};
 use crate::storage::BlindedStore;
 use crate::torrent::{Magnet, TorrentDescriptor};
-use crate::transport::{LatencyPolicy, NodeId, NodeInfo, PaddingPolicy};
+use crate::transport::{
+    wrap_onion, FrameKind, LatencyPolicy, Mux, NodeAddr, NodeId, NodeInfo, PaddingPolicy,
+};
 
 /// Result of a single adversarial scenario.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -922,6 +927,102 @@ pub fn scenario_chunk_access() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 8: a peer that floods a node with a huge reply path.
+pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([97u8; 32], 8, qa_config(false))?;
+
+    // The client fetches the route of the provider, so that the request
+    // reaches it over a private route.
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+
+    // The peer asks for a reply path of thousands of hops.  The answer
+    // would need one onion layer per hop and every layer copies the whole
+    // onion, so the provider would be busy for minutes and the first hop
+    // of the reply path is a host of the choice of the peer.
+    let flood_hops = 5_000usize;
+    let reply_path: Vec<NodeInfo> = (0..flood_hops)
+        .map(|index| {
+            let mut public = [0u8; 32];
+            public[0] = index as u8;
+            public[1] = (index >> 8) as u8;
+            NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", 4000 + (index % 1000) as u16),
+            }
+        })
+        .collect();
+    let message = Message::Request {
+        session_pub: overlay.client.identity.keys.public(),
+        reply_path,
+        // An id of its own, so that the answer of the provider can never be
+        // mixed up with the answer of a request of the client.
+        request_id: 0xF1_0D_F1_0D,
+        payload: RequestPayload::Descriptor {
+            descriptor_id: overlay.descriptor_id,
+        },
+    };
+    let payload = serde_json::to_vec(&message)?;
+    let mut mux = Mux::new();
+    let frames = mux.encode_frames(CONTROL_CHANNEL, FrameKind::Control, &payload, None)?;
+    let frame_count = frames.len();
+    for frame in &frames {
+        let onion = wrap_onion(&hops, frame)?;
+        overlay.client.net.send(&hops[0].addr, &onion);
+    }
+
+    // The request arrives at the provider, it has to be refused there.
+    let received_before = overlay.provider.stats().packets_received;
+    let sent_before = overlay.provider.stats().packets_sent;
+    for _ in 0..256 {
+        for node in &overlay.nodes {
+            node.poll_once();
+        }
+    }
+    let received = overlay
+        .provider
+        .stats()
+        .packets_received
+        .saturating_sub(received_before);
+    let answered = overlay
+        .provider
+        .stats()
+        .packets_sent
+        .saturating_sub(sent_before);
+
+    // The provider still answers a normal request.
+    let served = overlay
+        .fetch_descriptor(&overlay.client, Some(hops.clone()), Some(private))
+        .is_ok();
+
+    let passed = received > 0 && answered == 0 && served;
+    Ok(ScenarioResult {
+        id: "reply_path_flood".into(),
+        title: "A peer that asks for a huge reply path".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the request with {} reply hops arrived, the provider built no onion for it and still answers a normal request",
+                flood_hops
+            )
+        } else {
+            format!(
+                "packets received: {received}, packets sent: {answered}, still serving: {served}"
+            )
+        },
+        metrics: serde_json::json!({
+            "reply_path_hops": flood_hops,
+            "reply_path_limit": crate::node::MAX_REPLY_PATH,
+            "frames_of_the_flood": frame_count,
+            "packets_received_by_the_provider": received,
+            "packets_sent_by_the_provider": answered,
+            "the_provider_still_answers": served,
+        }),
+    })
+}
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
@@ -933,6 +1034,7 @@ pub fn run_self_test() -> SelfTestReport {
         scenario_descriptor_substitution,
         scenario_route_flood,
         scenario_chunk_access,
+        scenario_reply_path_flood,
     ] {
         let result = match scenario() {
             Ok(result) => result,
@@ -952,7 +1054,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    7
+    8
 }
 
 /// Guard against unused imports in release builds.

@@ -61,6 +61,15 @@ pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
 /// A directory that answers with a huge node list must not be able to
 /// exhaust the memory of the client.
 pub const MAX_ROUTING_TABLE: usize = 512;
+/// Largest number of hops a reply path may have.
+///
+/// The reply path is chosen by the sender, but it reaches the receiver
+/// through the network: every peer decides how long it is.  The answer is
+/// wrapped into one onion layer per hop and every layer copies the whole
+/// onion, so a reply path of thousands of hops would cost thousands of key
+/// agreements and a quadratic amount of copying.  A real reply path has a
+/// handful of relays, so a longer one is malformed and is dropped.
+pub const MAX_REPLY_PATH: usize = 16;
 
 /// A route blob that a publisher deposited in the directory.
 ///
@@ -884,6 +893,19 @@ impl Node {
                 request_id,
                 payload,
             } => {
+                // The reply path is part of the message and therefore chosen
+                // by the peer on the other side.  It is checked before any
+                // work is done: the answer would have to be wrapped into one
+                // onion layer per hop, so an unbounded path is a way to
+                // burn the cpu of this node.  A request with such a path is
+                // malformed and is dropped without an answer.
+                if reply_path.len() > MAX_REPLY_PATH {
+                    return Err(Error::Protocol(format!(
+                        "the reply path has {} hops, at most {} are allowed",
+                        reply_path.len(),
+                        MAX_REPLY_PATH
+                    )));
+                }
                 let shared = self.identity.keys.diffie_hellman(&session_pub)?;
                 let session_key = derive_key(&shared, b"whorrent-session-v1");
                 let response = self.handle_request(&session_key, payload);
@@ -1050,6 +1072,16 @@ impl Node {
     ) -> Result<()> {
         if reply_path.is_empty() {
             return Err(Error::Protocol("reply path is empty".into()));
+        }
+        // The reply path was already checked when the request arrived, the
+        // check is repeated here so that no caller can build an unbounded
+        // onion.
+        if reply_path.len() > MAX_REPLY_PATH {
+            return Err(Error::Protocol(format!(
+                "the reply path has {} hops, at most {} are allowed",
+                reply_path.len(),
+                MAX_REPLY_PATH
+            )));
         }
         let plaintext = serde_json::to_vec(message)?;
         let aead = Aead::new(*session_key);
@@ -1488,5 +1520,86 @@ mod tests {
             });
         }
         assert_eq!(node.routing_table().len(), MAX_ROUTING_TABLE);
+    }
+
+    /// A reply path with a given number of hops.
+    fn reply_path(hops: usize) -> Vec<NodeInfo> {
+        (0..hops)
+            .map(|index| {
+                let mut public = [0u8; 32];
+                public[0] = index as u8;
+                public[1] = (index >> 8) as u8;
+                NodeInfo {
+                    node_id: NodeId::from_public_key(&public),
+                    public_key: public,
+                    addr: NodeAddr::new("127.0.0.1", (3000 + (index % 1000)) as u16),
+                }
+            })
+            .collect()
+    }
+
+    /// A request of a peer with the given reply path.
+    fn request_frame(peer: &Node, reply_path: Vec<NodeInfo>) -> Frame {
+        let message = Message::Request {
+            session_pub: peer.identity.keys.public(),
+            reply_path,
+            request_id: 7,
+            payload: RequestPayload::NodeList,
+        };
+        Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload: serde_json::to_vec(&message).expect("the message is serialisable"),
+        }
+    }
+
+    #[test]
+    fn a_request_with_an_oversized_reply_path_is_dropped() {
+        // The reply path is chosen by the peer on the other side.  The
+        // answer is wrapped into one onion layer per hop and every layer
+        // copies the whole onion, so an unbounded path is a way to burn the
+        // cpu of the node that answers.
+        let network = SimNetwork::new([21u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        node.set_directory(node.identity.info.clone());
+
+        let before = node.stats().packets_sent;
+        let frame = request_frame(&peer, reply_path(MAX_REPLY_PATH + 1));
+        let error = node
+            .handle_frame(&frame)
+            .expect_err("the request is malformed");
+        assert!(
+            error.to_string().contains("reply path"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            node.stats().packets_sent,
+            before,
+            "the node must not answer a request with an oversized reply path"
+        );
+
+        // A reply path that is still inside the bounds is answered as
+        // usual.
+        let frame = request_frame(&peer, reply_path(MAX_REPLY_PATH));
+        node.handle_frame(&frame)
+            .expect("a reply path inside the bounds is answered");
+        assert!(
+            node.stats().packets_sent > before,
+            "the node has to answer a request with a valid reply path"
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_reply_path_is_not_answered() {
+        // An empty reply path cannot carry an answer, so the node must not
+        // build an onion for it.
+        let network = SimNetwork::new([22u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        let before = node.stats().packets_sent;
+        let frame = request_frame(&peer, Vec::new());
+        assert!(node.handle_frame(&frame).is_err());
+        assert_eq!(node.stats().packets_sent, before);
     }
 }

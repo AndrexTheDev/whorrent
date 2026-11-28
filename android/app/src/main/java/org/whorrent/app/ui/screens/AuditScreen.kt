@@ -28,7 +28,7 @@ import org.whorrent.app.ui.WhorrentViewModel
 /**
  * The adversarial audit screen.
  *
- * The seven scenarios are executed inside the deterministic simulator: they do
+ * The eight scenarios are executed inside the deterministic simulator: they do
  * not touch the real network and always produce the same result.
  */
 @Composable
