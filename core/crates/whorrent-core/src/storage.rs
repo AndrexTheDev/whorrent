@@ -361,7 +361,14 @@ impl BlindedStore {
     /// chunk have to be different blocks.  Otherwise they would cancel each
     /// other out and the plaintext would end up on the disk.
     fn pool_block(&self, exclude: Option<&str>) -> Result<FileRef> {
-        let mut names = self.backend.list("pool")?;
+        // The listing returns the names of the files, the extension is
+        // stripped so that the blocks are named like the other files of the
+        // store.
+        let mut names: Vec<String> = Vec::new();
+        for entry in self.backend.list("pool")? {
+            let trimmed = entry.strip_suffix(".blk").unwrap_or(entry.as_str());
+            names.push(trimmed.to_string());
+        }
         names.retain(|name| {
             let path = self.pool_path(name);
             Some(path.as_str()) != exclude
@@ -804,12 +811,12 @@ mod tests {
         let store = temp_store("forget");
         let key = [17u8; 32];
         let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
-        store.put_chunk(&key, 0, &payload).unwrap();
-        store.put_chunk(&key, 2, &payload).unwrap();
+        let first = store.put_chunk(&key, 0, &payload).unwrap();
+        let third = store.put_chunk(&key, 2, &payload).unwrap();
         let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 64);
         let stored = StoredTorrent {
             descriptor: descriptor.clone(),
-            chunks: Vec::new(),
+            chunks: vec![first, third],
         };
         store.store_descriptor(&key, &stored).unwrap();
         assert!(store
