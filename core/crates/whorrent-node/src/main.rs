@@ -18,6 +18,9 @@ use whorrent_core::discovery::{
 use whorrent_core::engine::{Engine, EngineConfig, PrivacyLevel};
 use whorrent_core::sim;
 
+/// Largest request that an index shard accepts.
+const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
@@ -176,7 +179,12 @@ fn search(args: &[String]) -> Result<(), String> {
                 as std::sync::Arc<dyn PirBackend>
         })
         .collect();
-    let client = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, [1u8; 32])
+    // The seed of the blind queries must not be predictable: a fixed seed
+    // would let an operator recognise a query and link it to the ones
+    // before it.
+    let mut seed = [0u8; 32];
+    let _ = whorrent_core::crypto::fill_random(&mut seed);
+    let client = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, seed)
         .map_err(|error| error.to_string())?;
     match client.resolve_keyword(&query) {
         Ok(slot) => {
@@ -223,6 +231,9 @@ fn index_server(args: &[String]) -> Result<(), String> {
 }
 
 fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> std::io::Result<()> {
+    // A client that stalls must not hold a thread of the shard forever.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut header = [0u8; 9];
     stream.read_exact(&mut header)?;
     if &header[0..4] != b"WPIR" {
@@ -230,6 +241,11 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     }
     let opcode = header[4];
     let len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    // The length comes from the network, it must never be trusted: a client
+    // that announces four gigabytes would empty the memory of the shard.
+    if len > MAX_SHARD_REQUEST {
+        return Ok(());
+    }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload)?;
     let body = match opcode {
