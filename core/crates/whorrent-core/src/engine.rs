@@ -534,6 +534,8 @@ impl Engine {
                 entry.magnet.descriptor_id = descriptor_id;
             }
         }
+        // The entry stays in the list when the descriptor cannot be fetched:
+        // the reason is shown and the transfer can be resumed.
         self.resolve_descriptor(&id)
     }
 
@@ -549,18 +551,24 @@ impl Engine {
     }
 
     /// Resume a paused transfer.
+    ///
+    /// A torrent whose descriptor was never fetched is resolved again: the
+    /// first attempt can fail when the provider is temporarily unreachable
+    /// and the transfer would never start otherwise.
     pub fn resume(&self, id: &str) -> Result<TorrentStatus> {
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
-        let entry = torrents
-            .iter_mut()
-            .find(|item| item.status.id == id)
-            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
-        entry.status.state = if entry.descriptor.is_some() {
-            TorrentStateKind::Downloading
-        } else {
-            TorrentStateKind::Resolving
-        };
-        Ok(entry.status.clone())
+        {
+            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            if entry.descriptor.is_some() {
+                entry.status.state = TorrentStateKind::Downloading;
+                return Ok(entry.status.clone());
+            }
+            entry.status.state = TorrentStateKind::Resolving;
+        }
+        self.resolve_descriptor(id)
     }
 
     /// Remove a torrent and wipe its blinded data.
@@ -651,6 +659,22 @@ impl Engine {
 
     /// Fetch the descriptor of a torrent and prepare the transfer.
     fn resolve_descriptor(&self, id: &str) -> Result<TorrentStatus> {
+        // The reason of a failure is stored on the torrent, the user can see
+        // why the transfer did not start and can try again.
+        match self.resolve_descriptor_inner(id) {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                    entry.status.error = Some(error.to_string());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The actual work of [`Engine::resolve_descriptor`].
+    fn resolve_descriptor_inner(&self, id: &str) -> Result<TorrentStatus> {
         let (magnet, provider_route, descriptor_id) = {
             let torrents = self.torrents.lock().expect("torrents poisoned");
             let entry = torrents
@@ -724,6 +748,8 @@ impl Engine {
             entry.status.size = descriptor.size;
             entry.status.chunk_count = descriptor.chunk_count();
             entry.status.state = TorrentStateKind::Downloading;
+            // The reason of the last failure is not shown any more.
+            entry.status.error = None;
             entry.route = Some(compiled);
         }
         self.list_torrents()
@@ -1118,6 +1144,33 @@ mod tests {
             background_threads: false,
             ..EngineConfig::default()
         }
+    }
+
+    #[test]
+    fn a_torrent_without_a_descriptor_can_be_resumed() {
+        // A torrent whose descriptor was never fetched is not stranded: the
+        // resume fetches the descriptor again.
+        let engine = Engine::new(temp_config("resume")).unwrap();
+        let hits = engine.search("whorrent").unwrap();
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0);
+
+        // The descriptor is dropped, the transfer is paused.
+        {
+            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.descriptor = None;
+            entry.status.state = TorrentStateKind::Paused;
+        }
+
+        let resumed = engine.resume(&status.id).unwrap();
+        assert_eq!(resumed.state, TorrentStateKind::Downloading);
+        assert!(resumed.chunk_count > 0);
+        assert!(resumed.error.is_none());
+        engine.shutdown();
     }
 
     #[test]
