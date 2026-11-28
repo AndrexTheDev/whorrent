@@ -682,6 +682,13 @@ impl Engine {
         let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
         let plaintext = aead.open(&blob, b"descriptor")?;
         let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+        if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
+            return Err(Error::Protocol(format!(
+                "the descriptor has version {}, this client speaks version {}",
+                descriptor.version,
+                crate::torrent::DESCRIPTOR_VERSION
+            )));
+        }
 
         {
             let mut torrents = self.torrents.lock().expect("torrents poisoned");

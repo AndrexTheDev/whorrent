@@ -32,7 +32,10 @@ pub const MAGNET_LENGTH_DIGITS: usize = 4;
 /// Default chunk size (256 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 /// Version of the descriptor format.
-pub const DESCRIPTOR_VERSION: u32 = 1;
+///
+/// Version 2 carries the SHA3-512 digests, version 1 carried the SHA3-256
+/// ones and is not compatible with it.
+pub const DESCRIPTOR_VERSION: u32 = 2;
 
 /// The scheme token of a magnet link, including the length of its body.
 pub fn magnet_scheme() -> String {
