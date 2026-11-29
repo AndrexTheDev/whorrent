@@ -247,11 +247,16 @@ function renderPrivacy(diagnostics) {
 
 // ----------------------------------------------------------------- audit ---
 
-function renderAudit(report) {
+function renderAudit(report, reason) {
     const box = $('audit-results');
     box.replaceChildren();
     if (!report || !report.scenarios) {
-        box.innerHTML = '<p class="empty">The self test did not run yet.</p>';
+        // A self test that was refused has a reason, and the reason is
+        // shown instead of a silent "did not run yet".
+        const line = document.createElement('p');
+        line.className = reason ? 'empty error' : 'empty';
+        line.textContent = reason || 'The self test did not run yet.';
+        box.appendChild(line);
         return;
     }
     for (const scenario of report.scenarios) {
@@ -374,7 +379,15 @@ function connectActions() {
     });
 
     $('audit-button').addEventListener('click', () => {
-        renderAudit(parse(BlackBoxEngine.selfTest()).value);
+        const payload = parse(BlackBoxEngine.selfTest());
+        if (!payload.ok) {
+            // The self test is the answer to the question whether the
+            // client defends itself: a refusal that is shown as "did not
+            // run yet" hides the reason.
+            renderAudit(null, describeError(payload));
+            return;
+        }
+        renderAudit(payload.value);
     });
 
     $('apply-settings').addEventListener('click', () => {
@@ -433,6 +446,9 @@ async function boot() {
         // The command of a transfer is exposed as well: a command that the
         // engine refused has to reach the user.
         window.__blackboxCommand = runTransferCommand;
+        // The rendering of the self test is exposed too: a self test that
+        // the core refused has to show its reason.
+        window.__blackboxRenderAudit = renderAudit;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

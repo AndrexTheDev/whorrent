@@ -181,7 +181,10 @@ class BlackBoxRepository(context: Context) {
 
     /** Run a blind search. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext emptyList()
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext emptyList()
+        }
         _status.value = "searching"
         val raw = when (
             val answer = NativeBridge.call("search") {
@@ -217,7 +220,10 @@ class BlackBoxRepository(context: Context) {
 
     /** Add a torrent and start the transfer. */
     suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext false
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext false
+        }
         val raw = when (
             val answer = NativeBridge.call("add torrent") {
                 BlackBoxNative.nativeAddTorrent(handle, magnet)
@@ -250,7 +256,10 @@ class BlackBoxRepository(context: Context) {
      * refused has to reach the user instead of disappearing.
      */
     suspend fun pause(id: String) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext
+        }
         val raw = when (
             val answer = NativeBridge.call("pause") {
                 BlackBoxNative.nativePause(handle, id)
@@ -272,7 +281,10 @@ class BlackBoxRepository(context: Context) {
 
     /** Resume a transfer. */
     suspend fun resume(id: String) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext
+        }
         val raw = when (
             val answer = NativeBridge.call("resume") {
                 BlackBoxNative.nativeResume(handle, id)
@@ -301,7 +313,10 @@ class BlackBoxRepository(context: Context) {
      * about.  The reason is shown to the user.
      */
     suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext
+        }
         val raw = when (
             val answer = NativeBridge.call("cancel") {
                 BlackBoxNative.nativeCancel(handle, id)
@@ -343,7 +358,10 @@ class BlackBoxRepository(context: Context) {
      *   failed.
      */
     suspend fun wipeStore(): Int = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext -1
+        val handle = session.running()?.handle ?: run {
+            _lastError.value = "the core is not running"
+            return@withContext -1
+        }
         val raw = when (
             val answer = NativeBridge.call("wipe") {
                 BlackBoxNative.nativeWipe(handle)
@@ -391,7 +409,12 @@ class BlackBoxRepository(context: Context) {
         when (val parsed = Parsers.parseSelfTest(raw)) {
             is NativeResult.Success -> parsed.value
             is NativeResult.Failure -> {
+                // The self test is the answer to the question whether the
+                // client defends itself: a failure that is only written
+                // into the log of the process is a failure the user never
+                // sees.
                 Log.w(TAG, "the self test failed: ${parsed.message}")
+                _lastError.value = parsed.message
                 null
             }
         }

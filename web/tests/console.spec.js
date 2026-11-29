@@ -149,6 +149,19 @@ test.describe('BlackBox core in the browser', () => {
         await expect(page.locator('#engine-state')).toContainText('not found');
     });
 
+    test('a refused self test shows its reason', async ({ page }) => {
+        // The self test is the answer to the question whether the client
+        // defends itself.  A refusal that is shown as "did not run yet"
+        // hides the reason of the failure.
+        await page.evaluate(() => {
+            window.__blackboxRenderAudit(null, 'the self test could not be started');
+        });
+
+        const results = page.locator('#audit-results');
+        await expect(results).toContainText('the self test could not be started');
+        await expect(results).not.toContainText('did not run yet');
+    });
+
     test('the blinded store can be erased', async ({ page }) => {
         // The store of the engine outlives the engine: the files that a
         // restart leaves behind cannot be removed with a cancellation.
