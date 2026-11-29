@@ -372,6 +372,27 @@ pub struct Engine {
     overlay_nodes: Vec<Arc<Node>>,
     /// Stop flag.
     stop: Arc<AtomicBool>,
+    /// The last forensic audit of the store.
+    audit: Mutex<Option<AuditCache>>,
+    /// The number of the forensic audits that were executed.
+    audit_runs: AtomicU64,
+}
+
+/// The forensic audit of the store and the state it describes.
+///
+/// The audit reads every file of the store, so it is only worth doing
+/// again when the store or the known contents have changed.  The cache
+/// holds the inputs of the last audit: the version of the store and the
+/// hashes and the names that the audit looked for.
+struct AuditCache {
+    /// The version of the store the report belongs to.
+    version: u64,
+    /// The hashes the report was computed with.
+    hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]>,
+    /// The names the report was computed with.
+    names: Vec<String>,
+    /// The report itself.
+    report: ForensicsReport,
 }
 
 impl Engine {
@@ -523,6 +544,8 @@ impl Engine {
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
             stop,
+            audit: Mutex::new(None),
+            audit_runs: AtomicU64::new(0),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the
@@ -788,31 +811,7 @@ impl Engine {
     /// Diagnostics of the running engine.
     pub fn diagnostics(&self) -> Diagnostics {
         let stats = self.node.stats();
-        let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        {
-            let torrents = crate::guard::lock(&self.torrents);
-            for entry in torrents.iter() {
-                if let Some(descriptor) = &entry.descriptor {
-                    names.push(descriptor.name.clone());
-                    for chunk in &descriptor.chunks {
-                        known_hashes.push(chunk.hash);
-                    }
-                }
-            }
-        }
-        let audit = self
-            .store
-            .audit(&known_hashes, &names)
-            .unwrap_or_else(|_| ForensicsReport {
-                clean: false,
-                files_scanned: 0,
-                plaintext_leaks: 0,
-                leaking_files: Vec::new(),
-                min_entropy: 0.0,
-                name_leaks: 0,
-                summary: "the audit could not be executed".into(),
-            });
+        let audit = self.audit();
         Diagnostics {
             privacy: self.config.privacy.as_str().to_string(),
             hops: self.config.privacy.safety_hops() + self.config.privacy.private_hops() + 1,
@@ -832,6 +831,69 @@ impl Engine {
             store: self.store.stats().unwrap_or_default(),
             audit,
         }
+    }
+
+    /// The forensic audit of the blinded store.
+    ///
+    /// The audit reads every file of the store, hashes it and searches it
+    /// for the plaintext of the known contents.  That is expensive, and
+    /// the client reads the diagnostics of the engine every second, so the
+    /// report is only computed again when the store or the known contents
+    /// have changed.  A report that describes the bytes of the store as
+    /// they are now is worth as much as a report that was computed a
+    /// moment ago.
+    fn audit(&self) -> ForensicsReport {
+        let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        {
+            let torrents = crate::guard::lock(&self.torrents);
+            for entry in torrents.iter() {
+                if let Some(descriptor) = &entry.descriptor {
+                    names.push(descriptor.name.clone());
+                    for chunk in &descriptor.chunks {
+                        known_hashes.push(chunk.hash);
+                    }
+                }
+            }
+        }
+        let version = self.store.version();
+        let mut cache = crate::guard::lock(&self.audit);
+        if let Some(cached) = cache.as_ref() {
+            if cached.version == version
+                && cached.hashes == known_hashes
+                && cached.names == names
+            {
+                return cached.report.clone();
+            }
+        }
+        self.audit_runs.fetch_add(1, Ordering::Relaxed);
+        let report = self
+            .store
+            .audit(&known_hashes, &names)
+            .unwrap_or_else(|_| ForensicsReport {
+                clean: false,
+                files_scanned: 0,
+                plaintext_leaks: 0,
+                leaking_files: Vec::new(),
+                min_entropy: 0.0,
+                name_leaks: 0,
+                summary: "the audit could not be executed".into(),
+            });
+        *cache = Some(AuditCache {
+            version,
+            hashes: known_hashes,
+            names,
+            report: report.clone(),
+        });
+        report
+    }
+
+    /// The number of the forensic audits that were executed.
+    ///
+    /// The number tells whether the audit of the store was computed again
+    /// or whether the last report was used.
+    pub fn audit_runs(&self) -> u64 {
+        self.audit_runs.load(Ordering::Relaxed)
     }
 
     /// Remember a failure that happened outside of a transfer.
@@ -1765,6 +1827,58 @@ mod tests {
         let engine = Engine::new(temp_config("wipe-empty")).unwrap();
         assert_eq!(engine.wipe_store().unwrap(), 0);
         assert!(engine.list_torrents().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_audit_of_the_store_is_not_repeated_for_the_same_bytes() {
+        // The audit reads every file of the store, hashes it and searches
+        // it for the plaintext of the known contents.  The client reads the
+        // diagnostics of the engine every second, so the audit must not be
+        // executed again for the bytes that it has already seen.
+        let engine = Engine::new(temp_config("audit-cache")).unwrap();
+        let first = engine.diagnostics().audit;
+        assert_eq!(engine.audit_runs(), 1, "the audit has to run once");
+        assert!(first.clean, "the store of a fresh engine is clean");
+
+        // A second look at the same store must reuse the report.
+        let second = engine.diagnostics().audit;
+        assert_eq!(
+            engine.audit_runs(),
+            1,
+            "the audit must not be repeated for the same bytes"
+        );
+        assert_eq!(first.files_scanned, second.files_scanned);
+
+        // A change of the store has to be seen by the next audit.
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+
+        let third = engine.diagnostics().audit;
+        assert!(
+            engine.audit_runs() > 1,
+            "a change of the store has to trigger a new audit"
+        );
+        assert!(
+            third.files_scanned > first.files_scanned,
+            "the audit has to see the files of the transfer: {} against {}",
+            third.files_scanned,
+            first.files_scanned
+        );
+        assert!(third.clean, "the blinded data must not leak");
         engine.shutdown();
     }
 

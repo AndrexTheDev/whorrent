@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -337,6 +338,13 @@ impl StoreBackend for MemBackend {
 pub struct BlindedStore {
     backend: Arc<dyn StoreBackend>,
     root: PathBuf,
+    /// The version of the store.
+    ///
+    /// The number is raised by every write, so a reader can tell whether the
+    /// bytes on the disk are the ones it has seen before.  The forensic
+    /// audit of the engine uses it: the audit reads every file of the store
+    /// and it must not do that again and again for the same bytes.
+    version: AtomicU64,
 }
 
 /// The keystream that hides the mask of a chunk.
@@ -423,6 +431,7 @@ impl BlindedStore {
         Ok(BlindedStore {
             backend: Arc::new(backend),
             root,
+            version: AtomicU64::new(0),
         })
     }
 
@@ -435,12 +444,26 @@ impl BlindedStore {
         Ok(BlindedStore {
             backend: Arc::new(MemBackend::new()),
             root: PathBuf::from("/memory"),
+            version: AtomicU64::new(0),
         })
     }
 
     /// Root directory of the store.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The version of the store.
+    ///
+    /// The number is raised by every write.  A reader that has seen the
+    /// bytes of a version knows that they are still the bytes on the disk.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    /// Record that the store has changed.
+    fn changed(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Read a raw file of the store (used by the forensic audit).
@@ -450,7 +473,9 @@ impl BlindedStore {
 
     /// Write a raw file into the store (used by the forensic audit).
     pub fn write_raw(&self, path: &str, data: &[u8]) -> Result<()> {
-        self.backend.write(path, data)
+        self.backend.write(path, data)?;
+        self.changed();
+        Ok(())
     }
 
     /// Whether the store holds a file.
@@ -588,6 +613,7 @@ impl BlindedStore {
         }
         let name = Self::chunk_name(torrent_key, index);
         self.backend.write(&self.block_path(&name), &blinded)?;
+        self.changed();
         Ok(ChunkEntry {
             index,
             block: FileRef {
@@ -672,6 +698,7 @@ impl BlindedStore {
         file_bytes.extend_from_slice(&padding);
         file_bytes.extend_from_slice(&blinded);
         self.backend.write(&self.meta_path(&name), &file_bytes)?;
+        self.changed();
         // The entries of the old file are appended to the journal, so that
         // they are not lost.  A journal that is already there holds newer
         // entries, they win.
@@ -759,6 +786,7 @@ impl BlindedStore {
             *byte ^= *mask_byte;
         }
         self.backend.append(&path, &record)?;
+        self.changed();
         Ok(())
     }
 
@@ -943,6 +971,7 @@ impl BlindedStore {
         for directory in ["blocks", "pool", "meta"] {
             self.backend.clear(directory)?;
         }
+        self.changed();
         Ok(())
     }
 
@@ -992,6 +1021,7 @@ impl BlindedStore {
         if self.backend.exists(&journal) {
             self.backend.remove(&journal)?;
         }
+        self.changed();
         Ok(())
     }
 }

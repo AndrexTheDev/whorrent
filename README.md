@@ -467,6 +467,22 @@ transfers.  It is reachable from the settings of the Android client, from
 the settings of the browser QA console and from the command line
 (`blackbox-node wipe [directory]`).
 
+### The forensic audit is not repeated for the same bytes
+
+The forensic audit reads **every** file of the store, hashes it and searches
+it for the plaintext of the known contents.  The client reads the
+diagnostics of the engine every second, so the audit used to read the whole
+store every second — the battery of the phone paid for a check whose answer
+could not have changed.
+
+The store carries a version that is raised by every write, and the engine
+keeps the report of the last audit together with the state it describes:
+the version of the store, the hashes and the names it looked for.  The
+audit is computed again as soon as one of them changes — a chunk that was
+stored, a content whose descriptor was resolved, a transfer that was
+cancelled or a wipe — and not before.  The report therefore always
+describes the bytes that the engine has written.
+
 ### The adversarial self test
 
 `blackbox-node selftest` runs eight deterministic scenarios inside the

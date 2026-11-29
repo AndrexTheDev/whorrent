@@ -164,7 +164,11 @@ class BlackBoxRepository(context: Context) {
 
     /** Stop the native engine. */
     fun stop() {
-        session.close()
+        // The stop does not run on the thread of the interface: the
+        // session waits for the job that polls the state of the engine
+        // before the engine is released, and the thread of the interface
+        // must not be blocked by it.
+        scope.launch { session.close() }
     }
 
     /** The version of the native core. */
