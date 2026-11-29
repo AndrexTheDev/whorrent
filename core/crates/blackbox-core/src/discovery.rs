@@ -756,9 +756,12 @@ mod tests {
             ],
             [7u8; 32],
         );
-        let error = client.expect_err("the shards do not hold the same index");
+        let error = match client {
+            Ok(_) => panic!("the shards do not hold the same index"),
+            Err(error) => error.to_string(),
+        };
         assert!(
-            error.to_string().contains("directory"),
+            error.contains("directory"),
             "unexpected error: {error}"
         );
     }
