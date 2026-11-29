@@ -299,8 +299,12 @@ fn selftest() -> Result<(), String> {
     }
 }
 
-/// Query a split PIR index.
-fn search(args: &[String]) -> Result<(), String> {
+/// Read the arguments of the search command.
+///
+/// The split PIR needs the addresses of at least two shards and the keyword
+/// to look for.  An argument that is not understood is a mistake of the
+/// caller, and it is named instead of being ignored.
+fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
     let mut shards: Vec<String> = Vec::new();
     let mut query = None;
     let mut index = 0;
@@ -308,7 +312,16 @@ fn search(args: &[String]) -> Result<(), String> {
         match args[index].as_str() {
             "--shard" => {
                 index += 1;
-                shards.push(args.get(index).cloned().unwrap_or_default());
+                // A shard without an address is a mistake of the caller: it
+                // is named instead of being turned into an empty address
+                // that fails later with a cryptic reason.
+                let address = args.get(index).ok_or_else(|| {
+                    "--shard needs the address of a shard (host:port)".to_string()
+                })?;
+                if address.trim().is_empty() {
+                    return Err("--shard needs the address of a shard (host:port)".to_string());
+                }
+                shards.push(address.clone());
             }
             other => query = Some(other.to_string()),
         }
@@ -318,6 +331,12 @@ fn search(args: &[String]) -> Result<(), String> {
         return Err("the split PIR needs at least two shards (--shard host:port)".into());
     }
     let query = query.ok_or_else(|| "a search query is required".to_string())?;
+    Ok((shards, query))
+}
+
+/// Query a split PIR index.
+fn search(args: &[String]) -> Result<(), String> {
+    let (shards, query) = parse_search_args(args)?;
     let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
         .iter()
         .map(|address| {
@@ -327,9 +346,11 @@ fn search(args: &[String]) -> Result<(), String> {
         .collect();
     // The seed of the blind queries must not be predictable: a fixed seed
     // would let an operator recognise a query and link it to the ones
-    // before it.
+    // before it.  A system that cannot draw one is told so instead of
+    // searching with a seed that everybody knows.
     let mut seed = [0u8; 32];
-    let _ = blackbox_core::crypto::fill_random(&mut seed);
+    blackbox_core::crypto::fill_random(&mut seed)
+        .map_err(|error| format!("the search needs a random seed: {error}"))?;
     let client = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, seed)
         .map_err(|error| error.to_string())?;
     match client.resolve_keyword(&query) {
@@ -464,4 +485,51 @@ fn hex_encode(data: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn the_shards_and_the_query_are_read() {
+        let (shards, query) = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+        ]))
+        .expect("the arguments are read");
+        assert_eq!(shards, vec!["127.0.0.1:9000", "127.0.0.1:9001"]);
+        assert_eq!(query, "ubuntu");
+    }
+
+    #[test]
+    fn a_shard_without_an_address_is_refused() {
+        // The mistake is named instead of being turned into an empty
+        // address that fails later with a cryptic reason.
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard"]))
+            .expect_err("the shard has no address");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard", "  "]))
+            .expect_err("the address of the shard is empty");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn a_search_needs_two_shards_and_a_query() {
+        // The split PIR is only private with two independent operators, and
+        // a search without a keyword has nothing to look for.
+        let error = parse_search_args(&args(&["--shard", "a:1", "ubuntu"]))
+            .expect_err("one shard is not enough");
+        assert!(error.contains("two shards"), "unexpected error: {error}");
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard", "b:2"]))
+            .expect_err("the query is missing");
+        assert!(error.contains("query"), "unexpected error: {error}");
+    }
 }
