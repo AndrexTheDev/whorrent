@@ -197,11 +197,12 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                     "the compact chunk does not have the announced length".into(),
                 ));
             }
-            let len = len as usize;
             Ok(Message::Response {
                 request_id,
                 payload: ResponsePayload::Chunk {
                     index,
+                    // The announced length is the length of the message, so
+                    // the data is what is left of it.
                     data: raw[14..].to_vec(),
                 },
             })
