@@ -93,6 +93,11 @@ scalar per slot), so the client refuses an index that announces more than
 shard hands out is bounded as well, and a keyword that points outside of the
 slot vector is refused with a reason instead of taking the process down.
 
+The client keeps the provider of every content that was found, so that a
+magnet link without a provider can be resolved.  That cache is bounded: a
+client that searches a million keywords does not fill the memory of the
+process with the answers.
+
 ### Layer 2 — embedded private transport
 
 * The **receiver** publishes a *private route*: a chain of relays that ends in
