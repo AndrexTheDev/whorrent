@@ -557,6 +557,7 @@ The transport and the store have their own regressions, they are part of
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
+| `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind |
 
 ### The measurement of a transfer
 

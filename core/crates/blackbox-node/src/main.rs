@@ -90,6 +90,13 @@ fn wipe(args: &[String]) -> Result<(), String> {
         .cloned()
         .unwrap_or_else(|| "blackbox-data".to_string());
     let root = std::path::Path::new(&directory).join("store");
+    // The command erases, it does not create: a store that is not there is
+    // reported as empty, and nothing is written to the disk.  A path that
+    // was typed wrong must not leave a directory behind.
+    if !root.exists() {
+        println!("the store of {} was empty", root.display());
+        return Ok(());
+    }
     let store = BlindedStore::open(&root).map_err(|error| error.to_string())?;
     let stats = store.stats().map_err(|error| error.to_string())?;
     let files = stats.blocks + stats.pool_blocks + stats.descriptors + stats.journals;
@@ -531,5 +538,18 @@ mod tests {
         let error = parse_search_args(&args(&["--shard", "a:1", "--shard", "b:2"]))
             .expect_err("the query is missing");
         assert!(error.contains("query"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_wipe_of_a_store_that_is_not_there_creates_nothing() {
+        // The command erases, it does not create: a path that was typed
+        // wrong must not leave a directory behind.
+        let directory = std::env::temp_dir().join("blackbox-node-wipe-missing");
+        let _ = std::fs::remove_dir_all(&directory);
+        wipe(&[directory.to_string_lossy().to_string()]).expect("the wipe of an empty store works");
+        assert!(
+            !directory.exists(),
+            "the wipe must not create the store it erases"
+        );
     }
 }
