@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{Engine, EngineConfig};
-use crate::error::Error;
+use crate::error::{Error, Result};
 
 static ENGINES: OnceLock<Mutex<HashMap<i64, Arc<Engine>>>> = OnceLock::new();
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -90,7 +90,7 @@ unsafe fn slice_from<'a>(pointer: *const u8, len: usize) -> &'a [u8] {
     std::slice::from_raw_parts(pointer, len)
 }
 
-fn engine_of(handle: i64) -> Result<Arc<Engine>, Error> {
+fn engine_of(handle: i64) -> Result<Arc<Engine>> {
     let map = engines()
         .lock()
         .map_err(|_| Error::Invariant("the engine registry was poisoned by an earlier panic".into()))?;
