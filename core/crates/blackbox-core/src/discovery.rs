@@ -529,14 +529,22 @@ impl DiscoveryClient {
         // bytes, a panic in the middle of a draw leaves it in a state that
         // is still a valid state.  Refusing the query instead would give a
         // caller a reason to retry a query that cannot fail.
-        let mut rng = crate::guard::lock(&self.rng);
-        let first = rng.below(self.shards.len());
-        let mut second = rng.below(self.shards.len());
-        if second == first {
-            second = (first + 1) % self.shards.len();
-        }
-        let mut scalars_a = vec![0u8; count];
-        rng.fill_bytes(&mut scalars_a);
+        //
+        // The lock is only held while the numbers are drawn.  The two
+        // queries of the shards are round trips over the network, and a
+        // lock that is held across them would serialise every query of the
+        // client behind the slowest one.
+        let (first, second, mut scalars_a) = {
+            let mut rng = crate::guard::lock(&self.rng);
+            let first = rng.below(self.shards.len());
+            let mut second = rng.below(self.shards.len());
+            if second == first {
+                second = (first + 1) % self.shards.len();
+            }
+            let mut scalars_a = vec![0u8; count];
+            rng.fill_bytes(&mut scalars_a);
+            (first, second, scalars_a)
+        };
         let mut scalars_b = scalars_a.clone();
         scalars_b[slot_index as usize] ^= 0x01;
 

@@ -62,6 +62,16 @@ fun BrandIntro(onFinished: () -> Unit) {
                 onFinished()
             }
             compositionResult.isFailure -> onFinished()
+            else -> {
+                // The animation is still on its way.  The intro waits for
+                // it, but not longer than the timeout: an animation that
+                // never arrives must not keep the client hostage.
+                withTimeoutOrNull(Intro.TIMEOUT_MILLIS) {
+                    snapshotFlow { compositionResult.isComplete || compositionResult.isFailure }
+                        .first { it }
+                }
+                onFinished()
+            }
         }
     }
 
