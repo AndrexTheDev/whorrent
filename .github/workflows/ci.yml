@@ -50,6 +50,18 @@ jobs:
           # see, so the reader is proved here.
           python3 scripts/check-annotations.py
 
+      - name: Check the header of the C ABI
+        run: |
+          set -o pipefail
+          # The header is the contract of the library for the consumers
+          # that do not use the Rust API.  It has to declare every
+          # function that the crate exports, and it has to be valid C.
+          python3 scripts/check-abi.py
+          printf '#include "blackbox.h"\nint main(void) { return 0; }\n' > /tmp/abi_probe.c
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I core/crates/blackbox-core/include \
+            -c /tmp/abi_probe.c -o /tmp/abi_probe.o
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

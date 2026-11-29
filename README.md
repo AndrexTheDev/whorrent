@@ -292,6 +292,7 @@ refused with a reason instead of being silently ignored.
 ```text
 core/                      Rust workspace
   crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
+    include/blackbox.h     the header of the C ABI of the core
   crates/blackbox-ffi/     JNI bridge for the Android client
   crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, wipe, panic-probe, info)
   crates/blackbox-wasm/    WebAssembly binding for the browser QA console
@@ -302,6 +303,8 @@ assets/brand/source/       the delivered animation, the source of the brand
 tools/build_brand.py       builds every artefact of the brand
 .github/workflows/ci.yml   the build and validation pipeline
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
+scripts/check-abi.py       checks the header of the C ABI against the crate
+scripts/check-annotations.py  proves that the reader of the build log works
 ```
 
 ---
@@ -465,12 +468,17 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
 | `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
 | `python3 scripts/check-annotations.py` | the reader of the log of a failed build names the diagnostics of cargo, of the Kotlin compiler and of Gradle: a failure that is only visible as a summary is a failure that nobody can act on |
+| `python3 scripts/check-abi.py` | the header of the C ABI declares every function that the crate exports: a consumer that reads the header never reads a header that lies about the library |
 
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
 `bb_search`, `bb_wipe`, `bb_last_start_failure`, …) for the consumers that
-cannot use the Rust API.
+cannot use the Rust API.  The header of that ABI is
+`core/crates/blackbox-core/include/blackbox.h`: it declares every function
+with its contract, and the pipeline checks that the header and the crate
+that exports the functions agree, so that a consumer never reads a header
+that lies about the library.
 Every answer of the ABI is a JSON document that says whether the call
 worked, so a caller never has to guess whether an empty answer is an empty
 result or a failure.  A start that the core refuses answers with `-1`, and
