@@ -45,16 +45,7 @@ fn main() {
         "index" => index_server(&args[1..]),
         "wipe" => wipe(&args[1..]),
         "panic-probe" => panic_probe(&args[1..]),
-        "info" => {
-            refuse_arguments("info", &args[1..])?;
-            println!("blackbox-node {}", blackbox_core::VERSION);
-            println!("layers:");
-            println!("  1. zero knowledge discovery plane (split PIR over two shards)");
-            println!("  2. embedded private transport plane (safety + private routes)");
-            println!("  3. plausible deniability storage plane (XOR blinding)");
-            println!("  4. adaptive mid latency mode (frame padding + jitter)");
-            Ok(())
-        }
+        "info" => info(&args[1..]),
         other => Err(format!(
             "unknown command '{other}' (try demo, bench, selftest, search, index, wipe, panic-probe, info)"
         )),
@@ -63,6 +54,18 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
+}
+
+/// Print the version of the core and the layers it is made of.
+fn info(args: &[String]) -> Result<(), String> {
+    refuse_arguments("info", args)?;
+    println!("blackbox-node {}", blackbox_core::VERSION);
+    println!("layers:");
+    println!("  1. zero knowledge discovery plane (split PIR over two shards)");
+    println!("  2. embedded private transport plane (safety + private routes)");
+    println!("  3. plausible deniability storage plane (XOR blinding)");
+    println!("  4. adaptive mid latency mode (frame padding + jitter)");
+    Ok(())
 }
 
 /// Refuse the arguments that a command does not understand.
