@@ -704,9 +704,10 @@ These are not footnotes, they are the most important part of this document.
     computed again when the engine writes to the store or when the known
     contents change, and not before: a file that a third party changed on
     the disk behind the back of the engine is not seen by the report until
-    the next write.  The audit proves that the engine does not write
-    readable bytes, it does not watch the disk against a tampering
-    attacker.
+    the next write.  An audit that *failed* is the exception: it is not
+    cached, so a store that becomes readable again is audited again.  The
+    audit proves that the engine does not write readable bytes, it does not
+    watch the disk against a tampering attacker.
 17. **The seed of a run comes from the entropy of the system, and there is
     no fallback.**  The seed drives the blind queries of the discovery
     plane and the choice of the reply paths, so a seed that is known lets
