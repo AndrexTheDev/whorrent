@@ -16,6 +16,8 @@ const state = {
     // them: the numbers are the ones of the last read, not the ones of
     // the engine now.
     diagnostics: null,
+    // The transfers of the last read, for the same reason.
+    torrents: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -126,11 +128,22 @@ async function runSearch() {
 
 // ------------------------------------------------------------- transfers ---
 
-function renderTransfers(torrents) {
+function renderTransfers(torrents, reason) {
     const box = $('transfer-list');
     box.replaceChildren();
+    if (reason) {
+        // The list that is on the screen is the one of the last read: the
+        // reason of the failed read is shown, so that the user does not
+        // read it as the list of the transfers now.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = reason;
+        box.appendChild(line);
+    }
     if (!torrents || torrents.length === 0) {
-        box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
+        if (!reason) {
+            box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
+        }
         return;
     }
     for (const torrent of torrents) {
@@ -193,9 +206,14 @@ function renderTransfers(torrents) {
 async function refreshTransfers() {
     const payload = parse(state.engine.listTorrents());
     if (payload.ok) {
-        renderTransfers(payload.value);
+        state.torrents = payload.value;
         window.__blackboxTorrents = payload.value;
+        renderTransfers(state.torrents, null);
+        return;
     }
+    // The read failed: the list that is on the screen is the one of the
+    // last read, and the reason is shown next to it.
+    renderTransfers(state.torrents, describeError(payload));
 }
 
 // --------------------------------------------------------------- privacy ---

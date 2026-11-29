@@ -587,6 +587,7 @@ The transport and the store have their own regressions, they are part of
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port |
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
 | `console.spec.js: a refused read of the diagnostics shows its reason` | the numbers of the privacy screen are the ones of the last read: a read that failed says so, otherwise the user reads stale numbers as the state of the engine now |
+| `console.spec.js: a refused read of the transfers shows its reason` | the list of the transfers is the one of the last read: a read that failed says so, otherwise the user reads a stale list as the list of the transfers now |
 
 ### The measurement of a transfer
 

@@ -177,6 +177,19 @@ test.describe('BlackBox core in the browser', () => {
         await expect(transport).toContainText('the engine did not answer');
     });
 
+    test('a refused read of the transfers shows its reason', async ({ page }) => {
+        // The list of the transfers is the one of the last read.  A read
+        // that failed has to say so, otherwise the user reads a stale list
+        // as the list of the transfers now.
+        await page.evaluate(() => {
+            window.__blackboxRenderTransfers([], 'the engine did not answer');
+        });
+
+        const transfers = page.locator('#transfer-list');
+        await expect(transfers).toContainText('the engine did not answer');
+        await expect(transfers).not.toContainText('No transfer yet');
+    });
+
     test('the blinded store can be erased', async ({ page }) => {
         // The store of the engine outlives the engine: the files that a
         // restart leaves behind cannot be removed with a cancellation.
