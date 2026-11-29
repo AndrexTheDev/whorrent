@@ -50,7 +50,9 @@ function parse(payload) {
     try {
         return JSON.parse(payload);
     } catch (error) {
-        return { ok: false, message: String(error) };
+        // Every refusal of the core carries a code, and a payload that is
+        // not a document at all is a refusal of the bridge itself.
+        return { ok: false, code: 'parse', message: String(error) };
     }
 }
 
