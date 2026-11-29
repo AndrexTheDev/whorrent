@@ -271,7 +271,7 @@ queues — neither is a value the engine honours.
 core/                      Rust workspace
   crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
   crates/blackbox-ffi/     JNI bridge for the Android client
-  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, wipe, info)
+  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, wipe, panic-probe, info)
   crates/blackbox-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
 web/                       the site: the landing page and the browser QA console
@@ -348,6 +348,9 @@ cargo run -p blackbox-node -- demo
 # the throughput of a transfer (messages, packets, bytes on the wire)
 cargo run -p blackbox-node -- bench
 
+# the proof that the build unwinds a panic (the release build has to do it)
+cargo run --release -p blackbox-node -- panic-probe
+
 # a split PIR query against two shards
 cargo run -p blackbox-node -- index --port 9000
 cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
@@ -410,6 +413,8 @@ environment that can compile Rust, Kotlin and WebAssembly.
 |---|---|
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
+| `cargo build --workspace --release` | the profile that ships compiles, with its own settings |
+| `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `blackbox-node selftest` | the eight adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
@@ -426,7 +431,10 @@ environment that can compile Rust, Kotlin and WebAssembly.
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
-`bb_search`, …) for the consumers that cannot use the Rust API.  Every
+`bb_search`, `bb_wipe`, …) for the consumers that cannot use the Rust API.
+Every answer of the ABI is a JSON document that says whether the call
+worked, so a caller never has to guess whether an empty answer is an empty
+result or a failure.  Every
 function that reads a buffer of the caller or writes through a pointer of the
 caller is `unsafe` and documents the contract that the caller has to uphold —
 a pointer that is not valid is undefined behaviour, and the type system says

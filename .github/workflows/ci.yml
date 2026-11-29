@@ -75,6 +75,40 @@ jobs:
             exit 1
           }
 
+      - name: Build the release of the workspace
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The release profile is the one that ships: the JNI bridge of
+          # the client and the WebAssembly bundle are built with it.  A
+          # setting that only the release profile carries has to be proved
+          # here, the development profile does not use it.
+          cargo build --workspace --release --message-format=short 2>&1 | tee /tmp/release.log || {
+            echo "::error title=the release build failed::see the compiler diagnostics below"
+            python3 ../scripts/emit-annotations.py /tmp/release.log compiler
+            exit 1
+          }
+
+      - name: Prove that the release unwinds a panic
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The core is called through a foreign function interface: a panic
+          # that unwinds out of such a function aborts the process of the
+          # caller.  The boundary catches the panics, and that only works
+          # when the build unwinds.  A build that aborts ends the process
+          # of the probe.
+          timeout 300 cargo run --release -p blackbox-node -- panic-probe 2>&1 | tee /tmp/panic-probe.log || {
+            echo "::error title=the release does not unwind::the panic of the probe was not caught"
+            python3 ../scripts/emit-annotations.py /tmp/panic-probe.log panic-probe
+            exit 1
+          }
+          grep -q "the build unwinds" /tmp/panic-probe.log || {
+            echo "::error title=the release does not unwind::the probe did not report a caught panic"
+            cat /tmp/panic-probe.log
+            exit 1
+          }
+
       - name: Clippy (advisory)
         working-directory: core
         continue-on-error: true

@@ -7,6 +7,7 @@
 //! blackbox-node search <query>       query a split PIR index (two shards)
 //! blackbox-node index --port 9000    run an index shard
 //! blackbox-node wipe [directory]     remove the blinded store of a directory
+//! blackbox-node panic-probe          prove that the build unwinds a panic
 //! blackbox-node info                 print version information
 //! ```
 
@@ -34,6 +35,7 @@ fn main() {
         "search" => search(&args[1..]),
         "index" => index_server(&args[1..]),
         "wipe" => wipe(&args[1..]),
+        "panic-probe" => panic_probe(),
         "info" => {
             println!("blackbox-node {}", blackbox_core::VERSION);
             println!("layers:");
@@ -44,12 +46,35 @@ fn main() {
             Ok(())
         }
         other => Err(format!(
-            "unknown command '{other}' (try demo, bench, selftest, search, index, wipe, info)"
+            "unknown command '{other}' (try demo, bench, selftest, search, index, wipe, panic-probe, info)"
         )),
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(1);
+    }
+}
+
+/// Prove that the build unwinds a panic.
+///
+/// The core is called through a foreign function interface: a panic that
+/// unwinds out of a function of such an interface aborts the process of the
+/// caller.  The boundary of the core catches the panics and turns them
+/// into an ordinary error, and that only works when the build unwinds.
+///
+/// The command proves it for the build it belongs to.  A build that aborts
+/// ends the process here, with the message of the panic instead of the
+/// line that says that the panic was caught.
+fn panic_probe() -> Result<(), String> {
+    let outcome = blackbox_core::guard::guard(|| -> blackbox_core::Result<()> {
+        panic!("the probe panics on purpose");
+    });
+    match outcome {
+        Err(error) => {
+            println!("the build unwinds, the panic was caught: {error}");
+            Ok(())
+        }
+        Ok(()) => Err("the panic was not caught, the build does not unwind".into()),
     }
 }
 

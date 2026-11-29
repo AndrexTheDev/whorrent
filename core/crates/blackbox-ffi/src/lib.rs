@@ -41,10 +41,9 @@ fn guarded(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv) -> jstring) -> jstri
 /// Run the body of a JNI call that returns a handle.
 fn guarded_handle(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv) -> jlong) -> jlong {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env)));
-    match outcome {
-        Ok(handle) => handle,
-        Err(_) => -1,
-    }
+    // A handle that is not a handle is the answer of a failure: the client
+    // asks the library for the version and it does not find one.
+    outcome.unwrap_or(-1)
 }
 
 /// Run the body of a JNI call that returns nothing.
