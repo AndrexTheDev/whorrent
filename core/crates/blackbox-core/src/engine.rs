@@ -163,6 +163,13 @@ pub const MAX_INDEX_SHARDS: usize = 32;
 /// are already more than half a minute of a transfer that makes no
 /// progress at all.
 pub const MAX_TRANSFER_FAILURES: u32 = 3;
+/// Number of the search results that the engine keeps.
+///
+/// The cache holds the provider of every content that was found, so that
+/// a magnet link without a provider can be resolved.  The number of the
+/// entries is bounded: a client that searches a million keywords must not
+/// fill the memory of the process with the answers.
+pub const MAX_SEARCH_CACHE: usize = 256;
 
 impl EngineConfig {
     /// A configuration with a random seed.
@@ -733,8 +740,7 @@ impl Engine {
             Err(Error::NotFound(_)) => return Ok(hits),
             Err(error) => return Err(error),
         };
-        crate::guard::lock(&self.search_cache)
-            .insert(slot.magnet, slot);
+        self.remember_slot(slot);
         let magnet = Magnet {
             info_hash: slot.magnet,
             secret: [0u8; 20],
@@ -752,6 +758,24 @@ impl Engine {
             source: format!("{:?}", self.discovery.mode()).to_lowercase(),
         });
         Ok(hits)
+    }
+
+    /// Remember the provider of a content that was found.
+    ///
+    /// The cache holds the provider of every content that was found, so
+    /// that a magnet link without a provider can be resolved.  The number
+    /// of the entries is bounded: a client that searches a million keywords
+    /// must not fill the memory of the process with the answers.  An entry
+    /// is dropped when the cache is full, so that a content that is added
+    /// twice is not lost.
+    fn remember_slot(&self, slot: crate::discovery::IndexSlot) {
+        let mut cache = crate::guard::lock(&self.search_cache);
+        if cache.len() >= MAX_SEARCH_CACHE && !cache.contains_key(&slot.magnet) {
+            if let Some(dropped) = cache.keys().next().copied() {
+                cache.remove(&dropped);
+            }
+        }
+        cache.insert(slot.magnet, slot);
     }
 
     /// Add a torrent by magnet link and start the transfer.
@@ -1956,6 +1980,33 @@ mod tests {
             error.contains("two"),
             "the reason has to name the number of operators: {error}"
         );
+    }
+
+    #[test]
+    fn the_cache_of_the_search_results_is_bounded() {
+        // The cache holds the provider of every content that was found, so
+        // that a magnet link without a provider can be resolved.  A client
+        // that searches a million keywords must not fill the memory of the
+        // process with the answers.
+        let engine = Engine::new(temp_config("search-cache")).unwrap();
+        for index in 0..(MAX_SEARCH_CACHE * 2) {
+            let mut magnet = [0u8; crate::torrent::CONTENT_ID_LEN];
+            magnet[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            engine.remember_slot(crate::discovery::IndexSlot::new(
+                magnet,
+                [0u8; 16],
+                crate::transport::NodeId::from_public_key(&[0u8; 32]),
+                [0u8; 32],
+                0,
+                0,
+            ));
+        }
+        let size = crate::guard::lock(&engine.search_cache).len();
+        assert!(
+            size <= MAX_SEARCH_CACHE,
+            "the cache holds {size} entries, at most {MAX_SEARCH_CACHE} are allowed"
+        );
+        engine.shutdown();
     }
 
     #[test]
