@@ -567,7 +567,11 @@ mod tests {
         // would pair the secret of one content with the content id of the
         // other, and the client would look for a descriptor that does not
         // exist.  The link is refused with a reason instead.
-        let whr = format!("urn:whr:0052{}", "00".repeat(52));
+        let whr = format!(
+            "urn:whr:{:04}{}",
+            MAGNET_BODY_LEN,
+            "00".repeat(MAGNET_BODY_LEN)
+        );
         let uri = format!("magnet:?xt={whr}&xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
         let error = Magnet::parse(&uri).expect_err("two contents are ambiguous");
         assert!(
