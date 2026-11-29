@@ -284,7 +284,11 @@ impl ProviderAnswer {
                     .collect(),
             ),
             Message::Error { message, .. } => ProviderAnswer::Refused(message),
+            // Everything else is an answer that the client did not ask
+            // for: a request, a route, a node list, a descriptor or an
+            // acknowledgement.  None of them is a chunk.
             Message::Request { .. } => ProviderAnswer::Unexpected,
+            Message::Response { .. } => ProviderAnswer::Unexpected,
         }
     }
 }
@@ -2197,6 +2201,16 @@ mod tests {
             }
             other => panic!("unexpected answer: {other:?}"),
         }
+
+        // An answer that carries something else is not a chunk either.
+        let answer = ProviderAnswer::read(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Ok,
+        });
+        assert!(
+            matches!(answer, ProviderAnswer::Unexpected),
+            "an acknowledgement is not a chunk"
+        );
     }
 
     #[test]
