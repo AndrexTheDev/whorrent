@@ -214,11 +214,18 @@ function renderPrivacy(diagnostics) {
         ['Packets delivered', diagnostics.packets_delivered],
     ]);
     const store = diagnostics.store || {};
-    facts('privacy-storage', [
+    const storageFacts = [
         ['Blinded blocks', store.blocks],
         ['Shared mask blocks', store.pool_blocks],
         ['Bytes on disk', formatBytes(store.total_bytes)],
-    ]);
+    ];
+    // A store that cannot be read is not an empty store: the reason is
+    // shown, so that the numbers above are not read as "there is nothing
+    // on the disk".
+    if (diagnostics.store_error) {
+        storageFacts.push(['Read error', diagnostics.store_error]);
+    }
+    facts('privacy-storage', storageFacts);
     const audit = diagnostics.audit || {};
     facts('audit-store', [
         ['Result', audit.clean ? 'clean' : 'not clean'],

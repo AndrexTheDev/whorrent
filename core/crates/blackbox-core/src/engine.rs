@@ -350,6 +350,13 @@ pub struct Diagnostics {
     pub packets_delivered: u64,
     /// Statistics of the blinded store.
     pub store: StoreStats,
+    /// Why the store could not be read (empty when it could).
+    ///
+    /// A store that cannot be read is not an empty store: the numbers of
+    /// `store` describe a store that could not be looked at, and the user
+    /// has to know that instead of reading "zero bytes on the disk" as
+    /// "there is nothing on the disk".
+    pub store_error: Option<String>,
     /// Result of the last forensic audit.
     pub audit: ForensicsReport,
 }
@@ -867,6 +874,13 @@ impl Engine {
     pub fn diagnostics(&self) -> Diagnostics {
         let stats = self.node.stats();
         let audit = self.audit();
+        // A store that cannot be read is not an empty store: the reason is
+        // reported, so that the numbers of the store are not read as
+        // "there is nothing on the disk".
+        let (store, store_error) = match self.store.stats() {
+            Ok(store) => (store, None),
+            Err(error) => (StoreStats::default(), Some(error.to_string())),
+        };
         Diagnostics {
             privacy: self.config.privacy.as_str().to_string(),
             hops: self.config.privacy.safety_hops() + self.config.privacy.private_hops() + 1,
@@ -883,7 +897,8 @@ impl Engine {
             packets_sent: stats.packets_sent,
             packets_relayed: stats.packets_relayed,
             packets_delivered: stats.packets_delivered,
-            store: self.store.stats().unwrap_or_default(),
+            store,
+            store_error,
             audit,
         }
     }
@@ -2676,6 +2691,32 @@ mod tests {
             "the wire overhead of the transfer is {overhead:.3} ({:?})",
             traffic
         );
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_reported_as_an_error() {
+        // A store that cannot be read is not an empty store: the reason
+        // has to reach the user, so that the numbers of the store are not
+        // read as "there is nothing on the disk".
+        let engine = Engine::new(temp_config("unreadable-store")).unwrap();
+        // The store holds a file where the directory of its chunks is
+        // expected: it cannot be read any more.
+        let blocks = std::path::PathBuf::from(&engine.config.data_dir)
+            .join("store")
+            .join("blocks");
+        std::fs::remove_dir_all(&blocks).expect("the directory of the chunks is there");
+        std::fs::write(&blocks, b"not a directory").expect("the file is written");
+
+        let diagnostics = engine.diagnostics();
+        let reason = diagnostics
+            .store_error
+            .expect("the reason of the unreadable store has to be visible");
+        assert!(!reason.is_empty(), "the reason is empty");
+        assert_eq!(
+            diagnostics.store.total_bytes, 0,
+            "the numbers of a store that could not be read describe nothing"
+        );
+        engine.shutdown();
     }
 
     #[test]

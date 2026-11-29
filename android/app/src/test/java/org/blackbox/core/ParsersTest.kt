@@ -141,6 +141,26 @@ class ParsersTest {
         assertEquals(0, diagnostics.storeBlocks)
         assertEquals(0L, diagnostics.storeBytes)
         assertEquals(0, diagnostics.audit.filesScanned)
+        // A store that could be read has no reason.
+        assertNull(diagnostics.storeError)
+    }
+
+    @Test
+    fun `a store that could not be read keeps its reason`() {
+        // A store that cannot be read is not an empty store: the reason
+        // has to reach the user, so that the numbers of the store are not
+        // read as "there is nothing on the disk".
+        val raw = """
+            {"ok": true, "diagnostics": {
+              "store": {"blocks": 0, "pool_blocks": 0, "total_bytes": 0},
+              "store_error": "permission denied"
+            }}
+        """.trimIndent()
+        val parsed = Parsers.parseDiagnostics(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val diagnostics = (parsed as NativeResult.Success).value
+        assertEquals("permission denied", diagnostics.storeError)
+        assertEquals(0L, diagnostics.storeBytes)
     }
 
     @Test

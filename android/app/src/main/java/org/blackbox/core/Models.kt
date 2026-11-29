@@ -74,6 +74,8 @@ data class Diagnostics(
     val storeBlocks: Int,
     val storePoolBlocks: Int,
     val storeBytes: Long,
+    /** Why the store could not be read (null when it could). */
+    val storeError: String?,
     val audit: AuditReport
 )
 
@@ -173,6 +175,14 @@ object Parsers {
                 storeBlocks = store.optInt("blocks"),
                 storePoolBlocks = store.optInt("pool_blocks"),
                 storeBytes = store.optLong("total_bytes"),
+                // A store that cannot be read is not an empty store: the
+                // reason is kept, so that the numbers of the store are not
+                // read as "there is nothing on the disk".
+                storeError = if (item.isNull("store_error")) {
+                    null
+                } else {
+                    item.optString("store_error")
+                },
                 audit = AuditReport(
                     clean = audit.optBoolean("clean"),
                     filesScanned = audit.optInt("files_scanned"),
