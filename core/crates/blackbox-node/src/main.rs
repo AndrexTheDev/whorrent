@@ -132,10 +132,30 @@ fn wipe(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Remove the directory of a previous run.
+///
+/// The removal is reported when it fails: a store that is left behind
+/// mixes the numbers of this run with the ones of the last one, and the
+/// user would read them as the numbers of this run.
+fn remove_previous_run(directory: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => Ok(()),
+        // The directory is not there: there is nothing to remove and
+        // nothing to report.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "the directory of the last run could not be removed ({}): {error}",
+            directory.display()
+        )),
+    }
+}
+
 /// Run the loopback demonstration: search, download, audit.
 fn demo() -> Result<(), String> {
     let data_dir = std::env::temp_dir().join("blackbox-demo");
-    let _ = std::fs::remove_dir_all(&data_dir);
+    // The store of the last run is removed: a store that is left behind
+    // would mix the numbers of this run with the ones of the last one.
+    remove_previous_run(&data_dir)?;
     let config = EngineConfig {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Balanced,
@@ -226,7 +246,9 @@ fn demo() -> Result<(), String> {
 /// eight that the regression of the engine checks.
 fn bench() -> Result<(), String> {
     let data_dir = std::env::temp_dir().join("blackbox-bench");
-    let _ = std::fs::remove_dir_all(&data_dir);
+    // The store of the last run is removed: a store that is left behind
+    // would mix the numbers of this run with the ones of the last one.
+    remove_previous_run(&data_dir)?;
     let config = EngineConfig {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Standard,
@@ -637,6 +659,26 @@ mod tests {
         ])
         .expect_err("the wipe takes one directory");
         assert!(error.contains("one directory"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_directory_of_the_last_run_is_removed() {
+        // The store of the last run is removed before a demonstration or a
+        // measurement: a store that is left behind would mix the numbers
+        // of this run with the ones of the last one.
+        let directory = std::env::temp_dir().join("blackbox-node-previous-run");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the directory is created");
+        std::fs::write(directory.join("leftover"), b"the store of the last run")
+            .expect("the file is written");
+        remove_previous_run(&directory).expect("the directory is removed");
+        assert!(
+            !directory.exists(),
+            "the store of the last run must not be there any more"
+        );
+        // A directory that is not there is not an error: there is nothing
+        // to remove and nothing to report.
+        remove_previous_run(&directory).expect("there is nothing to remove");
     }
 
     #[test]
