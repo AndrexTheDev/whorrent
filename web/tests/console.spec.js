@@ -1,0 +1,163 @@
+// End to end validation of the BlackBox core inside Chromium.
+//
+// The test drives the browser QA console, which runs the very same Rust core
+// as the Android client (only the binding differs: WebAssembly instead of
+// JNI).  Every assertion therefore checks the behaviour of the real core.
+
+const { test, expect } = require('@playwright/test');
+
+// The console errors of the last page, they are part of every failure
+// message because a silent exception in the engine is the usual cause.
+let pageFailures = [];
+
+test.describe('BlackBox core in the browser', () => {
+    test.beforeEach(async ({ page }) => {
+        const failures = [];
+        page.on('pageerror', (error) => failures.push(String(error)));
+        pageFailures = failures;
+        page.on('console', (message) => {
+            if (message.type() === 'error') failures.push(message.text());
+        });
+        await page.goto('/index.html');
+        try {
+            await page.waitForFunction(
+                () => window.__blackboxReady === true || window.__blackboxError !== undefined,
+                null,
+                { timeout: 45000 }
+            );
+        } catch (error) {
+            const bootError = await page.evaluate(() => window.__blackboxError);
+            throw new Error(
+                `the console did not boot: ${error.message} | ` +
+                `boot error: ${bootError} | ` +
+                `console: ${failures.join(' | ')}`
+            );
+        }
+        const bootError = await page.evaluate(() => window.__blackboxError);
+        expect(bootError, `the console reported: ${failures.join(' | ')}`).toBeUndefined();
+        expect(failures).toEqual([]);
+    });
+
+    test('the engine starts and reports its privacy level', async ({ page }) => {
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+        await expect(page.locator('#core-version')).toContainText('core ');
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        const transport = page.locator('#privacy-transport');
+        await expect(transport).toContainText('Privacy level');
+        await expect(transport).toContainText('balanced');
+        await expect(transport).toContainText('Padded frame size');
+        // The paranoid padding of the balanced profile is 10 KiB.
+        await expect(transport).toContainText('10240 B');
+        await expect(page.locator('#privacy-discovery')).toContainText('splitpir');
+    });
+
+    test('a blind search resolves a content without leaking the keyword', async ({ page }) => {
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+
+        const results = page.locator('#search-results .result');
+        await expect(results).toHaveCount(1);
+        await expect(results.first()).toContainText('splitpir');
+        await expect(results.first()).toContainText('never saw the keyword');
+    });
+
+    test('a transfer runs over the private route and is blinded on disk', async ({ page }) => {
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        await expect(page.locator('.tab[data-tab="transfers"]')).toHaveClass(/tab-active/);
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
+
+        // The transfer worker runs in the browser, the console pumps the
+        // overlay, so the chunks arrive within a few seconds.
+        await expect(transfer).toContainText(/seeding|downloading|completed/, { timeout: 60000 });
+        let lastState = '';
+        try {
+            await expect
+                .poll(
+                    async () => {
+                        lastState = await transfer.locator('p').first().innerText();
+                        return /seeding/.test(lastState);
+                    },
+                    { timeout: 90000, message: () => `state: ${lastState}` }
+                )
+                .toBe(true);
+        } catch (error) {
+            const snapshot = await page.evaluate(() => ({
+                torrents: window.__blackboxTorrents,
+                diagnostics: window.__blackboxDiagnostics,
+            }));
+            const inner = String(error.message).replace(/\s+/g, ' ');
+            throw new Error(
+                `the transfer did not finish: ${inner} | state: ${lastState} | ` +
+                `torrents: ${JSON.stringify(snapshot.torrents)} | ` +
+                `diagnostics: ${JSON.stringify(snapshot.diagnostics)} | ` +
+                `console: ${pageFailures.join(' | ')}`
+            );
+        }
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        await expect(page.locator('#privacy-storage')).toContainText('Blinded blocks');
+        const blocks = await page.locator('#privacy-storage dd').nth(0).innerText();
+        expect(Number(blocks)).toBeGreaterThan(0);
+        await expect(page.locator('#audit-store')).toContainText('clean');
+    });
+
+    test('the adversarial self test passes in the browser', async ({ page }) => {
+        await page.locator('.tab[data-tab="audit"]').click();
+        await page.locator('#audit-button').click();
+
+        const scenarios = page.locator('#audit-results .scenario');
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(8);
+        for (let index = 0; index < 8; index += 1) {
+            await expect(scenarios.nth(index)).toContainText('PASS');
+        }
+        await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
+        await expect(scenarios.nth(1)).toContainText('Disk forensics audit');
+        await expect(scenarios.nth(2)).toContainText('Liveness ping leak');
+        await expect(scenarios.nth(3)).toContainText('Padding and frame inspection');
+        await expect(scenarios.nth(4)).toContainText('Descriptor substitution by a malicious provider');
+        await expect(scenarios.nth(5)).toContainText('A publisher that floods the directory');
+        await expect(scenarios.nth(6)).toContainText('A peer that knows the route but not the secret');
+        await expect(scenarios.nth(7)).toContainText('A peer that asks for a huge reply path');
+    });
+
+    test('the privacy level can be changed at runtime', async ({ page }) => {
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#privacy-level').selectOption('paranoid');
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+
+        await page.locator('.tab[data-tab="privacy"]').click();
+        await expect(page.locator('#privacy-transport')).toContainText('paranoid');
+    });
+
+    test('the reason of a failure of a peer is shown as text', async ({ page }) => {
+        // The reason of a failure is written by the peer that answered, it
+        // must never be interpreted as markup by the page.
+        const payload = '<img src=x onerror="window.__blackboxXss = true">';
+        await page.evaluate((message) => {
+            window.__blackboxXss = false;
+            window.__blackboxRenderTransfers([
+                {
+                    id: 'transfer-1',
+                    name: 'a content',
+                    state: 'failed',
+                    completed: 0,
+                    chunk_count: 4,
+                    error: message,
+                },
+            ]);
+        }, payload);
+
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer).toContainText(payload);
+        // The markup was not parsed: there is no element and no script ran.
+        expect(await page.locator('#transfer-list img').count()).toBe(0);
+        await page.waitForTimeout(250);
+        expect(await page.evaluate(() => window.__blackboxXss)).toBe(false);
+    });
+});

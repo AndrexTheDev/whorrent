@@ -1,0 +1,352 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  brand:
+    name: Brand (the artefacts are in sync)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the artefacts of the brand
+        run: |
+          set -o pipefail
+          # The icon of the launcher, the mark of the landing site and the
+          # intro of the client are built by one script.  The script has to
+          # agree with the artefacts that are committed, otherwise the
+          # three views of the brand drift apart.
+          python3 tools/build_brand.py --check 2>&1 | tee /tmp/brand.log || {
+            echo "::error title=the brand is out of date::run `python3 tools/build_brand.py` and commit the result"
+            exit 1
+          }
+
+  core:
+    name: Rust core (build + unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache the cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('core/**/Cargo.toml') }}
+
+      - name: Build the workspace
+        working-directory: core
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-targets --message-format=short 2>&1 | tee /tmp/build.log || {
+            echo "::error title=cargo build failed::see the compiler diagnostics below"
+            python3 ../scripts/emit-annotations.py /tmp/build.log compiler
+            exit 1
+          }
+
+      - name: Run the unit and integration tests
+        working-directory: core
+        run: |
+          set -o pipefail
+          # A test that deadlocks must not block the runner for hours.
+          timeout 900 cargo test --workspace 2>&1 | tee /tmp/test.log || {
+            echo "::error title=cargo test failed::see the test output below"
+            python3 ../scripts/emit-annotations.py /tmp/test.log test
+            exit 1
+          }
+
+      - name: Clippy (advisory)
+        working-directory: core
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log || {
+            echo "::error title=clippy reported findings::see the diagnostics below"
+            python3 ../scripts/emit-annotations.py /tmp/clippy.log clippy
+            exit 1
+          }
+
+      - name: Run the adversarial self test
+        working-directory: core
+        run: |
+          set -o pipefail
+          timeout 300 cargo run -p blackbox-node -- selftest 2>&1 | tee /tmp/selftest.log || {
+            echo "::error title=self test failed::"
+            python3 ../scripts/emit-annotations.py /tmp/selftest.log selftest
+            exit 1
+          }
+
+      - name: Run the loopback demonstration
+        working-directory: core
+        run: |
+          set -o pipefail
+          timeout 300 cargo run -p blackbox-node -- demo 2>&1 | tee /tmp/demo.log || {
+            echo "::error title=demo failed::"
+            python3 ../scripts/emit-annotations.py /tmp/demo.log demo
+            exit 1
+          }
+
+      - name: Measure the throughput of a transfer
+        working-directory: core
+        run: |
+          set -o pipefail
+          timeout 300 cargo run -p blackbox-node -- bench 2>&1 | tee /tmp/bench.log || {
+            echo "::error title=the measurement failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/bench.log bench
+            exit 1
+          }
+          # The numbers of the measurement are published as a notice, so
+          # that the traffic of a transfer can be read without the log of
+          # the runner.
+          echo "::notice title=throughput::$(tr '\n' ' ' < /tmp/bench.log | tr -d '\r')"
+
+  browser:
+    name: Browser QA console (Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: |
+          set -o pipefail
+          curl -fsSL -o /tmp/wasm-pack.tar.gz \
+            "https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz" \
+            || curl -fsSL -o /tmp/wasm-pack.tar.gz \
+            "https://github.com/rustwasm/wasm-pack/releases/download/v0.12.1/wasm-pack-v0.12.1-x86_64-unknown-linux-musl.tar.gz"
+          tar xzf /tmp/wasm-pack.tar.gz -C /tmp
+          sudo mv /tmp/wasm-pack-*-x86_64-unknown-linux-musl/wasm-pack /usr/local/bin/wasm-pack
+          wasm-pack --version
+
+      - name: Build the WebAssembly bundle
+        working-directory: core
+        run: |
+          set -o pipefail
+          wasm-pack build crates/blackbox-wasm --target web --out-dir "${GITHUB_WORKSPACE}/web/pkg" --release 2>&1 | tee /tmp/wasm.log || {
+            echo "::error title=the WebAssembly build failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/wasm.log wasm
+            exit 1
+          }
+          ls -la "${GITHUB_WORKSPACE}/web/pkg"
+          test -f "${GITHUB_WORKSPACE}/web/pkg/blackbox_wasm.js" || {
+            echo "::error title=the WebAssembly bundle is incomplete::blackbox_wasm.js is missing"
+            exit 1
+          }
+
+      - name: Install Chromium and the test runner
+        working-directory: web
+        run: |
+          set -o pipefail
+          npm install --no-audit --no-fund 2>&1 | tee /tmp/npm.log || {
+            echo "::error title=the browser dependencies could not be installed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/npm.log npm
+            exit 1
+          }
+          npx playwright install --with-deps chromium 2>&1 | tee /tmp/playwright-install.log || {
+            echo "::error title=Chromium could not be installed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/playwright-install.log playwright
+            exit 1
+          }
+
+      - name: Validate the core in Chromium
+        working-directory: web
+        run: |
+          set -o pipefail
+          node server.js > /tmp/server.log 2>&1 &
+          SERVER_PID=$!
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8099/index.html > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8099/index.html > /dev/null || {
+            echo "::error title=the console server did not start::see /tmp/server.log"
+            cat /tmp/server.log
+            exit 1
+          }
+          npx playwright test 2>&1 | tee /tmp/playwright.log || {
+            echo "::error title=the browser validation failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/playwright.log playwright
+            echo "::error title=the console server failed::"
+            tail -20 /tmp/server.log
+            exit 1
+          }
+          kill $SERVER_PID || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blackbox-browser-report
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+
+  android:
+    name: Android application (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Java toolchain
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Show the build environment
+        run: |
+          {
+            echo "java: $(java -version 2>&1 | head -1)"
+            echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+            echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+            echo "sdkmanager: $(command -v sdkmanager || echo '<not found>')"
+            echo "gradle: $(command -v gradle || echo '<not found>')"
+          } | tee /tmp/environment.log
+          echo "::notice title=build environment::$(tr '\n' ' ' < /tmp/environment.log)"
+
+      - name: Install the Android SDK
+        run: |
+          set -o pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if ! command -v sdkmanager > /dev/null; then
+            # The command line tools are not on the image, install them.
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" \
+              || curl -fsSL -o /tmp/cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip"
+            unzip -q -o /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> $GITHUB_ENV
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$SDK_ROOT/platform-tools" >> $GITHUB_PATH
+
+      - name: Install the SDK packages
+        run: |
+          set -o pipefail
+          yes | sdkmanager --licenses > /tmp/licenses.log 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" 2>&1 | tee /tmp/sdk.log || {
+            echo "::error title=the Android SDK could not be installed::see the log below"
+            python3 scripts/emit-annotations.py /tmp/sdk.log sdk
+            exit 1
+          }
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the native core for Android
+        working-directory: core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+        run: |
+          set -o pipefail
+          cargo install cargo-ndk --locked 2>&1 | tee /tmp/cargo-ndk.log
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../android/app/src/main/jniLibs \
+            build -p blackbox-ffi --release 2>&1 | tee /tmp/ndk-build.log || {
+            echo "::error title=the native build failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/ndk-build.log ndk
+            exit 1
+          }
+
+      - name: Build the debug APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          # The dependencies of the build come from the network.  A runner
+          # that loses the connection while they are downloaded fails the
+          # step for a reason that has nothing to do with the code, so the
+          # build is tried again before the step is failed.
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee /tmp/gradle.log; then
+              exit 0
+            fi
+            echo "the build failed, attempt $attempt of 3"
+            sleep $((attempt * 30))
+          done
+          echo "::error title=the Android build failed::see the log below"
+          python3 ../scripts/emit-annotations.py /tmp/gradle.log gradle
+          exit 1
+
+      - name: Run the unit tests of the client
+        working-directory: android
+        run: |
+          set -o pipefail
+          failed=1
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --stacktrace test 2>&1 | tee /tmp/gradle-test.log; then
+              failed=0
+              break
+            fi
+            echo "the tests failed, attempt $attempt of 3"
+            sleep $((attempt * 30))
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error title=the Android unit tests failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/gradle-test.log gradle
+            exit 1
+          fi
+          # The task succeeds when it did not run a single test, so the
+          # report of the session test has to be there and has to name the
+          # cases that ran.
+          REPORT=$(find app/build/test-results -name 'TEST-*EngineSessionTest.xml' -print -quit)
+          if [ -z "$REPORT" ]; then
+            echo "::error title=the Android unit tests did not run::the report of the session test is missing"
+            ls -R app/build/test-results || true
+            exit 1
+          fi
+          CASES=$(grep -c "<testcase" "$REPORT" || true)
+          if [ "$CASES" -lt 5 ]; then
+            echo "::error title=the Android unit tests did not run::the report names $CASES cases, at least 5 are expected"
+            cat "$REPORT"
+            exit 1
+          fi
+          echo "the report of the session test names $CASES cases"
+
+      - name: Inspect the APK
+        working-directory: android
+        run: |
+          ls -la app/build/outputs/apk/debug/
+          if command -v unzip > /dev/null; then
+            unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E "libblackbox_ffi|classes.dex" || true
+          else
+            jar tf app/build/outputs/apk/debug/app-debug.apk | grep -E "libblackbox_ffi|classes.dex" || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbox-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

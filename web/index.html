@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>BlackBox - anonymous torrents QA console</title>
+    <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<header class="top-bar">
+    <div>
+        <h1>BlackBox - anonymous torrents</h1>
+        <p class="subtitle">Browser QA console &mdash; the same Rust core that the Android client uses</p>
+    </div>
+    <div class="top-bar-right">
+        <span id="engine-state" class="pill pill-idle">starting</span>
+        <span id="core-version" class="pill">core -</span>
+    </div>
+</header>
+
+<nav class="tabs" id="tabs">
+    <button class="tab tab-active" data-tab="search">Search</button>
+    <button class="tab" data-tab="transfers">Transfers</button>
+    <button class="tab" data-tab="privacy">Privacy</button>
+    <button class="tab" data-tab="audit">Audit</button>
+    <button class="tab" data-tab="settings">Settings</button>
+</nav>
+
+<main>
+    <section class="panel panel-active" id="panel-search">
+        <div class="card">
+            <h2>Blind search</h2>
+            <p class="hint">The query is split into two independent PIR queries. No shard learns the keyword.</p>
+            <div class="row">
+                <input id="search-input" type="text" placeholder="ubuntu, debian, blackbox" autocomplete="off">
+                <button id="search-button" class="primary">Search</button>
+            </div>
+            <div id="search-results" class="results"></div>
+        </div>
+    </section>
+
+    <section class="panel" id="panel-transfers">
+        <div class="card">
+            <h2>Transfers</h2>
+            <p class="hint">Every chunk travels over a compiled private route.</p>
+            <div id="transfer-list" class="results"></div>
+        </div>
+    </section>
+
+    <section class="panel" id="panel-privacy">
+        <div class="card">
+            <h2>Transport</h2>
+            <p class="hint">Safety route and private route are combined into a compiled route; no relay knows the complete path.</p>
+            <dl id="privacy-transport" class="facts"></dl>
+        </div>
+        <div class="card">
+            <h2>Discovery</h2>
+            <p class="hint">Metadata lookups are information theoretically blind against every single shard.</p>
+            <dl id="privacy-discovery" class="facts"></dl>
+        </div>
+        <div class="card">
+            <h2>Traffic counters</h2>
+            <dl id="privacy-counters" class="facts"></dl>
+        </div>
+        <div class="card">
+            <h2>Storage</h2>
+            <p class="hint">Every stored byte is XOR blinded - the store is indistinguishable from noise.</p>
+            <dl id="privacy-storage" class="facts"></dl>
+        </div>
+        <p class="footnote">No Tor, no VPN, no proxy: the privacy comes from the protocol itself.</p>
+    </section>
+
+    <section class="panel" id="panel-audit">
+        <div class="card">
+            <h2>Adversarial self test</h2>
+            <p class="hint">Four deterministic scenarios run inside the simulator.</p>
+            <button id="audit-button" class="primary">Run the self test</button>
+            <div id="audit-results" class="results"></div>
+        </div>
+        <div class="card">
+            <h2>Forensic audit of the blinded store</h2>
+            <dl id="audit-store" class="facts"></dl>
+        </div>
+    </section>
+
+    <section class="panel" id="panel-settings">
+        <div class="card">
+            <h2>Privacy level</h2>
+            <p class="hint">Higher levels add hops, padding and jitter at the cost of latency.</p>
+            <div class="row">
+                <select id="privacy-level">
+                    <option value="standard">standard - fast, one hop</option>
+                    <option value="balanced" selected>balanced - padded, jittered</option>
+                    <option value="paranoid">paranoid - five hops</option>
+                </select>
+                <button id="apply-settings" class="primary">Apply</button>
+            </div>
+        </div>
+        <div class="card">
+            <h2>Runtime parameters</h2>
+            <dl id="settings-runtime" class="facts"></dl>
+        </div>
+        <div class="card">
+            <h2>About</h2>
+            <p class="hint" id="settings-about"></p>
+        </div>
+    </section>
+</main>
+
+<script type="module" src="./main.js"></script>
+</body>
+</html>

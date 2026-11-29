@@ -1,0 +1,32 @@
+# Rust
+core/target/
+**/*.rs.bk
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+*.apk
+*.aab
+*.iml
+
+# Generated native libraries (built by the CI with cargo-ndk)
+android/app/src/main/jniLibs/
+
+# Node (the site and the browser QA console)
+node_modules/
+web/node_modules/
+web/dist/
+
+# The reports of the browser tests
+web/playwright-report/
+web/test-results/
+
+# Operating system
+.DS_Store
+
+# Scratch directories of the browser tests (a sibling of `web/`)
+web-secret-*/

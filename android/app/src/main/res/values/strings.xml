@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The name of the product.  It is the label of the application in
+         the launcher and the title of the screens. -->
+    <string name="app_name">BlackBox - anonymous torrents</string>
+    <!-- The description of the intro, it is read by the screen reader
+         while the animation is on the screen. -->
+    <string name="brand_intro_description">BlackBox - anonymous torrents is starting</string>
+    <!-- The description of the mark, it names the app in the launcher. -->
+    <string name="brand_mark_description">The BlackBox mark</string>
+</resources>

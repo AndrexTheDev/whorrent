@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M66.704,26.558L70.872,27.947L70.872,33.803L66.704,32.414Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M37.128,27.947L41.296,26.558L41.296,32.414L37.128,33.803Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,78.365L64.917,74.792L64.917,83.328L54,87Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M43.083,74.792L54,78.365L54,87L43.083,83.328Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M66.704,44.224L79.408,49.087L79.408,67.349L66.704,71.22Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M64.917,44.82L66.704,44.224L66.704,71.22L64.917,71.914Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M41.296,44.82L43.083,44.224L43.083,71.914L41.296,71.22Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M28.592,49.087L41.296,44.82L41.296,71.22L28.592,67.349Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M62.337,24.374L79.408,30.23L79.408,43.43L62.337,37.475Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,21L62.337,24.374L62.337,37.475L54,34.2Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M45.663,24.374L54,21L54,34.2L45.663,37.475Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M28.592,30.23L45.663,24.374L45.663,37.475L28.592,43.43Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M52.511,43.033L55.489,43.033L55.489,49.484L58.367,47.202L60.054,49.087L54,55.34L47.946,49.087L49.633,47.202L52.511,49.484Z" />
+</vector>

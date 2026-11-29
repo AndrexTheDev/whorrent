@@ -1,1 +1,637 @@
-# whorrent
+# BlackBox - anonymous torrents
+
+BlackBox - anonymous torrents is an experimental **private content client**
+for Android.  It is built around one idea: the metadata lookup and the data
+transfer must not reveal who is talking to whom — not to the index, not to
+the peers and not to the network operator.
+
+The project is a *research prototype*.  It is written to be audited, not to be
+trusted blindly.  Read the [Honest limitations](#honest-limitations) section
+before you rely on any of it.
+
+---
+
+## What it is
+
+* An **Android application** (Kotlin + Jetpack Compose) with an English user
+  interface: blind search, transfers, a privacy dashboard, an adversarial
+  self test and the settings.
+* A **Rust core** that implements the whole protocol.  The Android application
+  only renders state; every cryptographic and network decision is taken in
+  Rust and reached through a small JNI bridge.
+* A **browser QA console** that runs the very same core through a WebAssembly
+  binding, so the behaviour can be validated with Chromium.
+* A **landing site** that carries the mark of the project and plays the same
+  intro animation as the application.
+
+## What it is **not**
+
+* It is **not** a BitTorrent client.  The BitTorrent wire protocol is not
+  implemented; the container format is private as well.
+* It does **not** use Tor, a VPN, a proxy or any other classical anonymity
+  network.  There is no onion routing, no bridge and no exit node.
+* It does **not** guarantee anonymity.  See [Honest limitations](#honest-limitations).
+* It has **not** been audited by an independent party and it has **not** been
+  reviewed for side channels beyond the deterministic self test.
+
+---
+
+## Architecture
+
+The core follows the requested four layer structure (A: private discovery,
+B: private transport) and adds the two operational layers around them.
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  Android application (Kotlin, Jetpack Compose)                       │
+│  Search · Transfers · Privacy · Audit · Settings                     │
+└───────────────────────────┬──────────────────────────────────────────┘
+                            │ JNI (JSON in, JSON out)
+┌───────────────────────────▼──────────────────────────────────────────┐
+│  Rust core                                                          │
+│                                                                      │
+│  Layer 1  Zero knowledge discovery                                  │
+│           split PIR over two independent shards, GF(2^8),            │
+│           information theoretically blind queries                     │
+│                                                                      │
+│  Layer 2  Embedded private transport                                │
+│           safety route (sender) + private route (receiver)           │
+│           → compiled route, one onion layer per hop,                 │
+│           X25519 key agreement + ChaCha20-Poly1305                   │
+│                                                                      │
+│  Layer 3  Plausible deniability storage                             │
+│           XOR blinded chunks, shared mask pool, encrypted and        │
+│           blinded descriptors, forensic audit                        │
+│                                                                      │
+│  Layer 4  Adaptive mid latency mode                                 │
+│           fixed size tunnel frames, per hop jitter, rate shaping     │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### Layer 1 — private discovery
+
+The keyword index is split over **two independent shards**.  A query is split
+into two random vectors `u_A` and `u_B = u_A XOR e_i`; shard A answers with
+`XOR_j slot_j * u_j` and shard B with the same expression for `u_B`.  The
+client combines both answers and recovers the requested slot.  The vector
+`u_A` is drawn uniformly and without any reference to the wanted slot, so
+the answer of a shard is distributed independently of the keyword it asks
+for — this is the classic single server, information theoretically blind
+construction over `GF(2^8)`.
+
+This is **not** a single server PIR scheme in the strict sense: the client
+talks to two operators, and the two operators must not collude.  A *single
+server* lattice PIR with client hints is **not** implemented; the code returns
+`unsupported` instead of pretending otherwise.  The degraded fallback (a
+keyword hash sent to one operator) exists, is labelled as such in the user
+interface and is never used silently.
+
+The operators are not trusted to be well behaved.  The size of the index is
+a number of the shard, and it decides the size of the blind query (one
+scalar per slot), so the client refuses an index that announces more than
+`2^20` slots — before anything is allocated.  The keyword directory that the
+shard hands out is bounded as well, and a keyword that points outside of the
+slot vector is refused with a reason instead of taking the process down.
+
+### Layer 2 — embedded private transport
+
+* The **receiver** publishes a *private route*: a chain of relays that ends in
+  the receiver.  The chain is sealed to the publisher and the directory, the
+  directory hands it out to the senders that ask for it.  The directory
+  opens it to seal it for the requester, so it learns the receiver of a
+  route — that is the price of a route that is available without the
+  publisher being online.
+* The **sender** allocates a *safety route*: a chain of random relays that
+  hides the sender.
+* Both halves are combined into a **compiled route**.  The payload is wrapped
+  into an onion with one encrypted layer per hop, so every relay knows only
+  its immediate successor.
+* The request carries a **reply path**, so the answer never reveals the
+  address of the sender to the receiver.
+* The two halves are disjoint, the reply path never reuses a forward hop: a
+  node that appears on both sides would learn both endpoints.
+* The **descriptor is bound to the content id** that was asked for.  The
+  content id is the hash of the whole chunk plan of the descriptor — the
+  index and the length of every chunk, its hash, the size of the content
+  and its name — so a provider that seals the descriptor of a *different*
+  content — it knows the secret of its own content and can therefore
+  encrypt whatever it likes — is rejected, and a chunk that the accepted
+  descriptor does not describe is never written to the disk.  Because the
+  plan is part of the content id, a provider cannot change the length of a
+  chunk either: the exported file always matches the content id that was
+  asked for.  A descriptor whose plan does not fit together is refused
+  with a reason the user can see.
+* The **descriptor carries a format version**.  Version 3 binds the whole
+  chunk plan into the content id, version 2 bound only the hashes of the
+  chunks and the name.  The two are not compatible: a content that was
+  shared with a client of version 2 has to be shared again.  A client
+  refuses a descriptor of another version with a clear reason instead of
+  misreading it.
+* The **export is staged**.  The cleartext of a content is written to a
+  temporary file next to the target and moved into place only after every
+  chunk was verified against the plan.  A failure in the middle removes
+  the temporary file, so a half written file of cleartext does not stay
+  on the disk.  A process that is killed while it writes leaves the
+  temporary file behind — it is not scavenged at startup.
+* The **directory is bounded**.  Anybody who can seal a blob may deposit a
+  route, so the registry limits the number of routes, the number of routes
+  of a single publisher and the number of bytes it keeps.  Without these
+  limits one publisher could fill the directory and lock every other
+  publisher out of it.
+* The **chunks are only served to a holder of the magnet secret**.  The
+  route of a content is not a secret — the directory stores it and the
+  index knows its identifier — so every chunk request carries a proof
+  that the requester holds the secret of the content.  A peer that learns
+  a route id therefore cannot download the content of a torrent that was
+  never shared with it, unless the provider chooses to hand out the
+  secret of a *discoverable* content — which is what the demo catalogue
+  does, so that a blind search is able to download it.  The index of the
+  requested chunk is checked as well: it is a number of the network, and
+  the range of the chunk is computed with a checked multiplication, so a
+  huge index is refused instead of wrapping around into another part of
+  the content.
+* The **reply path is bounded**.  The reply path is chosen by the sender,
+  but it reaches the receiver through the network, so every peer decides
+  how long it is.  The answer is wrapped into one onion layer per hop and
+  every layer copies the whole onion, so a reply path of thousands of hops
+  would keep the receiver busy for minutes.  A reply path of more than
+  16 hops is therefore malformed and is dropped before any work is done;
+  the same bound applies to every onion of the transport.  The
+  diagnostics of a node keep a sample of the most recent frame sizes
+  instead of one entry per packet, so a relay cannot grow the memory of
+  a node without a bound either.
+* The **wire format is compact and versioned**.  The messages of the tunnel
+  were JSON documents, and a JSON array of bytes spends up to four
+  characters per byte: a chunk of 32 KiB became 181 KiB of text, was split
+  into nineteen frames of ten KiB, and every frame was wrapped into a fresh
+  onion with a fresh key agreement per hop.  The tunnel carries the bulk
+  data as raw bytes now.  The format is *negotiated*: a request announces
+  the wire version that the sender understands, a peer that does not know
+  the version answers with the JSON document of the first protocol version,
+  and the format of an answer is detected by its first byte.  A new client
+  can therefore still talk to an old peer and the other way round.  The
+  confidentiality of the tunnel is not touched by the format: the compact
+  document is encrypted and authenticated exactly like the JSON document
+  was.
+* The **chunks are asked for in batches**.  One message carries the request
+  of several chunks and one message carries their answer, so the number of
+  messages — and with it the number of delays of the mid latency shaping
+  and the number of onion headers — does not grow with the number of
+  chunks.  Every chunk of a batch carries its own proof of the knowledge
+  of the secret, so a batch that contains a wrong proof is refused as a
+  whole and a peer that may read one chunk learns nothing about the
+  others.  The batch is bounded (at most 16 chunks and at most 1 MiB of
+  answer), so a request cannot make a provider build an endless answer.
+* The **reassembly is bounded**.  A message that does not fit into a single
+  frame is split into fragments, and the receiver keeps the fragments of a
+  message until the message is complete.  The buffer never reserves the
+  length that the peer announces — only the bytes that really arrived are
+  kept, and a fragment that arrives twice is not stored twice.  The number
+  of fragments of a message, the number of messages that are reassembled at
+  the same time and the memory that all the buffers may occupy are bounded
+  as well, so a peer cannot make a receiver reserve gigabytes by announcing
+  a huge message and then sending a few bytes.  A message that is spread
+  over more fragments than that is malformed and is dropped.
+* The **packet queues of the UDP transport are bounded**.  A node that is
+  flooded with packets drops the ones that do not fit into its queue, the
+  same way a socket drops the packets that do not fit into its own buffer.
+  A queue that grows without a bound would let a peer that sends faster
+  than the node processes exhaust the memory of the node.
+* The **reader of the UDP socket survives its read timeout**.  The socket
+  wakes up every 200 milliseconds while it waits for a packet; a reader
+  that treated that as an error would stop the node from receiving
+  anything after the first pause of half a second.
+
+### Layer 3 — plausible deniability storage
+
+Every byte that reaches the disk is blinded: a chunk `s` is stored as
+`s XOR r1 XOR r2 XOR k`, where `r1` and `r2` come from a **shared pool** of
+random blocks that is reused by different contents and `k` is a keystream
+that belongs to the chunk.  The pool has a fixed size, so the number of
+blocks on the disk does not reveal how many chunks a content has, and the
+keystream makes the effective mask of every chunk unique — a known plaintext
+does not unblind the other chunks that share the same pair of blocks.
+
+The keystream is derived from the **magnet secret** and from the nonce of
+the chunk, not from the nonce alone.  This matters: the pool is in the clear
+on the disk, so an attacker who owns it can try every pair of blocks and
+compute what the chunk would look like for a file they suspect.  With a
+short nonce that repeats, the remainder of such an attempt is the nonce,
+which is recognisable — the attacker would be able to *confirm* that the
+store holds the file they suspect and to read it.  A keystream that only the
+holder of the secret can compute leaves them with indistinguishable noise.
+The `disk_forensics` scenario runs that attack against the store and fails
+if a pair of blocks confirms the suspected file.
+
+The key of the store is derived from the **magnet secret**, not from the
+content id: the content id is public, and a key that was derived from it
+would let anybody who knows the content id compute the names of the blinded
+files.  File names are the SHA3-512 digest of that secret, the descriptor is
+encrypted *and* blinded (`[32 byte random padding][blinded ciphertext]`).  A
+forensic analysis of the directory finds nothing but indistinguishable noise
+— that is the property the `disk_forensics` scenario asserts.
+
+A store that was written by an older version cannot be read by a newer one:
+the mask of a chunk is derived from the secret of the content now, so such a
+store has to be downloaded again.  The hash of the descriptor protects the
+user from a silent mix-up — a chunk that does not match the plan is refused
+instead of being written into an exported file.
+
+The **metadata of a content is not rewritten after every chunk**.  The file
+of the descriptor holds the descriptor, the entries of the chunks live in a
+**journal** that is appended to.  The journal is masked with a keystream
+that is derived from the key of the content and that depends on the
+position of the byte, so a record can be appended without rewriting the
+file and the journal looks like the random data of the pool.  Every entry is
+encrypted on its own and bound to the index of its chunk, so an entry cannot
+be moved to another chunk.  A store that was written by the previous
+version keeps its chunks: the entries of the old file are moved to the
+journal when it is replaced.
+
+### Layer 4 — adaptive mid latency mode
+
+Tunnel frames are padded to a fixed size (10 KiB by default), so the packet
+sizes on the wire do not depend on the payload.  On top of that the sender
+paces its packets and adds jitter, so the *timing* of a transfer does not leak
+the size of the content either.
+
+The configuration of the engine is checked before anything is allocated: the
+frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
+64) and the number of index shards (at most 32) are refused with a reason if
+they are out of range.  A configuration that asks for a frame size of a
+gigabyte would cost one allocation of that size per frame, and a
+configuration that asks for a million nodes would reserve a million keys and
+queues — neither is a value the engine honours.
+
+---
+
+## Repository layout
+
+```text
+core/                      Rust workspace
+  crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
+  crates/blackbox-ffi/     JNI bridge for the Android client
+  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, info)
+  crates/blackbox-wasm/    WebAssembly binding for the browser QA console
+android/                   the Android application (Kotlin, Jetpack Compose)
+web/                       the site: the landing page and the browser QA console
+assets/brand/              the mark of the project and the intro animation
+assets/brand/source/       the delivered animation, the source of the brand
+tools/build_brand.py       builds every artefact of the brand
+.github/workflows/ci.yml   the build and validation pipeline
+scripts/emit-annotations.py  turns cargo logs into compact check annotations
+```
+
+---
+
+## The brand of the project
+
+The icon of the launcher, the mark of the landing site and the intro of the
+application are three views of **one** geometry: an open package seen from
+above, with a download arrow that drops into the opening.
+
+The geometry is not written down in the code, it comes from the delivered
+animation: `assets/brand/source/logo-intro.json` is the source of the whole
+brand.  `tools/build_brand.py` reads it, works out where every piece of the
+mark ends up and writes the artefacts that are deployed.  A change of the
+mark therefore has to be made once and every artefact follows:
+
+```bash
+python3 tools/build_brand.py          # write the artefacts
+python3 tools/build_brand.py --check  # fail when they are out of date
+```
+
+The palette is read from the animation as well, so the colours of the page,
+of the launcher icon and of the client cannot drift away from the
+animation either.  The check above fails when they do.
+
+The script writes
+
+| artefact | purpose |
+| --- | --- |
+| `assets/brand/blackbox-mark.svg` | the mark of the project |
+| `assets/brand/blackbox-logo-intro.json` | the intro animation |
+| `android/app/src/main/res/drawable/ic_launcher_{foreground,background}.xml` | the adaptive icon |
+| `android/app/src/main/res/mipmap-anydpi*/ic_launcher*.xml` | the icon of the launcher |
+| `android/app/src/main/res/raw/blackbox_logo_intro.json` | the intro of the application |
+| `web/brand/mark.js` | the mark and the timeline for the landing site |
+| `web/brand/blackbox-logo-intro.json` | the intro of the landing site |
+
+The animation is deployed twice and both copies are written from the same
+bytes, so the intro of the page and the intro of the application cannot
+drift apart.  The pipeline checks that with `tools/build_brand.py --check`
+and the browser tests check it a second time.
+
+The application shows the intro **once**, on the very first start of an
+installation, and hands over to the client as soon as the animation is
+over.  It never blocks: the animation is given eight seconds, a failing
+animation is skipped and the screen can be tapped to go on.  The landing
+page plays the same animation with the same rules.
+
+---
+
+## Building
+
+### The Rust core and the command line
+
+```bash
+cd core
+cargo build --workspace
+cargo test --workspace
+
+# the eight adversarial scenarios
+cargo run -p blackbox-node -- selftest
+
+# the loopback demonstration (search, transfer, forensic audit)
+cargo run -p blackbox-node -- demo
+
+# the throughput of a transfer (messages, packets, bytes on the wire)
+cargo run -p blackbox-node -- bench
+
+# a split PIR query against two shards
+cargo run -p blackbox-node -- index --port 9000
+cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
+```
+
+### The Android application
+
+The application needs JDK 17 and the Android SDK (platform 34, build tools
+34.0.0).  A Gradle wrapper is included.
+
+```bash
+cd android
+./gradlew assembleDebug
+# the APK is written to app/build/outputs/apk/debug/app-debug.apk
+```
+
+The native library is **not** checked in.  It is built with
+[`cargo-ndk`](https://github.com/rust-embedded/cargo-ndk) and packaged into
+`app/src/main/jniLibs/<abi>/`:
+
+```bash
+cargo install cargo-ndk --locked
+cd core
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+  -o ../android/app/src/main/jniLibs build -p blackbox-ffi --release
+```
+
+Without that step the application starts, but every call into the core fails
+with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
+pretending to work.
+
+### The site and the browser QA console
+
+The site of the project has two pages: the **landing page** at the root of
+the server (`/`) and the **QA console** under `/index.html`.  Both are
+served by the same dependency free static server.
+
+```bash
+cd core
+wasm-pack build crates/blackbox-wasm --target web --out-dir ../../../web/pkg --release
+
+cd ../web
+npm install
+npx playwright install chromium
+npm test          # starts the site and drives it with Chromium
+```
+
+The landing page needs the WebAssembly bundle only for the link to the
+console; the console itself needs it to start the core.
+
+---
+
+## Validation
+
+Everything below runs in the GitHub Actions pipeline
+(`.github/workflows/ci.yml`); the runner is the only machine in this
+environment that can compile Rust, Kotlin and WebAssembly.
+
+| Pipeline step | What it proves |
+|---|---|
+| `cargo build --workspace --all-targets` | the whole workspace compiles |
+| `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
+| `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
+| `blackbox-node selftest` | the eight adversarial scenarios hold |
+| `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
+| `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |
+| `cargo ndk … build -p blackbox-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
+| `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
+| `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
+| `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
+| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root and survives a malformed request |
+| `npx playwright test tests/landing.spec.js` | the landing page shows the mark of the brand, plays the intro and survives an animation that cannot be loaded |
+| `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
+| `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
+
+### The C ABI of the core
+
+`blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
+`bb_search`, …) for the consumers that cannot use the Rust API.  Every
+function that reads a buffer of the caller or writes through a pointer of the
+caller is `unsafe` and documents the contract that the caller has to uphold —
+a pointer that is not valid is undefined behaviour, and the type system says
+so.  The Android client does not use that ABI: the JNI bridge of
+`blackbox-ffi` calls the Rust API directly and only converts the answer into
+a JSON string.
+
+### The adversarial self test
+
+`blackbox-node selftest` runs eight deterministic scenarios inside the
+simulator (no sockets are opened, the network is fully reproducible):
+
+| Scenario | Attack | Invariant |
+|---|---|---|
+| `sybil_eclipse` | 30 % of the nodes swallow every packet | the descriptor resolves over at least one disjoint, honest path |
+| `disk_forensics` | a transfer ends in a crash with a torn write, and the pool of the masks is attacked with a suspected plaintext | no file of the store contains a plaintext chunk or a readable name, the torn write is detected, the pool does not confirm the suspected file |
+| `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
+| `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
+| `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor and a descriptor with changed chunk lengths are rejected as well |
+| `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
+| `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
+| `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
+
+### The throughput regressions
+
+The transport and the store have their own regressions, they are part of
+`cargo test --workspace`:
+
+| Regression | What it proves |
+|---|---|
+| `wire::tests::a_chunk_is_smaller_in_the_compact_format` | the compact format is at least three times smaller than the JSON document, and the bytes survive the round trip |
+| `wire::tests::the_two_formats_describe_the_same_chunk` | a client of the second version reads the answer of a peer of the first version and the other way round |
+| `wire::tests::a_batch_with_trailing_bytes_is_refused` | a peer cannot smuggle data past the decoder with trailing bytes |
+| `wire::tests::a_batch_that_announces_too_many_chunks_is_refused` | a peer cannot make the receiver reserve the memory of a huge batch |
+| `wire::tests::a_batch_that_announces_too_many_bytes_is_refused` | the size of a batch is bounded on the receiving side as well |
+| `wire::tests::a_descriptor_with_an_unknown_flag_is_refused` | an unknown flag of the compact format is refused |
+| `node::tests::the_compact_format_is_negotiated` | a peer of the first protocol version still gets the JSON answer, a peer that announces the compact format gets the cheap one |
+| `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
+| `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
+| `node::tests::a_batch_of_chunks_is_answered_in_one_message` | the chunks of a batch travel in a single answer |
+| `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
+| `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
+| `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
+| `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
+| `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
+| `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
+| `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
+
+### The measurement of a transfer
+
+`blackbox-node bench` measures the traffic of a whole transfer inside the
+simulator of the engine — no socket is opened, so the numbers describe the
+protocol and not the machine:
+
+```text
+== blackbox benchmark ==
+  content           : 98304 bytes in 3 chunks
+  chunks stored     : 3
+  messages sent     : 10
+  packets sent      : 11
+  packets relayed   : 10
+  packets on the wire: 21
+  onion layers      : 21
+  bytes on the wire : 225400
+  wire overhead     : 2.293 of the payload
+  wall clock        : 0.585 s
+```
+
+The overhead is above two because the answer of a batch travels twice: once
+over the private route and once over the reply path.  Everything above that
+is the framing, the onion headers and the requests.  The JSON document of the
+first protocol version needed five to seven bytes of the wire for every byte
+of the content — a transfer that used it would have cost more than twice
+as much.
+
+The measurement is part of the pipeline, and the numbers are published as a
+notice of the run, so the traffic of a transfer can be read without the log
+of the runner.  The numbers of the run above are the numbers of the last
+green pipeline; the wall clock is the only one of them that depends on the
+machine.
+
+The same counters are available to the program itself
+(`Engine::overlay_stats()`), and they are the numbers the regression
+`engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.
+
+The wall clock is the one number of the list that is **not** a property of
+the protocol: the simulator has a virtual clock, so the wall clock of the
+runner says more about the runner than about the protocol.  The delay of the
+mid latency shaping is not part of the measurement either — the measurement
+runs with the privacy level `standard`, so the frames are not padded and
+the sender does not wait.
+
+---
+
+## Honest limitations
+
+These are not footnotes, they are the most important part of this document.
+
+1. **Absolute anonymity, low overhead and low latency cannot all be
+   guaranteed at the same time.**  BlackBox trades bandwidth (fixed size
+   frames, multi hop routes) and latency (jitter, relay chains) for a smaller
+   amount of metadata leakage.  A configuration that is fast is also more
+   observable.  The privacy level in the settings (`standard`, `balanced`,
+   `paranoid`) makes that trade-off explicit, it does not remove it.
+2. **This is not production ready anonymity.**  The protocol has never been
+   reviewed by an independent cryptographer, the implementation has only been
+   tested against its own adversary model, and side channels (timing, memory
+   access patterns, the behaviour of the operating system) are not covered.
+3. **The discovery plane is a split PIR, not a single server PIR.**  Two
+   independent operators are required.  If they collude, the keyword is
+   exposed.  The single operator fallback hashes the keyword, which protects
+   the keyword but not the query pattern.
+4. **The network operator still sees the addresses of the first hop.**  A
+   safety route hides the sender from the *receiver*, not from the operator
+   that observes the first packet.  Without a network level anonymiser, the
+   local operator learns that *somebody* talked to *somebody*.
+5. **The receiver of a route is not hidden.**  The private route is sealed to
+   the publisher and the directory, but the directory has to open it to hand
+   it out to a sender, and the exit of the route *is* the receiver, with its
+   address and its public key.  The slot of the index names the provider as
+   well.  The directory and the index therefore know whom they serve, and
+   every sender knows whom it downloads from.  Hiding the receiver would
+   need a rendezvous point instead of the exit of the route, that is not
+   implemented.
+6. **The overlay in the demo and in the self test is simulated.**  The
+   default engine configuration starts an in-process overlay (directory,
+   seeder, relays) so that the application is usable without external
+   infrastructure.  Real deployments need a directory operator and a set of
+   relays; the client part of the protocol does not change.
+7. **The index operator learns the timing and the size of every query.**
+   Blind queries hide the keyword, not the traffic pattern.
+8. **Content distribution is not implemented.**  There is no swarming, no
+   piece selection and no incentive mechanism.  A single seeder serves the
+   chunks.
+9. **The blinded store protects the metadata, not the running memory.**  A
+   process dump of the running client contains the cleartext of the current
+   transfer.
+10. **The directory can be spammed.**  A route is accepted from every
+   publisher that can seal it, so an attacker may fill the registry with
+   useless routes.  The registry is bounded (number of routes, number of
+   routes per publisher, number of bytes), so the damage is bounded and the
+   memory of the directory stays finite — but a determined attacker with
+   many identities can still push legitimate routes out.  A directory that
+   authenticates its publishers (a rendezvous point with an identity
+   infrastructure) would not have this problem; that is not implemented.
+11. **A discoverable content is public to everybody who can reach the
+   provider.**  A provider may hand out the secret of a content together
+   with the descriptor, so that a client which found the content with a
+   blind search is able to download it — that is the default of the demo
+   catalogue.  The directory and the index know the route id of every
+   content and can therefore reach the provider, so they can download a
+   discoverable content as well.  A content whose provider keeps its
+   secret (`discoverable: false`) is not exposed that way: only a holder
+   of the magnet link may ask for its chunks.
+12. **The receiver of a request sends the first packet of the answer to a
+    host of the choice of the sender.**  The reply path is part of the
+    request, so the peer decides where the answer starts.  The receiver
+    cannot verify that the peer really owns that host, so a request can be
+    used to make the node emit a packet to an arbitrary address.  The
+    number of hops is bounded (at most 16) and a path that is longer is
+    dropped, so the work stays finite — but the first hop of the reply
+    path is not checked against the routing table.
+13. **A relay can be used to send a packet to an arbitrary address.**  The
+    next hop of a layer travels inside the header of the onion, and every
+    node publishes its public key, so anybody can build a layer that makes
+    a relay forward a packet to a host of the choice of the attacker.  The
+    size of such a packet is bounded by the size of a datagram, so there is
+    no amplification — but a node that forwards to addresses it does not
+    know can be used to reach hosts that are not part of the network.  A
+    relay that only forwards to the nodes of its own routing table would
+    remove this, that is not implemented.
+14. **The blinded store has a format version now.**  The mask of a chunk is
+    derived from the secret of the content, so a store that was written by
+    an older version of the client cannot be read any more: the content has
+    to be downloaded again.  The hash of the descriptor keeps the mix-up
+    from being silent.
+15. **The mid latency shaping is the ceiling of the throughput.**  The delay
+    is applied per message, and a transfer now needs two messages per batch
+    of chunks — but the rate (6 messages per second by default) still
+    decides how long a transfer takes: a file of 4 GiB with chunks of
+    256 KiB is 16384 chunks, and a batch carries at most 1 MiB, so the
+    transfer needs about 8192 messages and therefore more than twenty
+    minutes of shaping delay.  Raising `jitter_rate` trades the timing
+    privacy of the transfer for its speed.
+
+---
+
+## Privacy properties (and what they are worth)
+
+| Property | How | Limit |
+|---|---|---|
+| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
+| The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
+| The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
+| No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
+| Only the holder of the magnet secret can download the content | every chunk request carries a proof of the knowledge of the secret | a *discoverable* content hands out its secret, so it is public to everybody who reaches the provider |
+| A provider cannot change the plan of a content | the content id is the hash of the whole chunk plan (index, length and hash of every chunk) | the provider still decides *whether* it serves the content at all |
+| No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk keystream | a memory dump is not protected |
+| The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
+| No traffic analysis by packet size | fixed size frames + a compact wire format | the number of packets still leaks the number of chunks |
+| A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
+| A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
+
+---
+
+## Licence
+
+MIT OR Apache-2.0.

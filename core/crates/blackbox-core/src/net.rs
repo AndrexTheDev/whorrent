@@ -1,0 +1,520 @@
+//! Network abstraction.
+//!
+//! Two implementations are provided:
+//!
+//! * [`SimNetwork`] - a deterministic, in process network with a virtual
+//!   clock.  It is used by the loopback overlay that ships with the app and by
+//!   the adversarial QA scenarios.
+//! * [`UdpNet`] - a thin UDP transport used when the node joins a real
+//!   private routing network.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::UdpSocket;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::crypto::SeededRng;
+use crate::error::{Error, Result};
+use crate::transport::NodeAddr;
+
+/// Number of packets that the UDP transport keeps in its queues.
+///
+/// A queue that grows without a bound lets a peer that floods the node
+/// exhaust its memory.  The packets are dropped when the queue is full,
+/// exactly as a socket drops them when its own buffer overflows.
+pub const MAX_QUEUED_PACKETS: usize = 1024;
+
+/// Largest number of packets that the simulator keeps in its log.
+///
+/// The log is a sample of the traffic that the QA scenarios inspect.  It
+/// must not grow for the whole lifetime of a client that runs the
+/// simulator.
+pub const MAX_RECORDED_PACKETS: usize = 4096;
+
+/// A bounded queue of packets.
+///
+/// The queue never grows beyond its capacity: a packet that does not fit is
+/// dropped instead of being kept in memory.
+struct PacketQueue {
+    sender: SyncSender<(NodeAddr, Vec<u8>)>,
+}
+
+impl PacketQueue {
+    /// Create a queue that holds at most `capacity` packets.
+    fn new(capacity: usize) -> (Self, Receiver<(NodeAddr, Vec<u8>)>) {
+        let (sender, receiver) = sync_channel(capacity);
+        (PacketQueue { sender }, receiver)
+    }
+
+    /// Hand a packet over to the node.
+    ///
+    /// The answer is `false` when the packet was dropped because the queue
+    /// is full.
+    fn push(&self, packet: (NodeAddr, Vec<u8>)) -> bool {
+        self.sender.try_send(packet).is_ok()
+    }
+}
+
+/// Sleep for the given duration.
+///
+/// The browser build (`wasm32-unknown-unknown`) has neither threads nor a
+/// clock, `std::thread::sleep` panics there.  The delay is skipped instead:
+/// the simulated network works with a virtual clock, so the timing of the
+/// packets is still deterministic.
+pub fn sleep(duration: Duration) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = duration;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::sleep(duration);
+    }
+}
+
+/// A packet transport.
+pub trait Net: Send + Sync {
+    /// The address of this node.
+    fn my_addr(&self) -> NodeAddr;
+    /// Send a packet to a peer.
+    fn send(&self, to: &NodeAddr, data: &[u8]);
+    /// Wait for the next inbound packet.
+    fn poll(&self, timeout: Duration) -> Option<(NodeAddr, Vec<u8>)>;
+    /// Current time of the transport in milliseconds.
+    fn now_ms(&self) -> u64;
+}
+
+/// Configuration of a simulated endpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct EndpointState {
+    /// Whether the endpoint is reachable.
+    pub alive: bool,
+    /// Probability in percent that a packet is dropped.
+    pub loss_percent: u32,
+    /// Base latency in milliseconds.
+    pub latency_ms: u64,
+    /// Additional jitter in milliseconds.
+    pub jitter_ms: u64,
+    /// Partition identifier (packets inside a partition are delivered, packets
+    /// across partitions are dropped).
+    pub partition: Option<u32>,
+}
+
+impl Default for EndpointState {
+    fn default() -> Self {
+        EndpointState {
+            alive: true,
+            loss_percent: 0,
+            latency_ms: 5,
+            jitter_ms: 2,
+            partition: None,
+        }
+    }
+}
+
+struct SimPacket {
+    deliver_at: u64,
+    from: NodeAddr,
+    data: Vec<u8>,
+}
+
+struct SimState {
+    clock: u64,
+    rng: SeededRng,
+    inboxes: HashMap<NodeAddr, VecDeque<SimPacket>>,
+    endpoints: HashMap<NodeAddr, EndpointState>,
+    dropped: u64,
+    log: VecDeque<PacketRecord>,
+    /// Number of packets that were recorded in total.
+    ///
+    /// The log itself only holds the most recent packets, the counter
+    /// keeps the total number.
+    recorded: u64,
+}
+
+/// A recorded packet of the simulated network.
+#[derive(Clone, Debug)]
+pub struct PacketRecord {
+    /// Sender.
+    pub from: NodeAddr,
+    /// Receiver.
+    pub to: NodeAddr,
+    /// Size of the packet in bytes.
+    pub size: usize,
+    /// Virtual time of the transmission.
+    pub at: u64,
+}
+
+/// A deterministic in process network shared by several nodes.
+#[derive(Clone)]
+pub struct SimNetwork {
+    inner: Arc<Mutex<SimState>>,
+}
+
+impl SimNetwork {
+    /// Create a network with the given seed.
+    pub fn new(seed: [u8; 32]) -> Self {
+            SimNetwork {
+            inner: Arc::new(Mutex::new(SimState {
+                clock: 0,
+                rng: SeededRng::from_seed(seed),
+                inboxes: HashMap::new(),
+                endpoints: HashMap::new(),
+                dropped: 0,
+                log: VecDeque::new(),
+                recorded: 0,
+            })),
+        }
+    }
+
+    /// Register a new endpoint and return its handle.
+    pub fn create_node(&self, host: &str) -> SimHandle {
+        let mut state = self.inner.lock().expect("sim network poisoned");
+        let port = 40_000 + state.endpoints.len() as u16;
+        let addr = NodeAddr::new(host, port);
+        state.endpoints.insert(addr.clone(), EndpointState::default());
+        state.inboxes.insert(addr.clone(), VecDeque::new());
+        SimHandle {
+            network: self.clone(),
+            addr,
+        }
+    }
+
+    /// Change the behaviour of an endpoint (used by the QA scenarios).
+    pub fn set_endpoint(&self, addr: &NodeAddr, state: EndpointState) {
+        let mut guard = self.inner.lock().expect("sim network poisoned");
+        guard.endpoints.insert(addr.clone(), state);
+    }
+
+    /// Split the network into two partitions (or merge them again with
+    /// `partition: None`).
+    pub fn set_partition(&self, addr: &NodeAddr, partition: Option<u32>) {
+        let mut guard = self.inner.lock().expect("sim network poisoned");
+        if let Some(endpoint) = guard.endpoints.get_mut(addr) {
+            endpoint.partition = partition;
+        }
+    }
+
+    /// Current virtual time in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.inner.lock().expect("sim network poisoned").clock
+    }
+
+    /// Total number of packets that were dropped so far.
+    pub fn dropped_packets(&self) -> u64 {
+        self.inner.lock().expect("sim network poisoned").dropped
+    }
+
+    /// The recorded packets (used by the QA scenarios).
+    ///
+    /// Only the most recent packets are kept: the client that runs the
+    /// simulator for hours would otherwise collect one record per packet
+    /// for the whole lifetime of the process.
+    pub fn log(&self) -> Vec<PacketRecord> {
+        self.inner
+            .lock()
+            .expect("sim network poisoned")
+            .log
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The number of packets that were recorded in total.
+    pub fn recorded_packets(&self) -> u64 {
+        self.inner.lock().expect("sim network poisoned").recorded
+    }
+
+    /// Forget the recorded packets.
+    pub fn clear_log(&self) {
+        let mut state = self.inner.lock().expect("sim network poisoned");
+        state.log.clear();
+        state.recorded = 0;
+    }
+}
+
+/// A node handle of the simulated network.
+pub struct SimHandle {
+    network: SimNetwork,
+    addr: NodeAddr,
+}
+
+impl Net for SimHandle {
+    fn my_addr(&self) -> NodeAddr {
+        self.addr.clone()
+    }
+
+    fn send(&self, to: &NodeAddr, data: &[u8]) {
+        let mut state = self.network.inner.lock().expect("sim network poisoned");
+        let (alive, loss, latency, jitter, partition_a, partition_b) = {
+            let from = state.endpoints.get(&self.addr).copied().unwrap_or_default();
+            let to_state = state.endpoints.get(to).copied().unwrap_or_default();
+            (
+                from.alive && to_state.alive,
+                to_state.loss_percent,
+                to_state.latency_ms,
+                to_state.jitter_ms,
+                from.partition,
+                to_state.partition,
+            )
+        };
+        if !alive {
+            state.dropped += 1;
+            return;
+        }
+        if partition_a.is_some() && partition_a != partition_b {
+            state.dropped += 1;
+            return;
+        }
+        if loss > 0 && (state.rng.below(100) as u32) < loss {
+            state.dropped += 1;
+            return;
+        }
+        let extra = state.rng.below((jitter as usize).max(1) + 1) as u64;
+        let now = state.clock;
+        let deliver_at = now + latency + extra;
+        state.log.push_back(PacketRecord {
+            from: self.addr.clone(),
+            to: to.clone(),
+            size: data.len(),
+            at: now,
+        });
+        state.recorded += 1;
+        // The log only holds the most recent packets: a client that runs
+        // the simulator for hours would otherwise collect one record per
+        // packet for the whole lifetime of the process.
+        while state.log.len() > MAX_RECORDED_PACKETS {
+            state.log.pop_front();
+        }
+        if let Some(inbox) = state.inboxes.get_mut(to) {
+            inbox.push_back(SimPacket {
+                deliver_at,
+                from: self.addr.clone(),
+                data: data.to_vec(),
+            });
+        }
+    }
+
+    fn poll(&self, _timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
+        let mut state = self.network.inner.lock().expect("sim network poisoned");
+        let now = state.clock;
+        // Find the packet with the smallest delivery time.
+        let mut best: Option<(usize, u64)> = None;
+        if let Some(inbox) = state.inboxes.get(&self.addr) {
+            for (index, packet) in inbox.iter().enumerate() {
+                match best {
+                    Some((_, best_time)) if best_time <= packet.deliver_at => {}
+                    _ => best = Some((index, packet.deliver_at)),
+                }
+            }
+        }
+        match best {
+            Some((index, deliver_at)) => {
+                if deliver_at > now {
+                    state.clock = deliver_at;
+                }
+                let inbox = state.inboxes.get_mut(&self.addr).expect("inbox");
+                let packet = inbox.remove(index)?;
+                Some((packet.from, packet.data))
+            }
+            None => {
+                state.clock += 1;
+                None
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.network.now_ms()
+    }
+}
+
+/// A real UDP transport.
+pub struct UdpNet {
+    socket: UdpSocket,
+    addr: NodeAddr,
+    inbound: Mutex<Receiver<(NodeAddr, Vec<u8>)>>,
+    outbound: PacketQueue,
+    start: std::time::Instant,
+}
+
+impl UdpNet {
+    /// Bind a UDP socket.
+    pub fn bind(host: &str, port: u16) -> Result<Self> {
+        let socket = UdpSocket::bind((host, port))?;
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let local = socket.local_addr()?;
+        let addr = NodeAddr::new(host, local.port());
+        let (inbound_queue, inbound) = PacketQueue::new(MAX_QUEUED_PACKETS);
+        let reader = socket.try_clone()?;
+        std::thread::spawn(move || {
+            let mut buffer = vec![0u8; 65_535];
+            loop {
+                match reader.recv_from(&mut buffer) {
+                    Ok((read, from)) => {
+                        let packet = (
+                            NodeAddr::new(from.ip().to_string(), from.port()),
+                            buffer[..read].to_vec(),
+                        );
+                        // The packet is dropped when the queue is full: a
+                        // peer that floods the node does not grow its memory.
+                        let _ = inbound_queue.push(packet);
+                    }
+                    // The socket times out while it waits for a packet: that
+                    // is not an error, the thread keeps waiting.  A reader
+                    // that gave up here would stop the node from receiving
+                    // anything after the first pause.
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut => {}
+                    // The socket is closed, the thread has nothing left to do.
+                    Err(_) => break,
+                }
+            }
+        });
+        let (outbound_queue, outbound) = PacketQueue::new(MAX_QUEUED_PACKETS);
+        let writer = socket.try_clone()?;
+        std::thread::spawn(move || {
+            while let Ok((to, data)) = outbound.recv() {
+                let target = match to.host.parse::<std::net::IpAddr>() {
+                    Ok(ip) => std::net::SocketAddr::new(ip, to.port),
+                    Err(_) => continue,
+                };
+                let _ = writer.send_to(&data, target);
+            }
+        });
+        Ok(UdpNet {
+            socket,
+            addr,
+            inbound: Mutex::new(inbound),
+            outbound: outbound_queue,
+            start: std::time::Instant::now(),
+        })
+    }
+
+    /// Local address of the socket.
+    pub fn local_addr(&self) -> Result<NodeAddr> {
+        let local = self.socket.local_addr()?;
+        Ok(NodeAddr::new(local.ip().to_string(), local.port()))
+    }
+}
+
+impl Net for UdpNet {
+    fn my_addr(&self) -> NodeAddr {
+        self.addr.clone()
+    }
+
+    fn send(&self, to: &NodeAddr, data: &[u8]) {
+        // A full queue means that the socket cannot keep up: the packet is
+        // dropped instead of growing the queue.
+        self.outbound.push((to.clone(), data.to_vec()));
+    }
+
+    fn poll(&self, timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
+        self.inbound
+            .lock()
+            .expect("inbound poisoned")
+            .recv_timeout(timeout)
+            .ok()
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+}
+
+/// Resolve a host name into an IP address (helper for the UDP transport).
+pub fn resolve(host: &str) -> Result<std::net::IpAddr> {
+    host.parse::<std::net::IpAddr>()
+        .or_else(|_| {
+            use std::net::ToSocketAddrs;
+            (host, 0)
+                .to_socket_addrs()
+                .map_err(|e| Error::InvalidArgument(format!("cannot resolve '{host}': {e}")))
+                .and_then(|mut addrs| {
+                    addrs
+                        .next()
+                        .map(|addr| addr.ip())
+                        .ok_or_else(|| Error::InvalidArgument(format!("cannot resolve '{host}'")))
+                })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_drops_the_packet() {
+        // A peer that floods the node must not be able to grow its memory
+        // without a bound: the packets that do not fit into the queue are
+        // dropped.
+        let (queue, receiver) = PacketQueue::new(4);
+        for index in 0..4u32 {
+            let packet = (NodeAddr::new("127.0.0.1", 1), vec![index as u8; 8]);
+            assert!(queue.push(packet), "the packet fits into the queue");
+        }
+        let overflow = (NodeAddr::new("127.0.0.1", 1), vec![9u8; 8]);
+        assert!(!queue.push(overflow), "the packet was dropped");
+        // The packets that fit are still queued, in order.
+        for index in 0..4u32 {
+            let packet = receiver.try_recv().expect("the packet is queued");
+            assert_eq!(packet.1, vec![index as u8; 8]);
+        }
+        assert!(receiver.try_recv().is_err(), "the queue is empty");
+    }
+
+    #[test]
+    fn the_log_of_the_simulator_is_bounded() {
+        // A client that runs the simulator for hours would otherwise
+        // collect one record per packet for the whole lifetime of the
+        // process.
+        let network = SimNetwork::new([9u8; 32]);
+        let sender = network.create_node("127.0.0.1");
+        let receiver = network.create_node("127.0.0.1");
+        let target = receiver.my_addr();
+        for _ in 0..(MAX_RECORDED_PACKETS + 100) {
+            sender.send(&target, &[1u8; 16]);
+        }
+        assert!(
+            network.log().len() <= MAX_RECORDED_PACKETS,
+            "the log holds {} records",
+            network.log().len()
+        );
+        // The counter knows the whole traffic, the log is only a sample.
+        assert!(network.recorded_packets() > MAX_RECORDED_PACKETS as u64);
+        network.clear_log();
+        assert!(network.log().is_empty());
+        assert_eq!(network.recorded_packets(), 0);
+    }
+
+    #[test]
+    fn the_udp_transport_keeps_working() {
+        // The bounded queue must not break the transport itself.
+        let Ok(net) = UdpNet::bind("127.0.0.1", 0) else {
+            // A sandbox that does not allow a socket cannot run this test.
+            return;
+        };
+        let target = net.local_addr().expect("the socket has an address");
+        let sender = match UdpSocket::bind(("127.0.0.1", 0)) {
+            Ok(sender) => sender,
+            Err(_) => return,
+        };
+        let payload = vec![7u8; 64];
+        // The socket of the reader has a read timeout: the reader has to
+        // survive it, otherwise the node stops receiving packets after the
+        // first pause.
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = sender.send_to(&payload, (target.host.as_str(), target.port));
+        let mut received = None;
+        for _ in 0..50 {
+            if let Some(packet) = net.poll(Duration::from_millis(20)) {
+                received = Some(packet);
+                break;
+            }
+        }
+        let (_, data) = received.expect("the packet arrived");
+        assert_eq!(data, payload);
+    }
+}

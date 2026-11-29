@@ -1,0 +1,13 @@
+{
+  "name": "blackbox-web-site",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Site of the BlackBox project: the landing page and the browser QA console",
+  "scripts": {
+    "serve": "node server.js",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.48.0"
+  }
+}
