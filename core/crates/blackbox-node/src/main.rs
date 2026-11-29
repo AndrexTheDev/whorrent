@@ -602,7 +602,24 @@ fn demo_shard_db() -> std::sync::Arc<ShardDb> {
             1024 * 1024 * (index as u64 + 1),
             0,
         ));
-        keywords.insert(title.to_lowercase(), index as u32);
+        // The catalogue of the shard is indexed the way the catalogue of
+        // the engine is indexed: the title, every word of the title and
+        // the name of the file.  A shard that indexes the title alone
+        // would not answer for the keyword that the user typed, and the
+        // example of the documentation would not work.
+        keywords.insert(
+            blackbox_core::discovery::normalise_keyword(title),
+            index as u32,
+        );
+        for token in title.split_whitespace() {
+            keywords
+                .entry(blackbox_core::discovery::normalise_keyword(token))
+                .or_insert(index as u32);
+        }
+        keywords.insert(
+            blackbox_core::discovery::normalise_keyword(file_name),
+            index as u32,
+        );
     }
     std::sync::Arc::new(ShardDb::build(slots, &keywords))
 }
@@ -621,6 +638,32 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn the_catalogue_of_the_shard_answers_for_the_keywords_of_the_demo() {
+        // The shard of the demonstration indexes the title, the words of
+        // the title and the name of the file, like the catalogue of the
+        // engine does.  A shard that indexes the title alone does not
+        // answer for the keyword that the user typed, and the example of
+        // the documentation would not work.
+        let db = demo_shard_db();
+        let shard = blackbox_core::discovery::InProcessShard::new(db);
+        let keyword = blackbox_core::discovery::keyword_hash;
+        for word in [
+            "ubuntu",
+            "Ubuntu 24.04 LTS Desktop Image",
+            "ubuntu-24.04-desktop.iso",
+            "debian",
+            "blackbox",
+        ] {
+            assert!(
+                shard
+                    .slot_by_keyword_hash(&keyword(word))
+                    .is_ok(),
+                "the shard does not answer for '{word}'"
+            );
+        }
     }
 
     #[test]
