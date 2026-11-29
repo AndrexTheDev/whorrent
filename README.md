@@ -566,12 +566,12 @@ protocol and not the machine:
   chunks stored     : 3
   messages sent     : 10
   packets sent      : 11
-  packets relayed   : 10
-  packets on the wire: 21
-  onion layers      : 21
-  bytes on the wire : 225505
-  wire overhead     : 2.294 of the payload
-  wall clock        : 0.630 s
+  packets relayed   : 8
+  packets on the wire: 19
+  onion layers      : 19
+  bytes on the wire : 222480
+  wire overhead     : 2.263 of the payload
+  wall clock        : 0.575 s
 ```
 
 The overhead is above two because the answer of a batch travels twice: once
@@ -589,11 +589,12 @@ green pipeline.
 Two of the numbers of the list are **not** a property of the protocol alone.
 The wall clock depends on the machine: the simulator has a virtual clock, so
 the wall clock of the runner says more about the runner than about the
-protocol.  The bytes on the wire move by a handful of bytes from run to run,
-because the private route is drawn from the random seed of the run — the last
-three green pipelines measured 225480, 225484 and 225505 bytes.  The
-overhead of 2.294 is the number that the protocol fixes, and it is the number
-the regression below bounds.
+protocol.  The traffic itself moves with the seed of the run, because the
+private route is drawn from it: the number of onion layers was 19 or 21 in
+the green pipelines of the last week, and the bytes on the wire with it.
+The last seven runs measured between 222480 and 225620 bytes, an overhead
+between 2.263 and 2.295 of the payload.  The overhead stays far below the
+bound of eight that the regression below checks, whatever the route is.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
