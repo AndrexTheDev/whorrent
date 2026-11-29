@@ -101,6 +101,25 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStart(
     })
 }
 
+/// The reason of the last start that failed.
+///
+/// A start that fails answers with `-1`, and the reason of the refusal is
+/// asked for here: the client shows it, otherwise the user does not know
+/// what to change.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStartFailure(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let payload = serde_json::json!({
+            "ok": true,
+            "failure": blackbox_core::ffi::last_start_failure(),
+        });
+        to_java_string(env, &payload.to_string())
+    })
+}
+
 /// Stop an engine.
 #[no_mangle]
 pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStop(

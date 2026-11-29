@@ -464,10 +464,14 @@ environment that can compile Rust, Kotlin and WebAssembly.
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
-`bb_search`, `bb_wipe`, …) for the consumers that cannot use the Rust API.
+`bb_search`, `bb_wipe`, `bb_last_start_failure`, …) for the consumers that
+cannot use the Rust API.
 Every answer of the ABI is a JSON document that says whether the call
 worked, so a caller never has to guess whether an empty answer is an empty
-result or a failure.  Every
+result or a failure.  A start that the core refuses answers with `-1`, and
+the reason of the refusal is asked for with `bb_last_start_failure`: a
+configuration that the core cannot honour has to be named, otherwise the
+user does not know what to change.  Every
 function that reads a buffer of the caller or writes through a pointer of the
 caller is `unsafe` and documents the contract that the caller has to uphold —
 a pointer that is not valid is undefined behaviour, and the type system says
@@ -606,6 +610,7 @@ The transport and the store have their own regressions, they are part of
 | `console.spec.js: a refused search shows its reason` | the results that are on the screen are the ones of the last search: a search that failed says so, otherwise the user reads an empty list as the answer of the index |
 | `console.spec.js: the engine that is replaced is released` | the engine of the console lives in the memory of the module of the browser: an engine that is replaced but not released stays there for the whole life of the tab |
 | `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
+| `ffi::tests::a_start_that_is_refused_names_its_reason` | a start that the core refuses answers with `-1` and nothing else, but the reason of the refusal is asked for with `bb_last_start_failure`: the user has to know what to change |
 
 ### The measurement of a transfer
 

@@ -110,6 +110,28 @@ sealed class NativeResult<out T> {
 /** JSON helpers that translate the native payloads into Kotlin models. */
 object Parsers {
 
+    /**
+     * Parse the answer of `nativeStartFailure`.
+     *
+     * The answer carries the reason of the last start that failed, or
+     * `null` when the last start worked.  A payload that cannot be read
+     * is a failure of the bridge itself.
+     */
+    fun parseStartFailure(raw: String): NativeResult<String?> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the native layer refused to answer")
+            )
+        }
+        if (!root.has("failure") || root.isNull("failure")) {
+            return NativeResult.Success(null)
+        }
+        return NativeResult.Success(root.optString("failure"))
+    }
+
     /** Parse the answer of `nativeSearch`. */
     fun parseSearch(raw: String): NativeResult<List<SearchHit>> {
         val root = runCatching { JSONObject(raw) }.getOrNull()

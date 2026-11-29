@@ -227,4 +227,30 @@ class ParsersTest {
         assertEquals("invariant", failure.code)
         assertEquals("the core stopped unexpectedly", failure.message)
     }
+
+    @Test
+    fun `the reason of a refused start is read`() {
+        // The core names the reason why it did not start: the client shows
+        // it, otherwise the user does not know what to change.
+        val parsed = Parsers.parseStartFailure(
+            """{"ok": true, "failure": "the configuration asks for 1 index shards"}"""
+        )
+        assertTrue(parsed is NativeResult.Success)
+        val reason = (parsed as NativeResult.Success).value
+        assertEquals("the configuration asks for 1 index shards", reason)
+    }
+
+    @Test
+    fun `a start that worked has no reason`() {
+        val parsed = Parsers.parseStartFailure("""{"ok": true, "failure": null}""")
+        assertTrue(parsed is NativeResult.Success)
+        assertNull((parsed as NativeResult.Success).value)
+    }
+
+    @Test
+    fun `a reason that is not JSON is a failure`() {
+        val parsed = Parsers.parseStartFailure("not JSON")
+        assertTrue(parsed is NativeResult.Failure)
+        assertTrue((parsed as NativeResult.Failure).message.isNotBlank())
+    }
 }

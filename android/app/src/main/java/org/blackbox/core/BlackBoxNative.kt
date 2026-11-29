@@ -16,6 +16,15 @@ object BlackBoxNative {
     /** Start the engine and return its handle, or `-1` on failure. */
     external fun nativeStart(configJson: String): Long
 
+    /**
+     * The reason of the last start that failed.
+     *
+     * Returns `{ "ok": true, "failure": <the reason or null> }`.  A start
+     * that fails answers with `-1` only, and the client has to know why
+     * the engine did not start.
+     */
+    external fun nativeStartFailure(): String
+
     /** Stop the engine. */
     external fun nativeStop(handle: Long)
 

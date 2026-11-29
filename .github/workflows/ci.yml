@@ -392,7 +392,7 @@ jobs:
           # client and the seed of a run are covered by their own reports:
           # they have to be there as well, otherwise a test that does not
           # run would pass the pipeline silently.
-          for NAME in NativeBridgeTest ParsersTest EngineSeedTest; do
+          for NAME in NativeBridgeTest ParsersTest EngineSeedTest SettingsInputTest; do
             REPORT=$(find app/build/test-results -name "TEST-*${NAME}.xml" -print -quit)
             if [ -z "$REPORT" ]; then
               echo "::error title=the Android unit tests did not run::the report of ${NAME} is missing"

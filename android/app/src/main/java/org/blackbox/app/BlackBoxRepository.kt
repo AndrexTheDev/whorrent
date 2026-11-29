@@ -138,6 +138,10 @@ class BlackBoxRepository(context: Context) {
                 is NativeBridge.Outcome.Ok -> {
                     val handle = started.value
                     if (handle <= 0L) {
+                        // The core refused the configuration.  It names the
+                        // reason, and the reason is asked for: otherwise
+                        // the user does not know what to change.
+                        failure = startFailureReason()
                         null
                     } else {
                         EngineRun(
@@ -498,6 +502,29 @@ class BlackBoxRepository(context: Context) {
 
     /** The directory that holds the blinded store. */
     fun defaultDataDirectory(): String = "${appContext.filesDir}/blackbox"
+
+    /**
+     * The reason why the core refused to start the engine.
+     *
+     * The core names the reason of a refusal: a configuration that it
+     * cannot honour has to reach the user, otherwise the user does not
+     * know what to change.  A bridge that cannot answer leaves the
+     * reason empty, and the caller falls back to its own message.
+     */
+    private fun startFailureReason(): String? {
+        return when (
+            val answer = NativeBridge.call("start failure") {
+                BlackBoxNative.nativeStartFailure()
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> when (val parsed = Parsers.parseStartFailure(answer.value)) {
+                is NativeResult.Success -> parsed.value
+                is NativeResult.Failure -> null
+            }
+            is NativeBridge.Outcome.Missing -> null
+            is NativeBridge.Outcome.Failed -> null
+        }
+    }
 
     private companion object {
         const val TAG = "BlackBoxRepository"
