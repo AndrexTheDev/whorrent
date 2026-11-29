@@ -416,6 +416,15 @@ fn parse_index_args(args: &[String]) -> Result<u16, String> {
             port = value
                 .parse()
                 .map_err(|_| format!("--port needs a port number, not '{value}'"))?;
+        } else {
+            // An argument that is not understood is a mistake of the caller:
+            // it is named instead of being ignored.  A caller who typed
+            // `--prot 9100` would otherwise get the default port and think
+            // that the shard listens on the port it asked for.
+            return Err(format!(
+                "unknown argument '{}' (the index shard takes --port <number>)",
+                args[index]
+            ));
         }
         index += 1;
     }
@@ -634,6 +643,12 @@ mod tests {
         // well, and not silently turned into the default port.
         let error = parse_index_args(&args(&["--port", "70000"])).expect_err("the port is too big");
         assert!(error.contains("--port"), "unexpected error: {error}");
+        // An argument that is not understood is named instead of being
+        // ignored: a caller who typed `--prot 9100` would otherwise get the
+        // default port and believe that the shard listens on the port it
+        // asked for.
+        let error = parse_index_args(&args(&["--prot", "9100"])).expect_err("the argument is not known");
+        assert!(error.contains("--prot"), "unexpected error: {error}");
     }
 
     #[test]
