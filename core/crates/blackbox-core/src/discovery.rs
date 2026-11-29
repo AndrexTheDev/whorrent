@@ -403,7 +403,7 @@ impl PirBackend for TcpShard {
 }
 
 /// The public keyword directory of the index.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeywordDirectory {
     entries: Vec<([u8; KEYWORD_HASH_LEN], u32)>,
 }
@@ -483,6 +483,29 @@ impl DiscoveryClient {
             )));
         }
         let directory = KeywordDirectory::parse(&directory_raw)?;
+        // The shards have to hold the same directory.  The client combines
+        // the answers of two of them, and the combination only describes
+        // the slot that was asked for if both of them place the keywords
+        // at the same places.  A shard that is behind would answer for
+        // another keyword, and the client would not see it at the moment
+        // of the query.
+        for (number, shard) in shards.iter().enumerate().skip(1) {
+            let raw = shard.keyword_directory()?;
+            if raw.len() > MAX_KEYWORD_DIRECTORY {
+                return Err(Error::Protocol(format!(
+                    "the keyword directory of the shard {number} is {} bytes, at most \
+                     {MAX_KEYWORD_DIRECTORY} are allowed",
+                    raw.len()
+                )));
+            }
+            let other = KeywordDirectory::parse(&raw)?;
+            if other != directory {
+                return Err(Error::Protocol(format!(
+                    "the index shard {number} holds a different keyword directory than the \
+                     first one: the shards have to hold the same index"
+                )));
+            }
+        }
         Ok(DiscoveryClient {
             mode,
             shards,
@@ -712,6 +735,32 @@ mod tests {
         fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
             InProcessShard::new(self.db.clone()).slot_by_keyword_hash(hash)
         }
+    }
+
+    #[test]
+    fn a_shard_that_holds_another_index_is_refused() {
+        // The client combines the answers of two shards, and the
+        // combination only describes the slot that was asked for if both of
+        // them hold the same index.  A shard that is behind would answer
+        // for another keyword, and the client would not see it at the
+        // moment of the query.
+        let db = demo_db();
+        let mut keywords = HashMap::new();
+        keywords.insert("file0".to_string(), 0u32);
+        let other = Arc::new(ShardDb::build(db.slots.clone(), &keywords));
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(InProcessShard::new(db.clone())),
+                Arc::new(InProcessShard::new(other)),
+            ],
+            [7u8; 32],
+        );
+        let error = client.expect_err("the shards do not hold the same index");
+        assert!(
+            error.to_string().contains("directory"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

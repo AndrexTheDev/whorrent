@@ -591,6 +591,7 @@ The transport and the store have their own regressions, they are part of
 | `torrent::tests::a_magnet_that_names_two_contents_is_refused` | a magnet link names one content: a link that names two of them is refused instead of pairing the secret of one content with the content id of the other |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 | `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
+| `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the directories of the shards when it starts |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind |
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port |
@@ -760,6 +761,18 @@ These are not footnotes, they are the most important part of this document.
     fixed one: the deterministic configuration (`EngineConfig::default`)
     keeps its fixed seed and is meant for the tests and for reproducible
     demonstrations only.
+18. **The two shards have to hold the same slots.**  The client combines
+    the answers of the two shards, and the combination only describes the
+    wanted slot if both of them hold the same copy of the index.  The
+    client therefore compares the keyword directories of the shards when
+    it starts and refuses to run when they differ.  That comparison only
+    covers the directory: a shard that holds the same directory but
+    another copy of the slots still answers for another content, and the
+    client finds out when the descriptor of the provider does not match
+    the content id — the transfer is refused with that reason.  The
+    catalogue of the demo replicates the index exactly; a real deployment
+    has to hand the index to the shards without letting them drift apart,
+    and that is not implemented.
 
 ---
 
