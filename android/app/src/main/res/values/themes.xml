@@ -3,6 +3,9 @@
     <style name="Theme.Whorrent" parent="android:Theme.Material.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <!-- The window of the client has the colour of the brand, so that
+             the launch does not flash a white window before the intro
+             takes over. -->
         <item name="android:windowBackground">@color/background</item>
     </style>
 </resources>

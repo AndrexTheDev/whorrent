@@ -73,6 +73,9 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.kotlinx.coroutines.android)
+    // The intro of the client is a Lottie animation that is built from the
+    // same description as the icon of the launcher.
+    implementation(libs.lottie.compose)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     // The unit tests of the client run on the JVM: they cover the parts

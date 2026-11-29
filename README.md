@@ -21,6 +21,8 @@ before you rely on any of it.
   Rust and reached through a small JNI bridge.
 * A **browser QA console** that runs the very same core through a WebAssembly
   binding, so the behaviour can be validated with Chromium.
+* A **landing site** that carries the mark of the project and plays the same
+  intro animation as the application.
 
 ## What it is **not**
 
@@ -272,10 +274,50 @@ core/                      Rust workspace
   crates/whorrent-node/    command line front end (demo, bench, selftest, search, index, info)
   crates/whorrent-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
-web/                       the browser QA console and its Chromium test
+web/                       the site: the landing page and the browser QA console
+assets/brand/              the mark of the project and the intro animation
+tools/build_brand.py       builds every artefact of the brand
 .github/workflows/ci.yml   the build and validation pipeline
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
 ```
+
+---
+
+## The brand of the project
+
+The icon of the launcher, the mark of the landing site and the intro of the
+application are three views of **one** geometry: an open package seen from
+above, with a download arrow that drops into the opening.  The geometry
+lives in `tools/build_brand.py` and nowhere else, so a change of the mark
+has to be made once and every artefact follows:
+
+```bash
+python3 tools/build_brand.py          # write the artefacts
+python3 tools/build_brand.py --check  # fail when they are out of date
+```
+
+The script writes
+
+| artefact | purpose |
+| --- | --- |
+| `assets/brand/whorrent-mark.svg` | the mark of the project |
+| `assets/brand/whorrent-logo-intro.json` | the intro animation |
+| `android/app/src/main/res/drawable/ic_launcher_{foreground,background}.xml` | the adaptive icon |
+| `android/app/src/main/res/mipmap-anydpi*/ic_launcher*.xml` | the icon of the launcher |
+| `android/app/src/main/res/raw/whorrent_logo_intro.json` | the intro of the application |
+| `web/brand/mark.js` | the mark and the timeline for the landing site |
+| `web/brand/whorrent-logo-intro.json` | the intro of the landing site |
+
+The animation is deployed twice and both copies are written from the same
+bytes, so the intro of the page and the intro of the application cannot
+drift apart.  The pipeline checks that with `tools/build_brand.py --check`
+and the browser tests check it a second time.
+
+The application shows the intro **once**, on the very first start of an
+installation, and hands over to the client as soon as the animation is
+over.  It never blocks: the animation is given eight seconds, a failing
+animation is skipped and the screen can be tapped to go on.  The landing
+page plays the same animation with the same rules.
 
 ---
 
@@ -328,7 +370,11 @@ Without that step the application starts, but every call into the core fails
 with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
 pretending to work.
 
-### The browser QA console
+### The site and the browser QA console
+
+The site of the project has two pages: the **landing page** at the root of
+the server (`/`) and the **QA console** under `/index.html`.  Both are
+served by the same dependency free static server.
 
 ```bash
 cd core
@@ -337,8 +383,11 @@ wasm-pack build crates/whorrent-wasm --target web --out-dir ../../../web/pkg --r
 cd ../web
 npm install
 npx playwright install chromium
-npm test          # starts the console and drives it with Chromium
+npm test          # starts the site and drives it with Chromium
 ```
+
+The landing page needs the WebAssembly bundle only for the link to the
+console; the console itself needs it to start the core.
 
 ---
 
@@ -360,7 +409,10 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
-| `npx playwright test tests/server.spec.js` | the static server of the console stays inside its directory and survives a malformed request |
+| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root and survives a malformed request |
+| `npx playwright test tests/landing.spec.js` | the landing page shows the mark of the brand, plays the intro and survives an animation that cannot be loaded |
+| `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
+| `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
 
 ### The C ABI of the core
 

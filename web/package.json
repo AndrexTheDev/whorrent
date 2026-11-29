@@ -1,8 +1,8 @@
 {
-  "name": "whorrent-web-console",
+  "name": "whorrent-web-site",
   "version": "0.1.0",
   "private": true,
-  "description": "Browser QA console of the Whorrent core, driven by Chromium through Playwright",
+  "description": "Site of the Whorrent project: the landing page and the browser QA console",
   "scripts": {
     "serve": "node server.js",
     "test": "playwright test"

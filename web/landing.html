@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Whorrent &mdash; a private content client</title>
+    <meta name="description" content="Whorrent is an experimental private content client for Android: blind discovery, a private transport and a blinded store, built on a Rust core.">
+    <meta name="color-scheme" content="dark">
+    <link rel="icon" type="image/svg+xml" href="./brand/whorrent-mark.svg">
+    <link rel="stylesheet" href="./landing.css">
+</head>
+<body>
+
+<!-- The intro of the brand.  It stays hidden until the script starts it,
+     so a page without a script is a page that works. -->
+<div class="intro" id="intro" hidden>
+    <div class="intro__mark" id="intro-mark"></div>
+    <p class="intro__label">Whorrent is starting</p>
+</div>
+
+<header class="site-header">
+    <a class="brand" href="./landing.html">
+        <span class="brand__mark" data-brand-mark></span>
+        <span class="brand__name">Whorrent</span>
+    </a>
+    <nav class="site-nav" aria-label="Sections">
+        <a href="#layers">How it works</a>
+        <a href="#clients">The clients</a>
+        <a href="#limits">Limits</a>
+        <a class="site-nav__console" href="./index.html">QA console</a>
+    </nav>
+</header>
+
+<main>
+    <section class="hero">
+        <div class="hero__mark" data-brand-mark></div>
+        <p class="hero__eyebrow">Research prototype &middot; Android &middot; Rust core</p>
+        <h1>Whorrent</h1>
+        <p class="hero__tagline">
+            A private content client.  The metadata lookup and the transfer
+            must not reveal who is talking to whom &mdash; not to the index,
+            not to the peers and not to the network operator.
+        </p>
+        <p class="hero__actions">
+            <a class="button button-primary" href="#clients">Get the client</a>
+            <a class="button" href="./index.html">Open the QA console</a>
+        </p>
+        <p class="hero__note">
+            No Tor, no VPN, no proxy: the privacy comes from the protocol
+            itself.
+        </p>
+    </section>
+
+    <section class="section" id="layers">
+        <h2>How it works</h2>
+        <p class="section__lead">
+            The core follows four layers.  The Android application only
+            renders state; every cryptographic and network decision is taken
+            in Rust.
+        </p>
+        <div class="cards">
+            <article class="card">
+                <h3>Zero knowledge discovery</h3>
+                <p>
+                    The query is split into two independent PIR queries over
+                    GF(2&#8312;&#8312;).  No shard ever sees the keyword, not
+                    even in combination with the other one.
+                </p>
+            </article>
+            <article class="card">
+                <h3>Embedded private transport</h3>
+                <p>
+                    The safety route of the sender and the private route of
+                    the receiver are compiled into one route with one onion
+                    layer per hop: X25519 key agreement and
+                    ChaCha20-Poly1305 on every hop.
+                </p>
+            </article>
+            <article class="card">
+                <h3>Plausible deniability storage</h3>
+                <p>
+                    Every stored byte is XOR blinded with a shared mask pool.
+                    The store is indistinguishable from noise, and the
+                    forensic audit proves it.
+                </p>
+            </article>
+            <article class="card">
+                <h3>Adaptive mid latency mode</h3>
+                <p>
+                    Fixed size tunnel frames, jitter per hop and rate
+                    shaping keep the shape of the traffic unremarkable.  The
+                    privacy level makes the trade-off explicit.
+                </p>
+            </article>
+        </div>
+    </section>
+
+    <section class="section" id="clients">
+        <h2>The clients</h2>
+        <div class="cards">
+            <article class="card">
+                <h3>The Android application</h3>
+                <p>
+                    Kotlin and Jetpack Compose: blind search, transfers, a
+                    privacy dashboard, the adversarial self test and the
+                    settings.  The native core is reached through a small
+                    JNI bridge.
+                </p>
+                <p>
+                    <a class="link" href="https://github.com/AndrexTheDev/whorrent#the-android-application">Build it from the source</a>
+                </p>
+            </article>
+            <article class="card">
+                <h3>The browser QA console</h3>
+                <p>
+                    The very same Rust core, reached through a WebAssembly
+                    binding instead of JNI.  It mirrors the five screens of
+                    the application, so the behaviour of the core can be
+                    validated with a browser.
+                </p>
+                <p>
+                    <a class="link" href="./index.html">Open the QA console</a>
+                </p>
+            </article>
+        </div>
+    </section>
+
+    <section class="section section-limits" id="limits">
+        <h2>Honest limits</h2>
+        <p class="section__lead">
+            These are not footnotes, they are the most important part of the
+            project.
+        </p>
+        <ul class="limits">
+            <li>
+                Whorrent is <strong>not</strong> a BitTorrent client: the
+                wire protocol is not implemented and the container format is
+                private.
+            </li>
+            <li>
+                It does <strong>not</strong> use Tor, a VPN, a proxy or any
+                other classical anonymity network.
+            </li>
+            <li>
+                It does <strong>not</strong> guarantee anonymity.  Privacy,
+                overhead and latency cannot all be low at the same time.
+            </li>
+            <li>
+                It has <strong>not</strong> been audited by an independent
+                party.
+            </li>
+        </ul>
+    </section>
+</main>
+
+<footer class="site-footer">
+    <p>
+        Whorrent is written in Rust and Kotlin and is released under
+        MIT&nbsp;OR&nbsp;Apache-2.0.
+    </p>
+    <p>
+        <a class="link" href="https://github.com/AndrexTheDev/whorrent">The source on GitHub</a>
+    </p>
+</footer>
+
+<script type="module" src="./landing.js"></script>
+</body>
+</html>

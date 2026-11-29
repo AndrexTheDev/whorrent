@@ -16,10 +16,14 @@ android/captures/
 # Generated native libraries (built by the CI with cargo-ndk)
 android/app/src/main/jniLibs/
 
-# Node (the browser QA console)
+# Node (the site and the browser QA console)
 node_modules/
 web/node_modules/
 web/dist/
+
+# The reports of the browser tests
+web/playwright-report/
+web/test-results/
 
 # Operating system
 .DS_Store

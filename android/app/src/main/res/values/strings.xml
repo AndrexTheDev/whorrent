@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Whorrent</string>
+    <!-- The description of the intro, it is read by the screen reader
+         while the animation is on the screen. -->
+    <string name="brand_intro_description">Whorrent is starting</string>
+    <!-- The description of the mark, it names the app in the launcher. -->
+    <string name="brand_mark_description">The Whorrent mark</string>
 </resources>

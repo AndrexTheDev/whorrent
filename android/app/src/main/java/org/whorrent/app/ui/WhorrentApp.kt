@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import org.whorrent.app.Intro
+import org.whorrent.app.IntroPreferences
 import org.whorrent.app.ui.screens.AuditScreen
 import org.whorrent.app.ui.screens.PrivacyScreen
 import org.whorrent.app.ui.screens.SearchScreen
@@ -50,31 +52,49 @@ fun WhorrentApp() {
 
     val status by viewModel.status.collectAsStateWithLifecycle()
 
+    // The intro is the target of the start of the client: it shows the mark
+    // of the project once, on the very first start of an installation.
+    val preferences = remember(context) { IntroPreferences(context) }
+    var introVisible by remember {
+        mutableStateOf(Intro.shouldShow(preferences.wasShown()))
+    }
+
     LaunchedEffect(Unit) {
         viewModel.ensureStarted()
     }
 
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                Destination.values().forEach { entry ->
-                    NavigationBarItem(
-                        selected = destination == entry,
-                        onClick = { destination = entry },
-                        icon = { Icon(entry.icon, contentDescription = entry.label) },
-                        label = { Text(entry.label) }
-                    )
+    if (introVisible) {
+        // The core starts while the intro is on the screen, so that the
+        // client is ready when the intro hands over.
+        BrandIntro(
+            onFinished = {
+                preferences.markShown()
+                introVisible = false
+            }
+        )
+    } else {
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    Destination.values().forEach { entry ->
+                        NavigationBarItem(
+                            selected = destination == entry,
+                            onClick = { destination = entry },
+                            icon = { Icon(entry.icon, contentDescription = entry.label) },
+                            label = { Text(entry.label) }
+                        )
+                    }
                 }
             }
-        }
-    ) { padding ->
-        val modifier = Modifier.padding(padding)
-        when (destination) {
-            Destination.SEARCH -> SearchScreen(viewModel, modifier)
-            Destination.TRANSFERS -> TransfersScreen(viewModel, modifier)
-            Destination.PRIVACY -> PrivacyScreen(viewModel, modifier, status)
-            Destination.AUDIT -> AuditScreen(viewModel, modifier)
-            Destination.SETTINGS -> SettingsScreen(viewModel, modifier)
+        ) { padding ->
+            val modifier = Modifier.padding(padding)
+            when (destination) {
+                Destination.SEARCH -> SearchScreen(viewModel, modifier)
+                Destination.TRANSFERS -> TransfersScreen(viewModel, modifier)
+                Destination.PRIVACY -> PrivacyScreen(viewModel, modifier, status)
+                Destination.AUDIT -> AuditScreen(viewModel, modifier)
+                Destination.SETTINGS -> SettingsScreen(viewModel, modifier)
+            }
         }
     }
 }

@@ -45,6 +45,13 @@ test.describe('the console server', () => {
         expect(response.body).toContain('Whorrent');
     });
 
+    test('it serves the landing page at the root of the site', async () => {
+        const response = await rawGet('/');
+        expect(response.status).toBe(200);
+        expect(response.body).toContain('landing.css');
+        expect(response.body).toContain('Whorrent');
+    });
+
     test('it refuses to serve a file outside of its directory', async () => {
         // A sibling directory whose name starts with the same characters as
         // the directory of the console: a comparison of the prefixes would

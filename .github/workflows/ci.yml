@@ -16,6 +16,24 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  brand:
+    name: Brand (the artefacts are in sync)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the artefacts of the brand
+        run: |
+          set -o pipefail
+          # The icon of the launcher, the mark of the landing site and the
+          # intro of the client are built by one script.  The script has to
+          # agree with the artefacts that are committed, otherwise the
+          # three views of the brand drift apart.
+          python3 tools/build_brand.py --check 2>&1 | tee /tmp/brand.log || {
+            echo "::error title=the brand is out of date::run `python3 tools/build_brand.py` and commit the result"
+            exit 1
+          }
+
   core:
     name: Rust core (build + unit tests)
     runs-on: ubuntu-latest

@@ -1,13 +1,15 @@
-// A dependency free static server for the browser QA console.
+// A dependency free static server for the site of Whorrent.
 //
-// The console is a module based web application, therefore it has to be
-// served over HTTP (a `file://` URL would be blocked by the browser).
+// The site has two pages: the landing page is the root of the server and
+// the QA console lives in index.html.  Both are module based web
+// applications, therefore they have to be served over HTTP (a `file://` URL
+// would be blocked by the browser).
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-// The console lives in this directory (index.html, main.js, styles.css, pkg).
+// The site lives in this directory (landing.html, index.html, brand, pkg).
 const root = path.resolve(__dirname);
 const port = Number(process.env.PORT || 8099);
 
@@ -62,7 +64,9 @@ const server = http.createServer((request, response) => {
     }
     let file;
     if (url.pathname === '/' || url.pathname === '') {
-        file = path.join(root, 'index.html');
+        // The root of the server is the landing page of the project, the
+        // QA console stays reachable under its own name.
+        file = path.join(root, 'landing.html');
     } else {
         file = resolveFile(url.pathname);
     }
@@ -86,5 +90,6 @@ const server = http.createServer((request, response) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-    console.log(`the Whorrent QA console is served on http://127.0.0.1:${port}`);
+    console.log(`the Whorrent site is served on http://127.0.0.1:${port}`);
+    console.log(`the QA console is served on http://127.0.0.1:${port}/index.html`);
 });

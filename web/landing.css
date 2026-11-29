@@ -1,0 +1,333 @@
+/* The landing site of Whorrent.
+ *
+ * The colours are the palette of the brand, see tools/build_brand.py.  The
+ * surface of the page is the surface of the launcher icon and of the
+ * intro, so the page and the application look like one thing.
+ */
+
+:root {
+    color-scheme: dark;
+    --surface: #080b11;
+    --surface-raised: #0e1219;
+    --surface-line: #1c222b;
+    --text: #e4e8ee;
+    --muted: #97a1b6;
+    --accent: #85fd0f;
+    --accent-ink: #101800;
+    --mark: #ffffff;
+    --mark-shaded: #ced5df;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html {
+    scroll-behavior: smooth;
+}
+
+body {
+    margin: 0;
+    background: var(--surface);
+    color: var(--text);
+    font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.6;
+}
+
+a {
+    color: inherit;
+}
+
+.site-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 18px 28px;
+    border-bottom: 1px solid var(--surface-line);
+    background: var(--surface-raised);
+}
+
+.brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    text-decoration: none;
+}
+
+.brand__mark {
+    display: block;
+    width: 34px;
+    height: 34px;
+}
+
+.brand__name {
+    font-size: 19px;
+}
+
+.site-nav {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    font-size: 14px;
+}
+
+.site-nav a {
+    color: var(--muted);
+    text-decoration: none;
+}
+
+.site-nav a:hover,
+.site-nav a:focus-visible {
+    color: var(--text);
+}
+
+.site-nav__console {
+    border: 1px solid var(--surface-line);
+    border-radius: 999px;
+    padding: 6px 14px;
+}
+
+/* The intro of the brand. */
+
+.intro {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    background: var(--surface);
+}
+
+.intro[hidden] {
+    display: none;
+}
+
+/* The container has the shape of the animation, so that the mark of the
+ * page is the mark of the Android client, in the same size. */
+.intro__mark {
+    width: min(78vw, 360px);
+    aspect-ratio: 9 / 16;
+}
+
+.intro__mark .lottie {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.intro__label {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+/* The hero. */
+
+.hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 14px;
+    padding: 84px 24px 72px;
+    border-bottom: 1px solid var(--surface-line);
+}
+
+.hero__mark {
+    width: min(42vw, 260px);
+    aspect-ratio: 1 / 1;
+    margin-bottom: 8px;
+}
+
+.hero__mark svg,
+.brand__mark svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.hero__eyebrow {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+
+.hero h1 {
+    margin: 0;
+    font-size: clamp(38px, 7vw, 62px);
+    letter-spacing: -0.02em;
+    line-height: 1.05;
+}
+
+.hero__tagline {
+    margin: 0;
+    max-width: 620px;
+    color: var(--muted);
+    font-size: 18px;
+}
+
+.hero__actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 14px;
+    margin: 14px 0 0;
+}
+
+.hero__note {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.button {
+    display: inline-block;
+    border: 1px solid var(--surface-line);
+    border-radius: 10px;
+    padding: 11px 22px;
+    color: var(--text);
+    font-size: 15px;
+    text-decoration: none;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+
+.button:hover,
+.button:focus-visible {
+    border-color: var(--muted);
+}
+
+.button-primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+}
+
+.button-primary:hover,
+.button-primary:focus-visible {
+    background: #a1ff45;
+    border-color: #a1ff45;
+}
+
+/* The sections. */
+
+.section {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 64px 24px;
+}
+
+.section h2 {
+    margin: 0 0 10px;
+    font-size: 28px;
+    letter-spacing: -0.01em;
+}
+
+.section__lead {
+    margin: 0 0 30px;
+    max-width: 720px;
+    color: var(--muted);
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 18px;
+}
+
+.card {
+    border: 1px solid var(--surface-line);
+    border-radius: 14px;
+    padding: 22px;
+    background: var(--surface-raised);
+}
+
+.card h3 {
+    margin: 0 0 8px;
+    font-size: 17px;
+}
+
+.card p {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 15px;
+}
+
+.card p:last-child {
+    margin-bottom: 0;
+}
+
+.link {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.link:hover,
+.link:focus-visible {
+    text-decoration: underline;
+}
+
+.section-limits .limits {
+    margin: 0;
+    padding-left: 20px;
+    color: var(--muted);
+}
+
+.section-limits .limits li {
+    margin-bottom: 10px;
+}
+
+.section-limits strong {
+    color: var(--text);
+}
+
+.site-footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 12px;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 28px 24px 48px;
+    border-top: 1px solid var(--surface-line);
+    color: var(--muted);
+    font-size: 14px;
+}
+
+.site-footer p {
+    margin: 0;
+}
+
+@media (max-width: 720px) {
+    .site-header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 12px;
+    }
+
+    .site-nav {
+        flex-wrap: wrap;
+        gap: 16px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+
+    .button {
+        transition: none;
+    }
+}
