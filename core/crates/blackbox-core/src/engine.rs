@@ -1355,7 +1355,6 @@ impl Engine {
                     );
                     continue;
                 }
-
             };
             if chunks.is_empty() {
                 // The provider answered, but it did not send a single
