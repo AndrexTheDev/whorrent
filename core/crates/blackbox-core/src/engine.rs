@@ -416,7 +416,9 @@ pub struct Diagnostics {
     /// Packets that were dropped because they could not be understood.
     ///
     /// A malformed packet is never answered, but it is counted: a packet
-    /// that disappears without a trace is a failure nobody can see.
+    /// that disappears without a trace is a failure nobody can see.  The
+    /// packets that the transport could not hand over are counted as
+    /// well.
     pub packets_dropped: u64,
     /// Statistics of the blinded store.
     pub store: StoreStats,

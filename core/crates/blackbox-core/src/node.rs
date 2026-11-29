@@ -379,7 +379,9 @@ pub struct NodeStats {
     /// Packets that were dropped because they could not be understood.
     ///
     /// A malformed packet is never answered, but it is counted: a packet
-    /// that disappears without a trace is a failure nobody can see.
+    /// that disappears without a trace is a failure nobody can see.  The
+    /// packets that the transport could not hand over are counted as
+    /// well.
     pub packets_dropped: u64,
     /// Sizes of the frames this node emitted (used by the padding invariant).
     ///
@@ -586,7 +588,14 @@ impl Node {
 
     /// Statistics of this node.
     pub fn stats(&self) -> NodeStats {
-        crate::guard::lock(&self.stats).clone()
+        let mut stats = crate::guard::lock(&self.stats).clone();
+        // The transport drops packets as well: a queue that is full or a
+        // socket that refuses the packet.  Such a packet never reaches
+        // the node, so the node cannot count it.  The number of the
+        // dropped packets has to cover both, otherwise it tells half of
+        // the story.
+        stats.packets_dropped += self.net.dropped_packets();
+        stats
     }
 
     /// Our published private route.

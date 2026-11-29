@@ -201,7 +201,9 @@ process with the answers.
   flooded with packets drops the ones that do not fit into its queue, the
   same way a socket drops the packets that do not fit into its own buffer.
   A queue that grows without a bound would let a peer that sends faster
-  than the node processes exhaust the memory of the node.
+  than the node processes exhaust the memory of the node.  Every packet
+  that the transport cannot hand over is counted: a packet that
+  disappears without a trace is a failure nobody can see.
 * The **reader of the UDP socket survives its read timeout**.  The socket
   wakes up every 200 milliseconds while it waits for a packet; a reader
   that treated that as an error would stop the node from receiving
@@ -568,6 +570,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
 | `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
 | `node::tests::a_packet_that_cannot_be_understood_is_counted` | a malformed packet is dropped without an answer, but it is counted: a packet that disappears without a trace is a failure nobody can see |
+| `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
