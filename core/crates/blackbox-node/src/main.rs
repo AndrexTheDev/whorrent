@@ -25,6 +25,15 @@ use blackbox_core::sim;
 /// Largest request that an index shard accepts.
 const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
 
+/// Number of the connections that an index shard serves at the same time.
+///
+/// The shard reads one request per connection and answers it, so the
+/// number of the threads is the number of the connections that are open.
+/// A client that opens a thousand connections must not be able to exhaust
+/// the threads of the process, so the number is bounded and a connection
+/// beyond the bound is closed without an answer.
+const MAX_SHARD_CONNECTIONS: usize = 64;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
@@ -391,14 +400,27 @@ fn index_server(args: &[String]) -> Result<(), String> {
         "index shard listening on 127.0.0.1:{port} with {} slots",
         db.slot_count()
     );
+    // The number of the connections that are served at the same time is
+    // bounded: every connection costs a thread, and a client that opens
+    // thousands of them must not be able to exhaust the process.
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
             Err(_) => continue,
         };
+        let served = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if served >= MAX_SHARD_CONNECTIONS {
+            // The bound is reached: the connection is closed without an
+            // answer.
+            connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
         let db = db.clone();
+        let connections = connections.clone();
         std::thread::spawn(move || {
             let _ = handle_shard_client(stream, db);
+            connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
     Ok(())

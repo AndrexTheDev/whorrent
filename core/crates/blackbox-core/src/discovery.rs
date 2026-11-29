@@ -354,6 +354,15 @@ impl TcpShard {
         if &response_header[0..4] != SHARD_MAGIC {
             return Err(Error::Protocol("shard answered with a foreign magic".into()));
         }
+        // The answer names the operation it belongs to.  A shard that
+        // answers a blind query with the slot count would be read as an
+        // answer of the query, so the opcode is checked.
+        if response_header[4] != opcode {
+            return Err(Error::Protocol(format!(
+                "shard answered the operation 0x{:02x} with the operation 0x{:02x}",
+                opcode, response_header[4]
+            )));
+        }
         let len = u32::from_le_bytes([
             response_header[5],
             response_header[6],
@@ -904,5 +913,41 @@ mod tests {
         let body = read_framed_body(&mut reader, 0).expect("an empty body is not an error");
         assert!(body.is_empty());
         assert_eq!(reader.largest_read, 0);
+    }
+
+    #[test]
+    fn a_shard_that_answers_another_operation_is_refused() {
+        // The answer of a shard names the operation it belongs to.  A shard
+        // that answers a blind query with the slot count would be read as
+        // an answer of the query, and the client would combine two
+        // different things into one slot.
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the listener binds");
+        let address = listener.local_addr().expect("the address is known");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a client connects");
+            let mut header = [0u8; 9];
+            stream.read_exact(&mut header).expect("the header arrives");
+            // The answer names the operation 0x01 although the client
+            // asked for the operation 0x02.
+            let mut response = Vec::new();
+            response.extend_from_slice(SHARD_MAGIC);
+            response.push(0x01);
+            response.extend_from_slice(&4u32.to_le_bytes());
+            response.extend_from_slice(&[0u8; 4]);
+            stream.write_all(&response).expect("the answer is sent");
+            stream.flush().expect("the answer is flushed");
+        });
+
+        let shard = TcpShard::new(address.to_string());
+        let error = shard
+            .blind_query(&[1u8; 8])
+            .expect_err("an answer of another operation is refused");
+        assert!(
+            error.to_string().contains("operation"),
+            "unexpected error: {error}"
+        );
+        server.join().expect("the server finishes");
     }
 }

@@ -267,7 +267,10 @@ frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
 they are out of range.  A configuration that asks for a frame size of a
 gigabyte would cost one allocation of that size per frame, and a
 configuration that asks for a million nodes would reserve a million keys and
-queues — neither is a value the engine honours.
+queues — neither is a value the engine honours.  A configuration that asks
+for fewer than two index shards is refused as well: the split PIR is only
+private with two independent operators, and a client that was raised to two
+shards in silence would believe in a privacy it does not have.
 
 The engine also refuses a configuration that asks it to run without its
 in-process overlay (`overlay: false`): the directory answers the blind
@@ -485,7 +488,19 @@ addresses it is derived from the secret of the content.  The way out is the
 wipe: `Engine::wipe_store` removes every file of the store and forgets the
 transfers.  It is reachable from the settings of the Android client, from
 the settings of the browser QA console and from the command line
-(`blackbox-node wipe [directory]`).
+(`blackbox-node wipe [directory]`).  The command erases, it does not create: a
+path that was typed wrong leaves no directory behind.
+
+### The index shard of the command line is bounded
+
+`blackbox-node index` serves the split PIR of the demo over TCP.  Every
+connection costs a thread, so the number of the connections that are served
+at the same time is bounded: a client that opens thousands of them is
+refused instead of exhausting the process.  The length of a request comes
+from the network and is bounded as well, the body is read in pieces instead
+of being reserved, and the answer of a shard names the operation it belongs
+to — an answer of another operation is refused by the client instead of
+being read as the answer of the query.
 
 ### The forensic audit is not repeated for the same bytes
 
@@ -557,6 +572,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::a_configuration_with_one_index_shard_is_refused` | a single operator sees the whole query: a configuration that asks for one shard is refused instead of being raised to two in silence |
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
+| `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind |
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
