@@ -335,6 +335,26 @@ jobs:
           fi
           echo "the report of the session test names $CASES cases"
 
+          # The guard around the native library and the JSON boundary of
+          # the client are covered by their own reports: they have to be
+          # there as well, otherwise a test that does not run would pass
+          # the pipeline silently.
+          for NAME in NativeBridgeTest ParsersTest; do
+            REPORT=$(find app/build/test-results -name "TEST-*${NAME}.xml" -print -quit)
+            if [ -z "$REPORT" ]; then
+              echo "::error title=the Android unit tests did not run::the report of ${NAME} is missing"
+              ls -R app/build/test-results || true
+              exit 1
+            fi
+            CASES=$(grep -c "<testcase" "$REPORT" || true)
+            if [ "$CASES" -lt 1 ]; then
+              echo "::error title=the Android unit tests did not run::the report of ${NAME} names $CASES cases, at least one is expected"
+              cat "$REPORT"
+              exit 1
+            fi
+            echo "the report of ${NAME} names $CASES cases"
+          done
+
       - name: Inspect the APK
         working-directory: android
         run: |

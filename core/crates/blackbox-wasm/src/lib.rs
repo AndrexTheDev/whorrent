@@ -128,6 +128,14 @@ impl BlackBoxEngine {
         }
     }
 
+    /// Remove every blinded file of the engine and forget its transfers.
+    pub fn wipe(&self) -> String {
+        match self.engine.wipe_store() {
+            Ok(forgotten) => ok_json(&serde_json::json!({ "forgotten": forgotten })),
+            Err(error) => error_json(&error),
+        }
+    }
+
     /// Run the adversarial self test.
     #[wasm_bindgen(js_name = selfTest)]
     pub fn self_test() -> String {

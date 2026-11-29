@@ -43,6 +43,13 @@ object BlackBoxNative {
     /** Cancel a transfer and wipe the blinded data. */
     external fun nativeCancel(handle: Long, id: String): String
 
+    /**
+     * Remove every blinded file of the engine.
+     *
+     * Returns `{ "ok": true, "forgotten": <number of transfers> }`.
+     */
+    external fun nativeWipe(handle: Long): String
+
     /** Version of the native core. */
     external fun nativeVersion(): String
 }

@@ -264,6 +264,15 @@ async function applySettings() {
     config.privacy = state.privacy;
     config.background_threads = false;
     state.engine = BlackBoxEngine.start(JSON.stringify(config));
+    // The engine that is replaced knows nothing about the transfers of its
+    // predecessor.  The screen must not show them any more and the user
+    // has to know that the transfers were stopped.
+    const notice = $('settings-notice');
+    if (notice) {
+        notice.textContent =
+            'The engine was restarted. The transfers were stopped and their blinded data ' +
+            'stays on the disk until the store is erased.';
+    }
     setEngineState('ready', 'ok');
     await refreshAll();
 }
@@ -279,6 +288,34 @@ async function refreshDiagnostics() {
 async function refreshAll() {
     await refreshDiagnostics();
     await refreshTransfers();
+}
+
+// ------------------------------------------------------- transfer commands ---
+
+/**
+ * Run a command of a transfer.
+ *
+ * The engine answers every command with a document that says whether it
+ * worked.  A command that was refused has to reach the user, otherwise the
+ * console would show a state that the engine does not have.
+ *
+ * @returns {boolean} true when the command was carried out.
+ */
+function runTransferCommand(action, id) {
+    let payload;
+    if (action === 'pause') payload = parse(state.engine.pause(id));
+    if (action === 'resume') payload = parse(state.engine.resume(id));
+    // A cancellation that could not remove the blinded data keeps the
+    // torrent in the list, the reason is shown to the user.
+    if (action === 'cancel') payload = parse(state.engine.cancel(id));
+    if (!payload || !payload.ok) {
+        setEngineState(describeError(payload), 'error');
+        refreshTransfers();
+        return false;
+    }
+    setEngineState('ready', 'ok');
+    refreshTransfers();
+    return true;
 }
 
 // ------------------------------------------------------------------ boot ---
@@ -326,19 +363,18 @@ function connectActions() {
             document.querySelector('.tab[data-tab="transfers"]').click();
             refreshTransfers();
         } else if (action === 'pause' || action === 'resume' || action === 'cancel') {
-            const id = target.dataset.torrent;
-            if (action === 'pause') state.engine.pause(id);
-            if (action === 'resume') state.engine.resume(id);
-            if (action === 'cancel') {
-                // A cancellation that could not remove the blinded data keeps
-                // the torrent in the list, the reason is shown to the user.
-                const payload = parse(state.engine.cancel(id));
-                if (!payload.ok) {
-                    setEngineState(describeError(payload), 'error');
-                    return;
-                }
+            runTransferCommand(action, target.dataset.torrent);
+        } else if (action === 'wipe') {
+            // The store of the engine outlives the engine: the erase button
+            // removes the files that a restart left behind.
+            const payload = parse(state.engine.wipe());
+            if (!payload.ok) {
+                setEngineState(describeError(payload), 'error');
+                return;
             }
-            refreshTransfers();
+            const forgotten = payload.value && payload.value.forgotten ? payload.value.forgotten : 0;
+            setEngineState(`the blinded store is empty, ${forgotten} transfer(s) forgotten`, 'ok');
+            refreshAll();
         }
     });
 }
@@ -362,6 +398,9 @@ async function boot() {
         // reason of a failure is written by a peer and has to reach the
         // page as text.
         window.__blackboxRenderTransfers = renderTransfers;
+        // The command of a transfer is exposed as well: a command that the
+        // engine refused has to reach the user.
+        window.__blackboxCommand = runTransferCommand;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

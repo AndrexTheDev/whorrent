@@ -170,7 +170,7 @@ impl SimNetwork {
 
     /// Register a new endpoint and return its handle.
     pub fn create_node(&self, host: &str) -> SimHandle {
-        let mut state = self.inner.lock().expect("sim network poisoned");
+        let mut state = crate::guard::lock(&*self.inner);
         let port = 40_000 + state.endpoints.len() as u16;
         let addr = NodeAddr::new(host, port);
         state.endpoints.insert(addr.clone(), EndpointState::default());
@@ -183,14 +183,14 @@ impl SimNetwork {
 
     /// Change the behaviour of an endpoint (used by the QA scenarios).
     pub fn set_endpoint(&self, addr: &NodeAddr, state: EndpointState) {
-        let mut guard = self.inner.lock().expect("sim network poisoned");
+        let mut guard = crate::guard::lock(&*self.inner);
         guard.endpoints.insert(addr.clone(), state);
     }
 
     /// Split the network into two partitions (or merge them again with
     /// `partition: None`).
     pub fn set_partition(&self, addr: &NodeAddr, partition: Option<u32>) {
-        let mut guard = self.inner.lock().expect("sim network poisoned");
+        let mut guard = crate::guard::lock(&*self.inner);
         if let Some(endpoint) = guard.endpoints.get_mut(addr) {
             endpoint.partition = partition;
         }
@@ -198,12 +198,12 @@ impl SimNetwork {
 
     /// Current virtual time in milliseconds.
     pub fn now_ms(&self) -> u64 {
-        self.inner.lock().expect("sim network poisoned").clock
+        crate::guard::lock(&*self.inner).clock
     }
 
     /// Total number of packets that were dropped so far.
     pub fn dropped_packets(&self) -> u64 {
-        self.inner.lock().expect("sim network poisoned").dropped
+        crate::guard::lock(&*self.inner).dropped
     }
 
     /// The recorded packets (used by the QA scenarios).
@@ -212,9 +212,7 @@ impl SimNetwork {
     /// simulator for hours would otherwise collect one record per packet
     /// for the whole lifetime of the process.
     pub fn log(&self) -> Vec<PacketRecord> {
-        self.inner
-            .lock()
-            .expect("sim network poisoned")
+        crate::guard::lock(&*self.inner)
             .log
             .iter()
             .cloned()
@@ -223,12 +221,12 @@ impl SimNetwork {
 
     /// The number of packets that were recorded in total.
     pub fn recorded_packets(&self) -> u64 {
-        self.inner.lock().expect("sim network poisoned").recorded
+        crate::guard::lock(&*self.inner).recorded
     }
 
     /// Forget the recorded packets.
     pub fn clear_log(&self) {
-        let mut state = self.inner.lock().expect("sim network poisoned");
+        let mut state = crate::guard::lock(&*self.inner);
         state.log.clear();
         state.recorded = 0;
     }
@@ -246,7 +244,7 @@ impl Net for SimHandle {
     }
 
     fn send(&self, to: &NodeAddr, data: &[u8]) {
-        let mut state = self.network.inner.lock().expect("sim network poisoned");
+        let mut state = crate::guard::lock(&*self.network.inner);
         let (alive, loss, latency, jitter, partition_a, partition_b) = {
             let from = state.endpoints.get(&self.addr).copied().unwrap_or_default();
             let to_state = state.endpoints.get(to).copied().unwrap_or_default();
@@ -297,7 +295,7 @@ impl Net for SimHandle {
     }
 
     fn poll(&self, _timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
-        let mut state = self.network.inner.lock().expect("sim network poisoned");
+        let mut state = crate::guard::lock(&*self.network.inner);
         let now = state.clock;
         // Find the packet with the smallest delivery time.
         let mut best: Option<(usize, u64)> = None;
@@ -314,7 +312,14 @@ impl Net for SimHandle {
                 if deliver_at > now {
                     state.clock = deliver_at;
                 }
-                let inbox = state.inboxes.get_mut(&self.addr).expect("inbox");
+                // The inbox of the endpoint always exists, it is created
+                // with the endpoint.  A missing inbox is not a reason to
+                // end the process of the caller: there is simply nothing
+                // to deliver.
+                let inbox = match state.inboxes.get_mut(&self.addr) {
+                    Some(inbox) => inbox,
+                    None => return None,
+                };
                 let packet = inbox.remove(index)?;
                 Some((packet.from, packet.data))
             }
@@ -412,9 +417,7 @@ impl Net for UdpNet {
     }
 
     fn poll(&self, timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
-        self.inbound
-            .lock()
-            .expect("inbound poisoned")
+        crate::guard::lock(&self.inbound)
             .recv_timeout(timeout)
             .ok()
     }

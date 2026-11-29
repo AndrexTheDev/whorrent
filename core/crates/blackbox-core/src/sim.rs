@@ -875,11 +875,7 @@ pub fn scenario_route_flood() -> Result<ScenarioResult> {
 
     let flood_publisher = overlay.provider.identity.keys.public();
     let (routes, bytes, flood_routes) = {
-        let registry = overlay
-            .directory
-            .directory_routes
-            .lock()
-            .expect("routes poisoned");
+        let registry = crate::guard::lock(&overlay.directory.directory_routes);
         let bytes: usize = registry.values().map(|route| route.blob.len()).sum();
         let flood_routes = registry
             .values()

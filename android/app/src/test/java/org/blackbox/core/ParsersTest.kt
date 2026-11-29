@@ -1,0 +1,183 @@
+package org.blackbox.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The JSON boundary of the client.
+ *
+ * The native core answers with JSON.  The client must not crash when that
+ * answer is not what it expects: a broken answer becomes a failure that
+ * the user can read.
+ */
+class ParsersTest {
+
+    @Test
+    fun `a search answer is translated into hits`() {
+        val raw = """
+            {"ok": true, "hits": [
+              {"magnet": "aabb", "magnet_uri": "magnet:?xt=blackbox", "descriptor_id": "ccdd",
+               "size": 1048576, "source": "splitpir"}
+            ]}
+        """.trimIndent()
+        val parsed = Parsers.parseSearch(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val hits = (parsed as NativeResult.Success).value
+        assertEquals(1, hits.size)
+        assertEquals("aabb", hits[0].magnet)
+        assertEquals("magnet:?xt=blackbox", hits[0].magnetUri)
+        assertEquals("ccdd", hits[0].descriptorId)
+        assertEquals(1048576L, hits[0].size)
+        assertEquals("splitpir", hits[0].source)
+    }
+
+    @Test
+    fun `a search answer that is not JSON is a failure`() {
+        val parsed = Parsers.parseSearch("this is not JSON")
+        assertTrue(parsed is NativeResult.Failure)
+        assertTrue((parsed as NativeResult.Failure).message.isNotBlank())
+    }
+
+    @Test
+    fun `a search answer that reports an error is a failure`() {
+        val parsed = Parsers.parseSearch(
+            """{"ok": false, "code": "invalid_argument", "message": "empty search query"}"""
+        )
+        assertTrue(parsed is NativeResult.Failure)
+        val failure = parsed as NativeResult.Failure
+        assertEquals("invalid_argument", failure.code)
+        assertEquals("empty search query", failure.message)
+    }
+
+    @Test
+    fun `a search answer without hits is an empty list`() {
+        val parsed = Parsers.parseSearch("""{"ok": true}""")
+        assertTrue(parsed is NativeResult.Success)
+        assertEquals(0, (parsed as NativeResult.Success).value.size)
+    }
+
+    @Test
+    fun `a transfer answer is translated into transfers`() {
+        val raw = """
+            {"ok": true, "torrents": [
+              {"id": "0102", "magnet": "aabb", "name": "Ubuntu", "size": 2048,
+               "chunk_count": 8, "completed": 2, "state": "downloading", "error": null}
+            ]}
+        """.trimIndent()
+        val parsed = Parsers.parseTorrents(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val torrent = (parsed as NativeResult.Success).value[0]
+        assertEquals("0102", torrent.id)
+        assertEquals("Ubuntu", torrent.name)
+        assertEquals(8L, torrent.chunkCount)
+        assertEquals(2L, torrent.completed)
+        assertEquals(TransferState.DOWNLOADING, torrent.state)
+        assertNull(torrent.error)
+        assertEquals(0.25, torrent.progress.toDouble(), 0.0001)
+    }
+
+    @Test
+    fun `a transfer without a name keeps its place`() {
+        val raw = """
+            {"ok": true, "torrents": [
+              {"id": "0102", "name": "", "chunk_count": 0, "completed": 0, "state": "resolving"}
+            ]}
+        """.trimIndent()
+        val parsed = Parsers.parseTorrents(raw)
+        val torrent = (parsed as NativeResult.Success).value[0]
+        assertEquals("", torrent.name)
+        assertEquals(TransferState.RESOLVING, torrent.state)
+        // A transfer without chunks has no progress, it must not divide by
+        // zero.
+        assertEquals(0.0, torrent.progress.toDouble(), 0.0001)
+    }
+
+    @Test
+    fun `an unknown state does not become a progress of a hundred percent`() {
+        val raw = """
+            {"ok": true, "torrents": [
+              {"id": "0102", "chunk_count": 4, "completed": 1, "state": "something_new"}
+            ]}
+        """.trimIndent()
+        val parsed = Parsers.parseTorrents(raw)
+        val torrent = (parsed as NativeResult.Success).value[0]
+        assertEquals(TransferState.RESOLVING, torrent.state)
+        assertEquals(0.25, torrent.progress.toDouble(), 0.0001)
+    }
+
+    @Test
+    fun `the diagnostics answer is translated into a report`() {
+        val raw = """
+            {"ok": true, "diagnostics": {
+              "privacy": "balanced", "hops": 3, "frame_size": 10240, "mid_latency": true,
+              "discovery_mode": "split_pir", "index_shards": 2, "indexed_keywords": 5,
+              "routing_table": 8, "packets_sent": 11, "packets_relayed": 4, "packets_delivered": 7,
+              "store": {"blocks": 3, "pool_blocks": 2, "total_bytes": 4096},
+              "audit": {"clean": true, "files_scanned": 3, "plaintext_leaks": 0,
+                        "name_leaks": 0, "min_entropy": 7.9, "summary": "the store is noise"}
+            }}
+        """.trimIndent()
+        val parsed = Parsers.parseDiagnostics(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val diagnostics = (parsed as NativeResult.Success).value
+        assertEquals("balanced", diagnostics.privacy)
+        assertEquals(3, diagnostics.hops)
+        assertEquals(10240, diagnostics.frameSize)
+        assertTrue(diagnostics.midLatency)
+        assertEquals(2, diagnostics.indexShards)
+        assertEquals(11L, diagnostics.packetsSent)
+        assertEquals(4096L, diagnostics.storeBytes)
+        assertTrue(diagnostics.audit.clean)
+        assertEquals("the store is noise", diagnostics.audit.summary)
+    }
+
+    @Test
+    fun `diagnostics without a store do not break the report`() {
+        val parsed = Parsers.parseDiagnostics("""{"ok": true, "diagnostics": {}}""")
+        assertTrue(parsed is NativeResult.Success)
+        val diagnostics = (parsed as NativeResult.Success).value
+        assertEquals(0, diagnostics.storeBlocks)
+        assertEquals(0L, diagnostics.storeBytes)
+        assertEquals(0, diagnostics.audit.filesScanned)
+    }
+
+    @Test
+    fun `the self test answer is translated into scenarios`() {
+        val raw = """
+            {"ok": true, "report": {"passed": true, "scenarios": [
+              {"id": "sybil", "title": "Sybil and eclipse resistance", "passed": true,
+               "summary": "the shards are replaced and nothing changes",
+               "metrics": {"shards": 4, "queries": 32}}
+            ]}}
+        """.trimIndent()
+        val parsed = Parsers.parseSelfTest(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val report = (parsed as NativeResult.Success).value
+        assertTrue(report.passed)
+        assertEquals(1, report.scenarios.size)
+        assertEquals("sybil", report.scenarios[0].id)
+        assertTrue(report.scenarios[0].passed)
+        assertEquals(4, (report.scenarios[0].metrics["shards"] as Number).toInt())
+    }
+
+    @Test
+    fun `a self test answer that is not JSON is a failure`() {
+        val parsed = Parsers.parseSelfTest("")
+        assertTrue(parsed is NativeResult.Failure)
+    }
+
+    @Test
+    fun `a self test answer that reports an error is a failure`() {
+        // A self test that the native core refused must not look like a
+        // self test without a single scenario.
+        val parsed = Parsers.parseSelfTest(
+            """{"ok": false, "code": "invariant", "message": "the core stopped unexpectedly"}"""
+        )
+        assertTrue(parsed is NativeResult.Failure)
+        val failure = parsed as NativeResult.Failure
+        assertEquals("invariant", failure.code)
+        assertEquals("the core stopped unexpectedly", failure.message)
+    }
+}

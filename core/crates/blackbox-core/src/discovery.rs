@@ -524,7 +524,12 @@ impl DiscoveryClient {
     fn resolve_slot_split(&self, slot_index: u32, count: usize) -> Result<IndexSlot> {
         // Pick two distinct shards at random for every query so that the
         // operator cannot correlate queries by shard selection.
-        let mut rng = self.rng.lock().expect("rng poisoned");
+        //
+        // A poisoned lock is recovered here: the generator is a stream of
+        // bytes, a panic in the middle of a draw leaves it in a state that
+        // is still a valid state.  Refusing the query instead would give a
+        // caller a reason to retry a query that cannot fail.
+        let mut rng = crate::guard::lock(&self.rng);
         let first = rng.below(self.shards.len());
         let mut second = rng.below(self.shards.len());
         if second == first {

@@ -21,6 +21,7 @@ pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod ffi;
+pub mod guard;
 pub mod net;
 pub mod node;
 pub mod sim;

@@ -465,9 +465,17 @@ impl Engine {
             std::thread::spawn(move || {
                 let mut index = 0usize;
                 while !engine_flag.load(Ordering::Relaxed) {
-                    handles[index % handles.len()].poll_once();
+                    // A panic inside a worker must not end the thread: the
+                    // engine would silently stop working, the transfers
+                    // would not move any more and nobody would know why.
+                    // The step is guarded and the worker carries on.
+                    let survived = worker_step(|| {
+                        let _ = handles[index % handles.len()].poll_once();
+                    });
                     index += 1;
-                    if index % 32 == 0 {
+                    if !survived {
+                        crate::net::sleep(Duration::from_millis(50));
+                    } else if index % 32 == 0 {
                         crate::net::sleep(Duration::from_millis(1));
                     }
                 }
@@ -521,7 +529,7 @@ impl Engine {
         // content with the engine, so there is only one state: a change of
         // the served descriptor is seen by both the seeder and the client.
         if let Some(content) = catalogue {
-            *engine.provider.lock().expect("provider poisoned") = Some(content);
+            *crate::guard::lock(&*engine.provider) = Some(content);
             provider.set_handler(Arc::new(SeederHandler {
                 content: engine.provider.clone(),
             }));
@@ -539,7 +547,14 @@ impl Engine {
             let engine = engine.clone();
             std::thread::spawn(move || {
                 while !engine.stop.load(Ordering::Relaxed) {
-                    engine.pump_transfers();
+                    // The worker survives a panic: the transfers carry on
+                    // and the reason is shown to the user.
+                    let survived = worker_step(|| engine.pump_transfers());
+                    if !survived {
+                        engine.note_failure(
+                            "the transfer worker stopped unexpectedly, resume the transfer",
+                        );
+                    }
                     crate::net::sleep(Duration::from_millis(25));
                 }
             });
@@ -578,9 +593,7 @@ impl Engine {
             Err(Error::NotFound(_)) => return Ok(hits),
             Err(error) => return Err(error),
         };
-        self.search_cache
-            .lock()
-            .expect("cache poisoned")
+        crate::guard::lock(&self.search_cache)
             .insert(slot.magnet, slot);
         let magnet = Magnet {
             info_hash: slot.magnet,
@@ -613,10 +626,7 @@ impl Engine {
         let (provider_node, provider_route, descriptor_id) = match magnet_provider(&magnet) {
             Some(info) => info,
             None => {
-                let slot = self
-                    .search_cache
-                    .lock()
-                    .expect("cache poisoned")
+                let slot = crate::guard::lock(&self.search_cache)
                     .get(&magnet.info_hash)
                     .copied();
                 match slot {
@@ -631,7 +641,7 @@ impl Engine {
         };
 
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             if torrents.iter().any(|item| item.status.id == id) {
                 return Err(Error::InvalidArgument("torrent is already known".into()));
             }
@@ -656,7 +666,7 @@ impl Engine {
         }
         // The provider information is stored inside the magnet of the entry.
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                 entry.magnet.provider_node = provider_node;
                 entry.magnet.provider_route = provider_route;
@@ -670,7 +680,7 @@ impl Engine {
 
     /// Pause a running transfer.
     pub fn pause(&self, id: &str) -> Result<TorrentStatus> {
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let entry = torrents
             .iter_mut()
             .find(|item| item.status.id == id)
@@ -686,7 +696,7 @@ impl Engine {
     /// and the transfer would never start otherwise.
     pub fn resume(&self, id: &str) -> Result<TorrentStatus> {
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == id)
@@ -704,7 +714,7 @@ impl Engine {
     pub fn cancel(&self, id: &str) -> Result<TorrentStatus> {
         // The lock is held while the blinded data is removed: a chunk that
         // is written at the same time must not survive the cancellation.
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let index = torrents
             .iter()
             .position(|item| item.status.id == id)
@@ -725,12 +735,36 @@ impl Engine {
 
     /// All known torrents.
     pub fn list_torrents(&self) -> Vec<TorrentStatus> {
-        self.torrents
-            .lock()
-            .expect("torrents poisoned")
+        crate::guard::lock(&self.torrents)
             .iter()
             .map(|item| item.status.clone())
             .collect()
+    }
+
+    /// Remove every blinded file of this engine and forget the transfers.
+    ///
+    /// The store of the engine lives on the disk and outlives the engine:
+    /// a restart of the client, a change of the privacy level or a crash
+    /// leave files behind that the engine does not know any more.  Such a
+    /// file cannot be removed with [`Engine::cancel`], because the key that
+    /// addresses it is derived from the secret of the content, and the
+    /// engine no longer knows the secret.
+    ///
+    /// The wipe is therefore the way out: it removes every file of the
+    /// store and forgets the transfers of the engine.  The user is told
+    /// that the transfers are gone.
+    ///
+    /// The pool of the masks is removed as well: the masks are shared
+    /// between the contents, a pool that survives the wipe would still
+    /// hold bytes of the content.
+    pub fn wipe_store(&self) -> Result<usize> {
+        // The lock is held while the store is emptied: a chunk that is
+        // written at the same time must not survive the wipe.
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let forgotten = torrents.len();
+        self.store.wipe()?;
+        torrents.clear();
+        Ok(forgotten)
     }
 
     /// The traffic of the whole overlay.
@@ -757,7 +791,7 @@ impl Engine {
         let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             for entry in torrents.iter() {
                 if let Some(descriptor) = &entry.descriptor {
                     names.push(descriptor.name.clone());
@@ -800,6 +834,20 @@ impl Engine {
         }
     }
 
+    /// Remember a failure that happened outside of a transfer.
+    ///
+    /// The reason is written on every transfer that is still running: the
+    /// user sees that the transfer does not move and can resume it.
+    fn note_failure(&self, message: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        for entry in torrents.iter_mut() {
+            if entry.status.state == TorrentStateKind::Downloading {
+                entry.status.state = TorrentStateKind::Failed;
+                entry.status.error = Some(message.to_string());
+            }
+        }
+    }
+
     /// Fetch the descriptor of a torrent and prepare the transfer.
     fn resolve_descriptor(&self, id: &str) -> Result<TorrentStatus> {
         // The reason of a failure is stored on the torrent, the user can see
@@ -807,7 +855,7 @@ impl Engine {
         match self.resolve_descriptor_inner(id) {
             Ok(status) => Ok(status),
             Err(error) => {
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.error = Some(error.to_string());
                 }
@@ -819,7 +867,7 @@ impl Engine {
     /// The actual work of [`Engine::resolve_descriptor`].
     fn resolve_descriptor_inner(&self, id: &str) -> Result<TorrentStatus> {
         let (magnet, provider_route, descriptor_id) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == id)
@@ -849,7 +897,7 @@ impl Engine {
                 ..
             } => (blob, secret),
             Message::Error { message, .. } => {
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Failed;
                     entry.status.error = Some(message.clone());
@@ -899,7 +947,7 @@ impl Engine {
         descriptor.verify_content_id(&magnet.info_hash)?;
 
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == id)
@@ -949,7 +997,7 @@ impl Engine {
             proofs: Vec<[u8; 32]>,
         }
         let candidates: Vec<Candidate> = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             torrents
                 .iter()
                 .filter(|item| item.status.state == TorrentStateKind::Downloading)
@@ -1005,7 +1053,7 @@ impl Engine {
             if missing.is_empty() {
                 // Every chunk of the content is stored, the transfer is
                 // finished and the client seeds the content from now on.
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Seeding;
                 }
@@ -1054,7 +1102,7 @@ impl Engine {
                 // shown and the transfer can be retried.  A transport error
                 // is transient, the chunk is simply requested again.
                 Ok(Message::Error { message, .. }) => {
-                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                    let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
                         entry.status.error = Some(message.clone());
@@ -1065,7 +1113,7 @@ impl Engine {
             };
             for (index, data) in chunks {
                 if let Err(error) = self.store_chunk(&id, index, &data) {
-                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                    let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
                         entry.status.error = Some(error.to_string());
@@ -1081,7 +1129,7 @@ impl Engine {
         // chunk that is written afterwards: such a file would stay on the
         // disk forever, because the torrent is gone and nobody knows the
         // name of the file any more.
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
             Some(entry) => entry,
             None => return Ok(()),
@@ -1143,7 +1191,7 @@ impl Engine {
     /// This is the single documented place where cleartext is written to disk.
     pub fn export(&self, id: &str, target: &std::path::Path) -> Result<u64> {
         let (storage_key, descriptor, completed) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == id)
@@ -1186,6 +1234,22 @@ impl Engine {
 
 /// Counter that keeps the name of the temporary file of an export unique.
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Run one step of a background worker and survive a panic.
+///
+/// The workers of the engine run in threads of their own.  A panic inside
+/// a worker ends the thread, and the engine would carry on without it:
+/// the transfers would not move any more and nobody would know why.  The
+/// step is therefore guarded, the worker carries on with the next round
+/// and the caller learns that the step failed.
+///
+/// The answer is `true` when the step survived.
+fn worker_step(step: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
 
 /// Build the name of the temporary file of an export.
 ///
@@ -1360,7 +1424,7 @@ impl RequestHandler for SeederHandler {
         _session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload> {
-        let content = self.content.lock().expect("content poisoned");
+        let content = crate::guard::lock(&*self.content);
         let content = content
             .as_ref()
             .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
@@ -1430,7 +1494,7 @@ impl RequestHandler for EngineHandler {
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
-                let provider = self.engine.provider.lock().expect("provider poisoned");
+                let provider = crate::guard::lock(&*self.engine.provider);
                 let content = provider
                     .as_ref()
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
@@ -1569,7 +1633,7 @@ mod tests {
 
         // The descriptor is dropped, the transfer is paused.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1602,7 +1666,7 @@ mod tests {
         // The blob is sealed with the secret of the magnet, so it decrypts
         // without an error and every structural check passes.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             content.descriptor = TorrentDescriptor::from_bytes(
                 "an unrelated documentary",
@@ -1613,7 +1677,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1645,6 +1709,66 @@ mod tests {
     }
 
     #[test]
+    fn the_wipe_removes_the_blinded_data_and_the_transfers() {
+        // The store of the engine lives on the disk and outlives the
+        // engine.  A restart of the client leaves files behind that the
+        // engine does not know any more, and such a file cannot be removed
+        // with `cancel`.  The wipe is the way out.
+        let engine = Engine::new(temp_config("wipe")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+        // The transfer runs until every chunk is stored, so that the store
+        // holds blinded chunk files and not only the descriptor.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+        let before = engine.store.stats().unwrap();
+        assert!(
+            before.blocks > 0,
+            "the store has to hold the blinded chunks of the transfer"
+        );
+        assert!(
+            before.total_bytes > 0,
+            "the store has to hold the blinded data of the transfer"
+        );
+
+        let forgotten = engine.wipe_store().unwrap();
+        assert_eq!(forgotten, 1, "the transfer has to be forgotten");
+        assert!(
+            engine.list_torrents().is_empty(),
+            "the transfers have to be gone"
+        );
+        let after = engine.store.stats().unwrap();
+        assert_eq!(
+            after.total_bytes, 0,
+            "the blinded data has to be removed from the disk"
+        );
+        assert_eq!(
+            after.blocks, 0,
+            "the blinded blocks have to be removed from the disk"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_wipe_of_an_empty_engine_succeeds() {
+        let engine = Engine::new(temp_config("wipe-empty")).unwrap();
+        assert_eq!(engine.wipe_store().unwrap(), 0);
+        assert!(engine.list_torrents().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
     fn an_exported_content_matches_its_descriptor() {
         // The export is the one place where cleartext reaches the disk.  The
         // file it writes has to be exactly the content the descriptor
@@ -1670,7 +1794,7 @@ mod tests {
         assert!(done, "the transfer has to finish");
 
         let descriptor = {
-            let torrents = engine.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == status.id)
@@ -1782,7 +1906,7 @@ mod tests {
         // descriptor is left alone: the descriptor does not describe the
         // content it claims to describe any more.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             let last = content.descriptor.chunks.len() - 1;
             content.descriptor.chunks[last].len -= 1;
@@ -1791,7 +1915,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1824,13 +1948,13 @@ mod tests {
         // descriptor, so the descriptor is coherent on its own.  Only the
         // content id of the magnet link does not match any more.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             let info_hash = content.descriptor.compute_info_hash();
             content.descriptor.info_hash = info_hash;
         }
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1860,7 +1984,7 @@ mod tests {
         let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
 
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             // The size of the content is inflated.
             content.descriptor.size = u64::MAX;
@@ -1868,7 +1992,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1912,7 +2036,7 @@ mod tests {
 
         // The client keeps the route but loses the secret of the content.
         let secret = {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1949,7 +2073,7 @@ mod tests {
 
         // The transfer works again with the right secret.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1982,7 +2106,7 @@ mod tests {
             content: engine.provider.clone(),
         };
         let (index, proof) = {
-            let provider = engine.provider.lock().expect("provider poisoned");
+            let provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_ref().expect("the engine serves a content");
             let index = u64::MAX;
             let proof = crate::torrent::chunk_proof(
@@ -2019,7 +2143,7 @@ mod tests {
         let hits = engine.search("blackbox").unwrap();
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             content.discoverable = false;
         }

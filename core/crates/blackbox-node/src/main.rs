@@ -6,6 +6,7 @@
 //! blackbox-node selftest             run the eight adversarial QA scenarios
 //! blackbox-node search <query>       query a split PIR index (two shards)
 //! blackbox-node index --port 9000    run an index shard
+//! blackbox-node wipe [directory]     remove the blinded store of a directory
 //! blackbox-node info                 print version information
 //! ```
 
@@ -17,6 +18,7 @@ use blackbox_core::discovery::{
     DiscoveryClient, DiscoveryMode, IndexSlot, PirBackend, ShardDb,
 };
 use blackbox_core::engine::{Engine, EngineConfig, PrivacyLevel};
+use blackbox_core::storage::BlindedStore;
 use blackbox_core::sim;
 
 /// Largest request that an index shard accepts.
@@ -31,6 +33,7 @@ fn main() {
         "selftest" => selftest(),
         "search" => search(&args[1..]),
         "index" => index_server(&args[1..]),
+        "wipe" => wipe(&args[1..]),
         "info" => {
             println!("blackbox-node {}", blackbox_core::VERSION);
             println!("layers:");
@@ -41,13 +44,42 @@ fn main() {
             Ok(())
         }
         other => Err(format!(
-            "unknown command '{other}' (try demo, bench, selftest, search, index, info)"
+            "unknown command '{other}' (try demo, bench, selftest, search, index, wipe, info)"
         )),
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
+}
+
+/// Remove the blinded store of a directory.
+///
+/// The store of the engine outlives the engine: a restart of the client
+/// leaves files behind that the engine does not know any more, and such a
+/// file cannot be removed with the cancellation of a transfer.  The
+/// command removes them.
+fn wipe(args: &[String]) -> Result<(), String> {
+    let directory = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "blackbox-data".to_string());
+    let root = std::path::Path::new(&directory).join("store");
+    let store = BlindedStore::open(&root, [0u8; 32]).map_err(|error| error.to_string())?;
+    let stats = store.stats().map_err(|error| error.to_string())?;
+    let files = stats.blocks + stats.pool_blocks + stats.descriptors + stats.journals;
+    store.wipe().map_err(|error| error.to_string())?;
+    if files == 0 {
+        println!("the store of {} was empty", root.display());
+    } else {
+        println!(
+            "removed {} byte(s) and {} file(s) from {}",
+            stats.total_bytes,
+            files,
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 /// Run the loopback demonstration: search, download, audit.

@@ -8,12 +8,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +38,8 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     var directory by remember(settings) { mutableStateOf(settings.dataDirectory) }
     var jitter by remember(settings) { mutableStateOf(settings.jitterRate.toString()) }
     var shards by remember(settings) { mutableStateOf(settings.indexShards.toString()) }
+    // The erase of the store cannot be undone, the user confirms it.
+    var confirmWipe by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -46,7 +50,9 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     ) {
         SectionCard(
             title = "Privacy level",
-            subtitle = "The level controls the number of hops, the frame padding and the latency shaping."
+            subtitle = "The level controls the number of hops, the frame padding and the latency shaping. " +
+                "A change restarts the engine: the running transfers are stopped and their " +
+                "blinded data stays on the disk until the store is erased."
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PrivacyLevel.values().forEach { level ->
@@ -66,7 +72,11 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             }
         }
 
-        SectionCard(title = "Parameters") {
+        SectionCard(
+            title = "Parameters",
+            subtitle = "Every parameter is applied by a restart of the engine. " +
+                "The running transfers are stopped by it."
+        ) {
             OutlinedTextField(
                 value = directory,
                 onValueChange = { directory = it },
@@ -110,6 +120,20 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             }
         }
 
+        SectionCard(
+            title = "Local store",
+            subtitle = "The blinded store lives on the disk and outlives the engine. " +
+                "A restart leaves files behind that no cancellation can remove any more - " +
+                "the erase button removes them."
+        ) {
+            OutlinedButton(
+                onClick = { confirmWipe = true },
+                modifier = Modifier.padding(top = 4.dp)
+            ) {
+                Text("Erase the blinded store")
+            }
+        }
+
         SectionCard(title = "About") {
             LabelValue("Native core", viewModel.nativeVersion())
             LabelValue("Engine", if (running) "running" else "stopped")
@@ -123,5 +147,35 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                 modifier = Modifier.padding(top = 8.dp)
             )
         }
+    }
+
+    // The confirmation of the erase: the blinded data of the local store
+    // cannot be brought back.
+    if (confirmWipe) {
+        AlertDialog(
+            onDismissRequest = { confirmWipe = false },
+            title = { Text("Erase the blinded store?") },
+            text = {
+                Text(
+                    "Every blinded file of the local store is removed and the transfers are " +
+                        "forgotten. The content has to be downloaded again."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmWipe = false
+                        viewModel.wipeStore()
+                    }
+                ) {
+                    Text("Erase")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmWipe = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

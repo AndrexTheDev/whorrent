@@ -18,6 +18,16 @@ repository = "https://github.com/AndrexTheDev/blackbox"
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# The core is called through a foreign function interface: a panic that
+# unwinds out of a function of such an interface aborts the whole process
+# of the caller.  The boundary therefore catches the panics of the core and
+# turns them into an ordinary error, and that needs the unwinder.
+panic = "unwind"
 # `strip = true` is deliberately not set: the stripped WebAssembly module
 # loses its `target_features` section, which breaks wasm-bindgen.
+
+# The browser has no unwinder: `wasm32-unknown-unknown` only knows the abort
+# strategy.  The console keeps it, and the core avoids the panics that it
+# can - a poisoned lock is recovered instead of ending the tab of the user.
+[target.wasm32-unknown-unknown.release]
+panic = "abort"

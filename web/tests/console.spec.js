@@ -130,9 +130,42 @@ test.describe('BlackBox core in the browser', () => {
         await page.locator('#privacy-level').selectOption('paranoid');
         await page.locator('#apply-settings').click();
         await expect(page.locator('#engine-state')).toHaveText('ready');
+        // The user has to know that the restart stopped the transfers.
+        await expect(page.locator('#settings-notice')).toContainText('restarted');
 
         await page.locator('.tab[data-tab="privacy"]').click();
         await expect(page.locator('#privacy-transport')).toContainText('paranoid');
+    });
+
+    test('a refused command of a transfer reaches the user', async ({ page }) => {
+        // The engine answers every command with a document that says
+        // whether it worked.  A command that was refused must not be
+        // swallowed, otherwise the console would show a state that the
+        // engine does not have.
+        const refused = await page.evaluate(() =>
+            window.__blackboxCommand('pause', 'a-transfer-that-does-not-exist')
+        );
+        expect(refused).toBe(false);
+        await expect(page.locator('#engine-state')).toContainText('not found');
+    });
+
+    test('the blinded store can be erased', async ({ page }) => {
+        // The store of the engine outlives the engine: the files that a
+        // restart leaves behind cannot be removed with a cancellation.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
+
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#wipe-button').click();
+        await expect(page.locator('#engine-state')).toContainText('the blinded store is empty');
+
+        // The transfers are gone with the store.
+        await page.locator('.tab[data-tab="transfers"]').click();
+        await expect(page.locator('#transfer-list .result')).toHaveCount(0);
     });
 
     test('the reason of a failure of a peer is shown as text', async ({ page }) => {

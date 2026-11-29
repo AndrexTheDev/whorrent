@@ -16,6 +16,7 @@ import org.json.JSONObject
 import org.blackbox.core.Diagnostics
 import org.blackbox.core.EngineRun
 import org.blackbox.core.EngineSession
+import org.blackbox.core.NativeBridge
 import org.blackbox.core.NativeResult
 import org.blackbox.core.Parsers
 import org.blackbox.core.SearchHit
@@ -83,11 +84,17 @@ class BlackBoxRepository(context: Context) {
      */
     private val session = EngineSession { run ->
         run.refresh.cancel()
-        try {
+        val stopped = NativeBridge.call("stop") {
             BlackBoxNative.nativeStop(run.handle)
-        } catch (error: UnsatisfiedLinkError) {
-            Log.w(TAG, "the native core could not be stopped: ${error.message}")
         }
+        when (stopped) {
+            is NativeBridge.Outcome.Ok -> Unit
+            is NativeBridge.Outcome.Missing ->
+                Log.w(TAG, "the native core is missing: ${stopped.message}")
+            is NativeBridge.Outcome.Failed ->
+                Log.w(TAG, "the native core could not be stopped: ${stopped.message}")
+        }
+        Unit
     }
 
     private val _torrents = MutableStateFlow<List<TorrentStatus>>(emptyList())
@@ -119,38 +126,54 @@ class BlackBoxRepository(context: Context) {
             put("overlay_nodes", 8)
             put("background_threads", true)
         }
+        // The engine that is replaced knows nothing about the transfers of
+        // its predecessor.  Its state is cleared, otherwise the screen
+        // would show the results of an engine that is not running any more.
+        _hits.value = emptyList()
+        _torrents.value = emptyList()
+        _diagnostics.value = null
+
         // The engine of a previous start is released first.  The whole
         // change happens inside the session, so that two starts that
         // overlap cannot leave the first engine running.
-        val run = try {
-            session.replace {
-                val handle = BlackBoxNative.nativeStart(config.toString())
-                if (handle <= 0L) {
-                    null
-                } else {
-                    EngineRun(
-                        handle,
-                        scope.launch {
-                            while (true) {
-                                refresh()
-                                delay(1000)
+        var failure: String? = null
+        val run = session.replace {
+            when (val started = NativeBridge.call("start") {
+                BlackBoxNative.nativeStart(config.toString())
+            }) {
+                is NativeBridge.Outcome.Ok -> {
+                    val handle = started.value
+                    if (handle <= 0L) {
+                        null
+                    } else {
+                        EngineRun(
+                            handle,
+                            scope.launch {
+                                while (true) {
+                                    refresh()
+                                    delay(1000)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
+                }
+                is NativeBridge.Outcome.Missing -> {
+                    failure = started.message
+                    null
+                }
+                is NativeBridge.Outcome.Failed -> {
+                    failure = started.message
+                    null
                 }
             }
-        } catch (error: UnsatisfiedLinkError) {
-            _status.value = "the native core is missing"
-            _lastError.value =
-                "libblackbox_ffi.so was not found, build the native core with cargo-ndk"
-            return@withContext false
         }
         if (run == null) {
             _status.value = "the engine could not be started"
-            _lastError.value = "the native engine refused to start"
+            _lastError.value = failure ?: "the native engine refused to start"
             return@withContext false
         }
         _status.value = "connected"
+        _lastError.value = null
         refresh()
         true
     }
@@ -161,22 +184,33 @@ class BlackBoxRepository(context: Context) {
     }
 
     /** The version of the native core. */
-    fun nativeVersion(): String = try {
-        BlackBoxNative.nativeVersion()
-    } catch (error: UnsatisfiedLinkError) {
-        "unavailable"
+    fun nativeVersion(): String = when (
+        val version = NativeBridge.call("version") { BlackBoxNative.nativeVersion() }
+    ) {
+        is NativeBridge.Outcome.Ok -> version.value
+        else -> "unavailable"
     }
 
     /** Run a blind search. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: return@withContext emptyList()
         _status.value = "searching"
-        val raw = try {
-            BlackBoxNative.nativeSearch(handle, query)
-        } catch (error: UnsatisfiedLinkError) {
-            _status.value = "idle"
-            _lastError.value = "the native core is not available"
-            return@withContext emptyList()
+        val raw = when (
+            val answer = NativeBridge.call("search") {
+                BlackBoxNative.nativeSearch(handle, query)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _status.value = "idle"
+                _lastError.value = answer.message
+                return@withContext emptyList()
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _status.value = "idle"
+                _lastError.value = answer.message
+                return@withContext emptyList()
+            }
         }
         when (val parsed = Parsers.parseSearch(raw)) {
             is NativeResult.Success -> {
@@ -196,11 +230,20 @@ class BlackBoxRepository(context: Context) {
     /** Add a torrent and start the transfer. */
     suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: return@withContext false
-        val raw = try {
-            BlackBoxNative.nativeAddTorrent(handle, magnet)
-        } catch (error: UnsatisfiedLinkError) {
-            _lastError.value = "the native core is not available"
-            return@withContext false
+        val raw = when (
+            val answer = NativeBridge.call("add torrent") {
+                BlackBoxNative.nativeAddTorrent(handle, magnet)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext false
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext false
+            }
         }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root != null && root.optBoolean("ok", false)) {
@@ -212,17 +255,52 @@ class BlackBoxRepository(context: Context) {
         }
     }
 
-    /** Pause a transfer. */
+    /**
+     * Pause a transfer.
+     *
+     * The answer of the native core is checked: a pause that the core
+     * refused has to reach the user instead of disappearing.
+     */
     suspend fun pause(id: String) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle
-        if (handle != null) BlackBoxNative.nativePause(handle, id)
+        val handle = session.running()?.handle ?: return@withContext
+        val raw = when (
+            val answer = NativeBridge.call("pause") {
+                BlackBoxNative.nativePause(handle, id)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+        }
+        reportFailure(raw, "the transfer could not be paused")
         refresh()
     }
 
     /** Resume a transfer. */
     suspend fun resume(id: String) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle
-        if (handle != null) BlackBoxNative.nativeResume(handle, id)
+        val handle = session.running()?.handle ?: return@withContext
+        val raw = when (
+            val answer = NativeBridge.call("resume") {
+                BlackBoxNative.nativeResume(handle, id)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+        }
+        reportFailure(raw, "the transfer could not be resumed")
         refresh()
     }
 
@@ -236,11 +314,20 @@ class BlackBoxRepository(context: Context) {
      */
     suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: return@withContext
-        val raw = try {
-            BlackBoxNative.nativeCancel(handle, id)
-        } catch (error: UnsatisfiedLinkError) {
-            _lastError.value = "the native core is not available"
-            return@withContext
+        val raw = when (
+            val answer = NativeBridge.call("cancel") {
+                BlackBoxNative.nativeCancel(handle, id)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
         }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root == null || !root.optBoolean("ok", false)) {
@@ -254,13 +341,64 @@ class BlackBoxRepository(context: Context) {
         refresh()
     }
 
+    /**
+     * Remove every blinded file of the engine and forget its transfers.
+     *
+     * The store of the engine lives on the disk and outlives the engine: a
+     * restart of the client, a change of the privacy level or a crash leave
+     * files behind that the engine does not know any more.  Such a file
+     * cannot be removed with a cancellation, because the key that addresses
+     * it is derived from the secret of the content.  The wipe is the way
+     * out.
+     *
+     * @return the number of the forgotten transfers, or `-1` when the wipe
+     *   failed.
+     */
+    suspend fun wipeStore(): Int = withContext(Dispatchers.IO) {
+        val handle = session.running()?.handle ?: return@withContext -1
+        val raw = when (
+            val answer = NativeBridge.call("wipe") {
+                BlackBoxNative.nativeWipe(handle)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext -1
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext -1
+            }
+        }
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+        if (root == null || !root.optBoolean("ok", false)) {
+            _lastError.value = root?.optString("message")
+                ?: "the blinded data could not be removed"
+            return@withContext -1
+        }
+        _lastError.value = null
+        // The transfers are gone, the screen must not show them any more.
+        _torrents.value = emptyList()
+        root.optInt("forgotten", 0)
+    }
+
     /** Run the adversarial self test. */
     suspend fun selfTest(): SelfTestReport? = withContext(Dispatchers.IO) {
-        val raw = try {
-            BlackBoxNative.nativeSelftest()
-        } catch (error: UnsatisfiedLinkError) {
-            _lastError.value = "the native core is not available"
-            return@withContext null
+        val raw = when (
+            val answer = NativeBridge.call("self test") {
+                BlackBoxNative.nativeSelftest()
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext null
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext null
+            }
         }
         when (val parsed = Parsers.parseSelfTest(raw)) {
             is NativeResult.Success -> parsed.value
@@ -274,17 +412,58 @@ class BlackBoxRepository(context: Context) {
     /** Refresh the torrents and the diagnostics. */
     suspend fun refresh() = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: return@withContext
-        try {
-            val torrents = Parsers.parseTorrents(BlackBoxNative.nativeListTorrents(handle))
-            if (torrents is NativeResult.Success) {
-                _torrents.value = torrents.value
+        val listed = when (
+            val answer = NativeBridge.call("list torrents") {
+                BlackBoxNative.nativeListTorrents(handle)
             }
-            val diagnostics = Parsers.parseDiagnostics(BlackBoxNative.nativeDiagnostics(handle))
-            if (diagnostics is NativeResult.Success) {
-                _diagnostics.value = diagnostics.value
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext
             }
-        } catch (error: UnsatisfiedLinkError) {
-            _lastError.value = "the native core is not available"
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+        }
+        val torrents = Parsers.parseTorrents(listed)
+        if (torrents is NativeResult.Success) {
+            _torrents.value = torrents.value
+        }
+        val answered = when (
+            val answer = NativeBridge.call("diagnostics") {
+                BlackBoxNative.nativeDiagnostics(handle)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+            is NativeBridge.Outcome.Failed -> {
+                _lastError.value = answer.message
+                return@withContext
+            }
+        }
+        val diagnostics = Parsers.parseDiagnostics(answered)
+        if (diagnostics is NativeResult.Success) {
+            _diagnostics.value = diagnostics.value
+        }
+    }
+
+    /**
+     * Show the reason of a failed native call.
+     *
+     * The native core answers every call with a JSON document that says
+     * whether it worked.  A call that failed has to reach the user.
+     */
+    private fun reportFailure(raw: String, fallback: String) {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+        if (root == null || !root.optBoolean("ok", false)) {
+            _lastError.value = root?.optString("message") ?: fallback
+        } else {
+            _lastError.value = null
         }
     }
 

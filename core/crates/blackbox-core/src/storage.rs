@@ -276,19 +276,19 @@ impl MemBackend {
 
 impl StoreBackend for MemBackend {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.insert(path.to_string(), data.to_vec());
         Ok(())
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.entry(path.to_string()).or_default().extend_from_slice(data);
         Ok(())
     }
 
     fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         files
             .get(path)
             .cloned()
@@ -296,12 +296,12 @@ impl StoreBackend for MemBackend {
     }
 
     fn exists(&self, path: &str) -> bool {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         files.contains_key(path)
     }
 
     fn len(&self, path: &str) -> Result<u64> {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         let data = files
             .get(path)
             .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))?;
@@ -310,7 +310,7 @@ impl StoreBackend for MemBackend {
 
     fn list(&self, directory: &str) -> Result<Vec<String>> {
         let prefix = format!("{directory}/");
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         let mut names: Vec<String> = files
             .keys()
             .filter_map(|key| key.strip_prefix(&prefix).map(|name| name.to_string()))
@@ -320,14 +320,14 @@ impl StoreBackend for MemBackend {
     }
 
     fn remove(&self, path: &str) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.remove(path);
         Ok(())
     }
 
     fn clear(&self, directory: &str) -> Result<()> {
         let prefix = format!("{directory}/");
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.retain(|key, _| !key.starts_with(&prefix));
         Ok(())
     }

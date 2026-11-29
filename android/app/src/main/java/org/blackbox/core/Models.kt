@@ -189,6 +189,12 @@ object Parsers {
     fun parseSelfTest(raw: String): NativeResult<SelfTestReport> {
         val root = runCatching { JSONObject(raw) }.getOrNull()
             ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the self test failed")
+            )
+        }
         val report = root.optJSONObject("report") ?: JSONObject()
         val array = report.optJSONArray("scenarios") ?: JSONArray()
         val scenarios = (0 until array.length()).map { index ->

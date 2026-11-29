@@ -92,6 +92,17 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
         viewModelScope.launch { repository.cancel(id) }
     }
 
+    /**
+     * Remove every blinded file of the engine.
+     *
+     * The store of the engine outlives the engine: files that a restart
+     * left behind cannot be removed with a cancellation.  The wipe removes
+     * them and forgets the transfers.
+     */
+    fun wipeStore() {
+        viewModelScope.launch { repository.wipeStore() }
+    }
+
     /** Run the adversarial self test. */
     fun runSelfTest() {
         viewModelScope.launch { _selfTest.value = repository.selfTest() }

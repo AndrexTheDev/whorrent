@@ -20,6 +20,38 @@ fn to_java_string(env: &mut JNIEnv, value: &str) -> jstring {
     }
 }
 
+/// Run the body of a JNI call and turn a panic into an answer.
+///
+/// A panic that reaches the boundary of a foreign function aborts the
+/// process of the application: the client would die without a reason and
+/// without a chance to save the state of the user.  The guard turns such
+/// a panic into an ordinary error answer, which the client shows like
+/// every other failure.
+fn guarded(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv) -> jstring) -> jstring {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env)));
+    match outcome {
+        Ok(answer) => answer,
+        Err(_) => to_java_string(
+            &mut *env,
+            "{\"ok\":false,\"code\":\"invariant\",\"message\":\"the core stopped unexpectedly\"}",
+        ),
+    }
+}
+
+/// Run the body of a JNI call that returns a handle.
+fn guarded_handle(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv) -> jlong) -> jlong {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env)));
+    match outcome {
+        Ok(handle) => handle,
+        Err(_) => -1,
+    }
+}
+
+/// Run the body of a JNI call that returns nothing.
+fn guarded_unit(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv)) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env)));
+}
+
 static ENGINES: OnceLock<Mutex<HashMap<jlong, Arc<blackbox_core::engine::Engine>>>> =
     OnceLock::new();
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -35,52 +67,58 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStart(
     _class: JClass,
     config: JString,
 ) -> jlong {
-    let config_json = match env.get_string(&config) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return -1,
-    };
-    let parsed: blackbox_core::engine::EngineConfig = match serde_json::from_str(&config_json) {
-        Ok(parsed) => parsed,
-        Err(_) => return -1,
-    };
-    match blackbox_core::engine::Engine::new(parsed) {
-        Ok(engine) => {
-            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-            engines()
-                .lock()
-                .expect("engine registry poisoned")
-                .insert(handle, engine);
-            handle
+    guarded_handle(&mut env, |env| {
+        let config_json = match env.get_string(&config) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return -1,
+        };
+        let parsed: blackbox_core::engine::EngineConfig = match serde_json::from_str(&config_json) {
+            Ok(parsed) => parsed,
+            Err(_) => return -1,
+        };
+        match blackbox_core::engine::Engine::new(parsed) {
+            Ok(engine) => {
+                let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+                let mut map = match engines().lock() {
+                    Ok(map) => map,
+                    Err(_) => return -1,
+                };
+                map.insert(handle, engine);
+                handle
+            }
+            Err(_) => -1,
         }
-        Err(_) => -1,
-    }
+    })
 }
 
 /// Stop an engine.
 #[no_mangle]
 pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStop(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) {
-    let engine = engines()
-        .lock()
-        .expect("engine registry poisoned")
-        .remove(&handle);
-    if let Some(engine) = engine {
-        engine.shutdown();
-    }
+    guarded_unit(&mut env, |_env| {
+        let engine = {
+            let mut map = match engines().lock() {
+                Ok(map) => map,
+                // A registry that was poisoned cannot be trusted: the
+                // engine is dropped together with the map.
+                Err(_) => return,
+            };
+            map.remove(&handle)
+        };
+        if let Some(engine) = engine {
+            engine.shutdown();
+        }
+    });
 }
 
 fn engine_of(handle: jlong) -> Option<Arc<blackbox_core::engine::Engine>> {
     if handle <= 0 {
         return None;
     }
-    engines()
-        .lock()
-        .expect("engine registry poisoned")
-        .get(&handle)
-        .cloned()
+    engines().lock().ok()?.get(&handle).cloned()
 }
 
 /// Search the index.
@@ -91,28 +129,30 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeSearch(
     handle: jlong,
     query: JString,
 ) -> jstring {
-    let query = match env.get_string(&query) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid query\"}"),
-    };
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    match engine.search(&query) {
-        Ok(hits) => {
-            let payload = serde_json::json!({ "ok": true, "hits": hits });
-            to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let query = match env.get_string(&query) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid query\"}"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.search(&query) {
+            Ok(hits) => {
+                let payload = serde_json::json!({ "ok": true, "hits": hits });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
         }
-        Err(error) => {
-            let payload = serde_json::json!({
-                "ok": false,
-                "code": error.code(),
-                "message": error.to_string(),
-            });
-            to_java_string(&mut env, &payload.to_string())
-        }
-    }
+    })
 }
 
 /// Add a torrent by magnet link.
@@ -123,28 +163,30 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeAddTorrent(
     handle: jlong,
     magnet: JString,
 ) -> jstring {
-    let magnet = match env.get_string(&magnet) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid magnet\"}"),
-    };
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    match engine.add_torrent(&magnet) {
-        Ok(status) => {
-            let payload = serde_json::json!({ "ok": true, "torrent": status });
-            to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let magnet = match env.get_string(&magnet) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid magnet\"}"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.add_torrent(&magnet) {
+            Ok(status) => {
+                let payload = serde_json::json!({ "ok": true, "torrent": status });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
         }
-        Err(error) => {
-            let payload = serde_json::json!({
-                "ok": false,
-                "code": error.code(),
-                "message": error.to_string(),
-            });
-            to_java_string(&mut env, &payload.to_string())
-        }
-    }
+    })
 }
 
 /// List the known torrents.
@@ -154,12 +196,14 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeListTorrents(
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    let payload = serde_json::json!({ "ok": true, "torrents": engine.list_torrents() });
-    to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        let payload = serde_json::json!({ "ok": true, "torrents": engine.list_torrents() });
+        to_java_string(env, &payload.to_string())
+    })
 }
 
 /// Diagnostics of the running engine.
@@ -169,12 +213,14 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeDiagnostics(
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    let payload = serde_json::json!({ "ok": true, "diagnostics": engine.diagnostics() });
-    to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        let payload = serde_json::json!({ "ok": true, "diagnostics": engine.diagnostics() });
+        to_java_string(env, &payload.to_string())
+    })
 }
 
 /// Run the adversarial self test.
@@ -183,9 +229,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeSelftest(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let report = blackbox_core::sim::run_self_test();
-    let payload = serde_json::json!({ "ok": true, "report": report });
-    to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let report = blackbox_core::sim::run_self_test();
+        let payload = serde_json::json!({ "ok": true, "report": report });
+        to_java_string(env, &payload.to_string())
+    })
 }
 
 /// Pause a transfer.
@@ -196,24 +244,26 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePause(
     handle: jlong,
     id: JString,
 ) -> jstring {
-    let id = match env.get_string(&id) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid id\"}"),
-    };
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    match engine.pause(&id) {
-        Ok(status) => {
-            let payload = serde_json::json!({ "ok": true, "torrent": status });
-            to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let id = match env.get_string(&id) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.pause(&id) {
+            Ok(status) => {
+                let payload = serde_json::json!({ "ok": true, "torrent": status });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                to_java_string(env, &payload.to_string())
+            }
         }
-        Err(error) => {
-            let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
-            to_java_string(&mut env, &payload.to_string())
-        }
-    }
+    })
 }
 
 /// Resume a transfer.
@@ -224,24 +274,26 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeResume(
     handle: jlong,
     id: JString,
 ) -> jstring {
-    let id = match env.get_string(&id) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid id\"}"),
-    };
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    match engine.resume(&id) {
-        Ok(status) => {
-            let payload = serde_json::json!({ "ok": true, "torrent": status });
-            to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let id = match env.get_string(&id) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.resume(&id) {
+            Ok(status) => {
+                let payload = serde_json::json!({ "ok": true, "torrent": status });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                to_java_string(env, &payload.to_string())
+            }
         }
-        Err(error) => {
-            let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
-            to_java_string(&mut env, &payload.to_string())
-        }
-    }
+    })
 }
 
 /// Cancel a transfer and wipe the blinded data.
@@ -252,24 +304,55 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeCancel(
     handle: jlong,
     id: JString,
 ) -> jstring {
-    let id = match env.get_string(&id) {
-        Ok(value) => value.to_string_lossy().to_string(),
-        Err(_) => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid id\"}"),
-    };
-    let engine = match engine_of(handle) {
-        Some(engine) => engine,
-        None => return to_java_string(&mut env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
-    };
-    match engine.cancel(&id) {
-        Ok(status) => {
-            let payload = serde_json::json!({ "ok": true, "torrent": status });
-            to_java_string(&mut env, &payload.to_string())
+    guarded(&mut env, |env| {
+        let id = match env.get_string(&id) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.cancel(&id) {
+            Ok(status) => {
+                let payload = serde_json::json!({ "ok": true, "torrent": status });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                to_java_string(env, &payload.to_string())
+            }
         }
-        Err(error) => {
-            let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
-            to_java_string(&mut env, &payload.to_string())
+    })
+}
+
+/// Remove every blinded file of the engine and forget its transfers.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeWipe(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+        };
+        match engine.wipe_store() {
+            Ok(forgotten) => {
+                let payload = serde_json::json!({ "ok": true, "forgotten": forgotten });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
         }
-    }
+    })
 }
 
 /// Version information.
@@ -278,6 +361,6 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeVersion(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    to_java_string(&mut env, blackbox_core::VERSION)
+    guarded(&mut env, |env| to_java_string(env, blackbox_core::VERSION))
 }
 

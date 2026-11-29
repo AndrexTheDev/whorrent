@@ -91,7 +91,9 @@ unsafe fn slice_from<'a>(pointer: *const u8, len: usize) -> &'a [u8] {
 }
 
 fn engine_of(handle: i64) -> Result<Arc<Engine>, Error> {
-    let map = engines().lock().expect("engine registry poisoned");
+    let map = engines()
+        .lock()
+        .map_err(|_| Error::Invariant("the engine registry was poisoned by an earlier panic".into()))?;
     map.get(&handle)
         .cloned()
         .ok_or_else(|| Error::NotFound("unknown engine handle".into()))
@@ -113,15 +115,20 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
         Ok(parsed) => parsed,
         Err(_) => return -1,
     };
-    match Engine::new(parsed) {
-        Ok(engine) => {
-            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-            engines()
-                .lock()
-                .expect("engine registry poisoned")
-                .insert(handle, engine);
-            handle
-        }
+    // The body of the call is guarded: a panic that reaches the boundary
+    // of a foreign function aborts the process of the caller.  A start
+    // that fails is reported as `-1`, like every other failure.
+    let outcome = crate::guard::guard(|| -> Result<i64> {
+        let engine = Engine::new(parsed)?;
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let mut map = engines()
+            .lock()
+            .map_err(|_| Error::Invariant("the engine registry was poisoned".into()))?;
+        map.insert(handle, engine);
+        Ok(handle)
+    });
+    match outcome {
+        Ok(handle) => handle,
         Err(_) => -1,
     }
 }
@@ -129,21 +136,32 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
 /// Stop an engine and release its resources.
 #[no_mangle]
 pub extern "C" fn bb_engine_stop(handle: i64) {
-    let engine = {
-        let mut map = engines().lock().expect("engine registry poisoned");
-        map.remove(&handle)
-    };
-    if let Some(engine) = engine {
-        engine.shutdown();
-    }
+    // The stop is guarded as well: a panic inside the shutdown of the
+    // engine must not abort the process of the caller.
+    let _ = crate::guard::guard(|| -> Result<()> {
+        let engine = {
+            let mut map = engines()
+                .lock()
+                .map_err(|_| Error::Invariant("the engine registry was poisoned".into()))?;
+            map.remove(&handle)
+        };
+        if let Some(engine) = engine {
+            engine.shutdown();
+        }
+        Ok(())
+    });
 }
 
 /// Drive the engine manually (used by the single threaded browser build).
 #[no_mangle]
 pub extern "C" fn bb_tick(handle: i64) -> i32 {
-    match engine_of(handle) {
-        Ok(engine) => {
-            if engine.tick() {
+    let outcome = crate::guard::guard(|| -> Result<bool> {
+        let engine = engine_of(handle)?;
+        Ok(engine.tick())
+    });
+    match outcome {
+        Ok(progressed) => {
+            if progressed {
                 1
             } else {
                 0
@@ -167,14 +185,17 @@ pub unsafe extern "C" fn bb_search(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let engine = match engine_of(handle) {
-        Ok(engine) => engine,
-        Err(error) => return return_error(&error, out_len),
-    };
     let raw = slice_from(query, len);
     let query = String::from_utf8_lossy(raw).to_string();
-    match engine.search(&query) {
-        Ok(hits) => return_json(&hits, out_len),
+    let outcome = crate::guard::guard(|| -> Result<Vec<crate::discovery::SearchHit>> {
+        let engine = engine_of(handle)?;
+        engine.search(&query)
+    });
+    match outcome {
+        Ok(hits) => {
+            let payload = serde_json::json!({ "ok": true, "hits": hits });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -193,14 +214,17 @@ pub unsafe extern "C" fn bb_add_torrent(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let engine = match engine_of(handle) {
-        Ok(engine) => engine,
-        Err(error) => return return_error(&error, out_len),
-    };
     let raw = slice_from(magnet, len);
     let magnet = String::from_utf8_lossy(raw).to_string();
-    match engine.add_torrent(&magnet) {
-        Ok(status) => return_json(&status, out_len),
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::TorrentStatus> {
+        let engine = engine_of(handle)?;
+        engine.add_torrent(&magnet)
+    });
+    match outcome {
+        Ok(status) => {
+            let payload = serde_json::json!({ "ok": true, "torrent": status });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -213,8 +237,15 @@ pub unsafe extern "C" fn bb_add_torrent(
 /// valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn bb_list_torrents(handle: i64, out_len: *mut usize) -> *mut u8 {
-    match engine_of(handle) {
-        Ok(engine) => return_json(&engine.list_torrents(), out_len),
+    let outcome = crate::guard::guard(|| -> Result<Vec<crate::engine::TorrentStatus>> {
+        let engine = engine_of(handle)?;
+        Ok(engine.list_torrents())
+    });
+    match outcome {
+        Ok(torrents) => {
+            let payload = serde_json::json!({ "ok": true, "torrents": torrents });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -227,8 +258,15 @@ pub unsafe extern "C" fn bb_list_torrents(handle: i64, out_len: *mut usize) -> *
 /// valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn bb_diagnostics(handle: i64, out_len: *mut usize) -> *mut u8 {
-    match engine_of(handle) {
-        Ok(engine) => return_json(&engine.diagnostics(), out_len),
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::Diagnostics> {
+        let engine = engine_of(handle)?;
+        Ok(engine.diagnostics())
+    });
+    match outcome {
+        Ok(diagnostics) => {
+            let payload = serde_json::json!({ "ok": true, "diagnostics": diagnostics });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -247,14 +285,17 @@ pub unsafe extern "C" fn bb_pause(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let engine = match engine_of(handle) {
-        Ok(engine) => engine,
-        Err(error) => return return_error(&error, out_len),
-    };
     let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
-    match engine.pause(&id) {
-        Ok(status) => return_json(&status, out_len),
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::TorrentStatus> {
+        let engine = engine_of(handle)?;
+        engine.pause(&id)
+    });
+    match outcome {
+        Ok(status) => {
+            let payload = serde_json::json!({ "ok": true, "torrent": status });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -273,14 +314,17 @@ pub unsafe extern "C" fn bb_resume(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let engine = match engine_of(handle) {
-        Ok(engine) => engine,
-        Err(error) => return return_error(&error, out_len),
-    };
     let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
-    match engine.resume(&id) {
-        Ok(status) => return_json(&status, out_len),
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::TorrentStatus> {
+        let engine = engine_of(handle)?;
+        engine.resume(&id)
+    });
+    match outcome {
+        Ok(status) => {
+            let payload = serde_json::json!({ "ok": true, "torrent": status });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -299,14 +343,40 @@ pub unsafe extern "C" fn bb_cancel(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let engine = match engine_of(handle) {
-        Ok(engine) => engine,
-        Err(error) => return return_error(&error, out_len),
-    };
     let raw = slice_from(id, len);
     let id = String::from_utf8_lossy(raw).to_string();
-    match engine.cancel(&id) {
-        Ok(status) => return_json(&status, out_len),
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::TorrentStatus> {
+        let engine = engine_of(handle)?;
+        engine.cancel(&id)
+    });
+    match outcome {
+        Ok(status) => {
+            let payload = serde_json::json!({ "ok": true, "torrent": status });
+            return_json(&payload, out_len)
+        }
+        Err(error) => return_error(&error, out_len),
+    }
+}
+
+/// Remove every blinded file of the engine and forget its transfers.
+///
+/// The answer carries the number of the forgotten transfers.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn bb_wipe(handle: i64, out_len: *mut usize) -> *mut u8 {
+    let outcome = crate::guard::guard(|| -> Result<usize> {
+        let engine = engine_of(handle)?;
+        engine.wipe_store()
+    });
+    match outcome {
+        Ok(forgotten) => {
+            let payload = serde_json::json!({ "ok": true, "forgotten": forgotten });
+            return_json(&payload, out_len)
+        }
         Err(error) => return_error(&error, out_len),
     }
 }
@@ -319,8 +389,16 @@ pub unsafe extern "C" fn bb_cancel(
 /// valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn bb_selftest(out_len: *mut usize) -> *mut u8 {
-    let report = crate::sim::run_self_test();
-    return_json(&report, out_len)
+    let outcome = crate::guard::guard(|| -> Result<crate::sim::SelfTestReport> {
+        Ok(crate::sim::run_self_test())
+    });
+    match outcome {
+        Ok(report) => {
+            let payload = serde_json::json!({ "ok": true, "report": report });
+            return_json(&payload, out_len)
+        }
+        Err(error) => return_error(&error, out_len),
+    }
 }
 
 /// Version information of the core.
@@ -332,6 +410,7 @@ pub unsafe extern "C" fn bb_selftest(out_len: *mut usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn bb_version(out_len: *mut usize) -> *mut u8 {
     let payload = serde_json::json!({
+        "ok": true,
         "name": "blackbox-core",
         "version": env!("CARGO_PKG_VERSION"),
         "layers": [
@@ -342,4 +421,92 @@ pub unsafe extern "C" fn bb_version(out_len: *mut usize) -> *mut u8 {
         ],
     });
     return_json(&payload, out_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read the answer of a call and release the buffer.
+    unsafe fn read(pointer: *mut u8, len: usize) -> String {
+        let text = String::from_utf8_lossy(std::slice::from_raw_parts(pointer, len)).to_string();
+        bb_free(pointer, len);
+        text
+    }
+
+    /// Run a call that returns a document and parse it.
+    unsafe fn call(body: impl FnOnce(&mut usize) -> *mut u8) -> serde_json::Value {
+        let mut len = 0usize;
+        let pointer = body(&mut len);
+        let text = read(pointer, len);
+        serde_json::from_str(&text).expect("the answer has to be a JSON document")
+    }
+
+    #[test]
+    fn a_call_with_an_unknown_handle_is_an_error() {
+        // The answer of a call that cannot be carried out says so: the
+        // caller does not have to guess what happened.
+        unsafe {
+            let answer = call(|len| bb_list_torrents(4711, len));
+            assert_eq!(answer["ok"], serde_json::json!(false));
+            assert_eq!(answer["code"], serde_json::json!("not_found"));
+
+            let answer = call(|len| bb_search(4711, b"ubuntu".as_ptr(), 6, len));
+            assert_eq!(answer["ok"], serde_json::json!(false));
+
+            let answer = call(|len| bb_wipe(4711, len));
+            assert_eq!(answer["ok"], serde_json::json!(false));
+
+            // Every answer is a document that says whether it worked: a
+            // caller never has to guess whether an empty answer is an empty
+            // result or a failure.
+            let answer = call(|len| bb_diagnostics(4711, len));
+            assert_eq!(answer["ok"], serde_json::json!(false));
+            assert!(answer["message"].as_str().unwrap().contains("not found"));
+        }
+    }
+
+    #[test]
+    fn an_engine_answers_over_the_boundary() {
+        // The whole path of the interface is walked: start, list, wipe and
+        // stop.  Every answer has to be a document that the caller can
+        // read.
+        let directory = std::env::temp_dir().join("blackbox-ffi-boundary");
+        let _ = std::fs::remove_dir_all(&directory);
+        let config = serde_json::json!({
+            "data_dir": directory.to_string_lossy(),
+            "privacy": "balanced",
+            "frame_size": 1024,
+            "jitter_rate": 6.0,
+            "discovery_mode": "split_pir",
+            "index_shards": 2,
+            "seed": 42,
+            "overlay": true,
+            "overlay_nodes": 8,
+            "background_threads": false,
+        });
+        let raw = serde_json::to_vec(&config).unwrap();
+        let handle = unsafe { bb_engine_start(raw.as_ptr(), raw.len()) };
+        assert!(handle > 0, "the engine has to start");
+
+        unsafe {
+            let answer = call(|len| bb_list_torrents(handle, len));
+            assert_eq!(answer["ok"], serde_json::json!(true));
+            assert_eq!(answer["torrents"].as_array().unwrap().len(), 0);
+
+            let answer = call(|len| bb_search(handle, b"ubuntu".as_ptr(), 6, len));
+            assert_eq!(answer["ok"], serde_json::json!(true));
+            assert_eq!(answer["hits"].as_array().unwrap().len(), 1);
+
+            let answer = call(|len| bb_wipe(handle, len));
+            assert_eq!(answer["ok"], serde_json::json!(true));
+            assert_eq!(answer["forgotten"], serde_json::json!(0));
+
+            let answer = call(|len| bb_version(len));
+            assert_eq!(answer["ok"], serde_json::json!(true));
+            assert_eq!(answer["name"], serde_json::json!("blackbox-core"));
+        }
+        bb_engine_stop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

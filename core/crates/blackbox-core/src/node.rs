@@ -514,28 +514,28 @@ impl Node {
     /// The callback has to make progress on the network (for example by
     /// polling the sibling nodes), otherwise the request would time out.
     pub fn set_pump(&self, pump: Arc<dyn Fn() + Send + Sync>) {
-        *self.pump.lock().expect("pump poisoned") = Some(pump);
+        *crate::guard::lock(&self.pump) = Some(pump);
     }
 
     /// Install the application handler.
     pub fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
-        *self.handler.lock().expect("handler poisoned") = Some(handler);
+        *crate::guard::lock(&self.handler) = Some(handler);
     }
 
     /// Set the directory node.
     pub fn set_directory(&self, directory: NodeInfo) {
         self.add_node(directory.clone());
-        *self.directory.lock().expect("directory poisoned") = Some(directory);
+        *crate::guard::lock(&self.directory) = Some(directory);
     }
 
     /// The directory node, if known.
     pub fn directory(&self) -> Option<NodeInfo> {
-        self.directory.lock().expect("directory poisoned").clone()
+        crate::guard::lock(&self.directory).clone()
     }
 
     /// Remember a node in the routing table.
     pub fn add_node(&self, info: NodeInfo) {
-        let mut routing = self.routing.lock().expect("routing poisoned");
+        let mut routing = crate::guard::lock(&self.routing);
         if routing.iter().any(|entry| entry.node_id == info.node_id) {
             return;
         }
@@ -549,7 +549,7 @@ impl Node {
 
     /// Known nodes.
     pub fn routing_table(&self) -> Vec<NodeInfo> {
-        self.routing.lock().expect("routing poisoned").clone()
+        crate::guard::lock(&self.routing).clone()
     }
 
     /// Remember a node in the registry of the directory.
@@ -559,7 +559,7 @@ impl Node {
     /// the answer of a node list would grow with it.  The method reports
     /// whether the node was remembered.
     pub fn register_node(&self, info: NodeInfo) -> bool {
-        let mut table = self.directory_nodes.lock().expect("nodes poisoned");
+        let mut table = crate::guard::lock(&self.directory_nodes);
         if table.len() >= MAX_DIRECTORY_NODES && !table.contains_key(&info.node_id) {
             return false;
         }
@@ -569,17 +569,17 @@ impl Node {
 
     /// Number of nodes in the registry of the directory.
     pub fn directory_node_count(&self) -> usize {
-        self.directory_nodes.lock().expect("nodes poisoned").len()
+        crate::guard::lock(&self.directory_nodes).len()
     }
 
     /// Statistics of this node.
     pub fn stats(&self) -> NodeStats {
-        self.stats.lock().expect("stats poisoned").clone()
+        crate::guard::lock(&self.stats).clone()
     }
 
     /// Our published private route.
     pub fn private_route(&self) -> Option<PrivateRoute> {
-        self.private_route.lock().expect("route poisoned").clone()
+        crate::guard::lock(&self.private_route).clone()
     }
 
     fn pad_size(&self) -> Option<usize> {
@@ -590,7 +590,7 @@ impl Node {
     }
 
     fn allocate_request_id(&self) -> u64 {
-        let mut counter = self.next_request.lock().expect("counter poisoned");
+        let mut counter = crate::guard::lock(&self.next_request);
         let id = *counter;
         *counter = counter.wrapping_add(1).max(1);
         id
@@ -598,13 +598,13 @@ impl Node {
 
     /// Pick `count` random hops from the routing table.
     fn random_hops(&self, count: usize, exclude: &[NodeId]) -> Vec<RouteHop> {
-        let routing = self.routing.lock().expect("routing poisoned").clone();
+        let routing = crate::guard::lock(&self.routing).clone();
         let mut candidates: Vec<NodeInfo> = routing
             .into_iter()
             .filter(|info| info.node_id != self.identity.node_id)
             .filter(|info| !exclude.contains(&info.node_id))
             .collect();
-        let mut rng = self.rng.lock().expect("rng poisoned");
+        let mut rng = crate::guard::lock(&self.rng);
         rng.shuffle(&mut candidates);
         candidates
             .into_iter()
@@ -695,7 +695,7 @@ impl Node {
             }
             _ => return Err(Error::Protocol("unexpected directory response".into())),
         }
-        *self.private_route.lock().expect("route poisoned") = Some(route.clone());
+        *crate::guard::lock(&self.private_route) = Some(route.clone());
         Ok(route)
     }
 
@@ -863,15 +863,11 @@ impl Node {
         let destination_public = hops.last().expect("non empty").public_key;
         let shared = ephemeral.diffie_hellman(&destination_public)?;
         let session_key = derive_key(&shared, b"blackbox-session-v1");
-        self.sessions
-            .lock()
-            .expect("sessions poisoned")
+        crate::guard::lock(&self.sessions)
             .insert(request_id, session_key);
 
         let (tx, rx) = channel();
-        self.pending
-            .lock()
-            .expect("pending poisoned")
+        crate::guard::lock(&self.pending)
             .insert(request_id, tx);
         // The reply path is chosen blindly, a relay may be hostile or dead.
         // Every attempt therefore uses a fresh reply path.
@@ -898,13 +894,9 @@ impl Node {
             }
             match self.wait_for_response(&rx, slice) {
                 Ok(message) => {
-                    self.pending
-                        .lock()
-                        .expect("pending poisoned")
+                    crate::guard::lock(&self.pending)
                         .remove(&request_id);
-                    self.sessions
-                        .lock()
-                        .expect("sessions poisoned")
+                    crate::guard::lock(&self.sessions)
                         .remove(&request_id);
                     return Ok(message);
                 }
@@ -914,13 +906,9 @@ impl Node {
                 }
             }
         }
-        self.pending
-            .lock()
-            .expect("pending poisoned")
+        crate::guard::lock(&self.pending)
             .remove(&request_id);
-        self.sessions
-            .lock()
-            .expect("sessions poisoned")
+        crate::guard::lock(&self.sessions)
             .remove(&request_id);
         Err(last_error)
     }
@@ -969,7 +957,7 @@ impl Node {
 
     /// Let the overlay make progress while a request is pending.
     fn pump_once(&self) {
-        let pump = self.pump.lock().expect("pump poisoned").clone();
+        let pump = crate::guard::lock(&self.pump).clone();
         if let Some(pump) = pump {
             pump();
         }
@@ -985,13 +973,13 @@ impl Node {
         // A message that does not fit into a single frame is split into
         // fragments, every fragment is padded like every other frame.
         let frames = {
-            let mut mux = self.mux.lock().expect("mux poisoned");
+            let mut mux = crate::guard::lock(&self.mux);
             mux.encode_frames(frame.channel, frame.kind, &frame.payload, self.pad_size())?
         };
         // The latency policy delays the emission of the packet.
         let delay = crate::transport::latency_delay(
             &self.config.latency,
-            &mut self.rng.lock().expect("rng poisoned"),
+            &mut crate::guard::lock(&self.rng),
         );
         if delay > 0 {
             crate::net::sleep(Duration::from_millis(delay));
@@ -1000,13 +988,13 @@ impl Node {
             // The counter of the messages counts the messages, not the
             // frames: a message that is split into fragments is still one
             // message.
-            let mut stats = self.stats.lock().expect("stats poisoned");
+            let mut stats = crate::guard::lock(&self.stats);
             stats.messages_sent += 1;
         }
         for padded in frames {
             let onion = wrap_onion(hops, &padded)?;
             {
-                let mut stats = self.stats.lock().expect("stats poisoned");
+                let mut stats = crate::guard::lock(&self.stats);
                 stats.packets_sent += 1;
                 stats.bytes_sent += onion.len() as u64;
                 stats.onion_layers += hops.len() as u64;
@@ -1023,7 +1011,7 @@ impl Node {
         match packet {
             Some((from, data)) => {
                 {
-                    let mut stats = self.stats.lock().expect("stats poisoned");
+                    let mut stats = crate::guard::lock(&self.stats);
                     stats.packets_received += 1;
                 }
                 let _ = self.handle_packet(&from, &data);
@@ -1059,7 +1047,7 @@ impl Node {
         if !is_final {
             // Relay: forward the inner layer unchanged to the next hop.
             {
-                let mut stats = self.stats.lock().expect("stats poisoned");
+                let mut stats = crate::guard::lock(&self.stats);
                 stats.packets_relayed += 1;
                 // The forwarded packet is traffic of this node as well: the
                 // measurement of the traffic of a transfer has to count it.
@@ -1071,7 +1059,7 @@ impl Node {
         // We are the destination: the payload is a frame.
         let (frame, _consumed) = crate::transport::decode_frame(&inner)?;
         {
-            let mut stats = self.stats.lock().expect("stats poisoned");
+            let mut stats = crate::guard::lock(&self.stats);
             stats.packets_delivered += 1;
         }
         let _ = from;
@@ -1081,7 +1069,7 @@ impl Node {
     fn handle_frame(&self, frame: &Frame) -> Result<()> {
         // Fragments are reassembled before the message is parsed.
         let payload = {
-            let mut mux = self.mux.lock().expect("mux poisoned");
+            let mut mux = crate::guard::lock(&self.mux);
             mux.accept(frame)?
         };
         let payload = match payload {
@@ -1095,10 +1083,7 @@ impl Node {
             let mut id_bytes = [0u8; 8];
             id_bytes.copy_from_slice(&payload[1..9]);
             let request_id = u64::from_be_bytes(id_bytes);
-            let session = self
-                .sessions
-                .lock()
-                .expect("sessions poisoned")
+            let session = crate::guard::lock(&self.sessions)
                 .get(&request_id)
                 .copied();
             if let Some(session_key) = session {
@@ -1108,11 +1093,7 @@ impl Node {
                 // document of the first protocol version.  The first byte
                 // decides which one it is.
                 let message = wire::decode(&plaintext, request_id)?;
-                let sender = self
-                    .pending
-                    .lock()
-                    .expect("pending poisoned")
-                    .remove(&request_id);
+                let sender = crate::guard::lock(&self.pending).remove(&request_id);
                 if let Some(sender) = sender {
                     let _ = sender.send(message);
                     return Ok(());
@@ -1190,7 +1171,7 @@ impl Node {
                 let key = derive_key(&shared, b"blackbox-directory-v1");
                 let aead = Aead::new(key);
                 aead.open(&blob[32..], b"route")?;
-                let mut routes = self.directory_routes.lock().expect("routes poisoned");
+                let mut routes = crate::guard::lock(&self.directory_routes);
                 // A route belongs to the publisher that sealed it.  Another
                 // publisher cannot take a route over: otherwise anybody who
                 // knows the route id could replace the route of a content
@@ -1259,7 +1240,7 @@ impl Node {
                 ephemeral_pub,
             } => {
                 let blob = {
-                    let routes = self.directory_routes.lock().expect("routes poisoned");
+                    let routes = crate::guard::lock(&self.directory_routes);
                     routes
                         .get(route_id)
                         .map(|route| route.blob.clone())
@@ -1289,7 +1270,7 @@ impl Node {
             }
             RequestPayload::NodeList => {
                 let nodes = {
-                    let table = self.directory_nodes.lock().expect("nodes poisoned");
+                    let table = crate::guard::lock(&self.directory_nodes);
                     // The answer is bounded by the size of the routing table
                     // of the client: a directory that answers with a huge
                     // node list must not be able to exhaust the memory of
@@ -1304,7 +1285,7 @@ impl Node {
             }
             RequestPayload::DirectoryPing => Ok(ResponsePayload::Ok),
             other => {
-                let handler = self.handler.lock().expect("handler poisoned").clone();
+                let handler = crate::guard::lock(&self.handler).clone();
                 match handler {
                     Some(handler) => handler.handle(self, session_key, other),
                     None => Err(Error::Unsupported("no handler installed".into())),
@@ -1351,7 +1332,7 @@ impl Node {
             (serde_json::to_vec(message)?, true)
         };
         {
-            let mut stats = self.stats.lock().expect("stats poisoned");
+            let mut stats = crate::guard::lock(&self.stats);
             if legacy {
                 stats.answers_legacy += 1;
             } else {
@@ -1365,7 +1346,7 @@ impl Node {
         payload.extend_from_slice(&request_id.to_be_bytes());
         payload.extend_from_slice(&sealed);
         let frames = {
-            let mut mux = self.mux.lock().expect("mux poisoned");
+            let mut mux = crate::guard::lock(&self.mux);
             mux.encode_frames(
                 CONTROL_CHANNEL,
                 FrameKind::Control,
@@ -1385,13 +1366,13 @@ impl Node {
             // The counter of the messages counts the messages, not the
             // frames: a message that is split into fragments is still one
             // message.
-            let mut stats = self.stats.lock().expect("stats poisoned");
+            let mut stats = crate::guard::lock(&self.stats);
             stats.messages_sent += 1;
         }
         for padded in frames {
             let onion = wrap_onion(&hops, &padded)?;
             {
-                let mut stats = self.stats.lock().expect("stats poisoned");
+                let mut stats = crate::guard::lock(&self.stats);
                 stats.packets_sent += 1;
                 stats.bytes_sent += onion.len() as u64;
                 stats.onion_layers += hops.len() as u64;
@@ -1896,7 +1877,7 @@ mod tests {
         let node = build_node(&network, 1);
         let total = MAX_EMITTED_FRAME_SIZES + 64;
         {
-            let mut stats = node.stats.lock().expect("stats poisoned");
+            let mut stats = crate::guard::lock(&node.stats);
             for size in 0..total {
                 stats.record_frame(size);
             }

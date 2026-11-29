@@ -182,6 +182,11 @@ button.primary {
     color: var(--accent);
 }
 
+button.danger {
+    border-color: var(--danger);
+    color: var(--danger);
+}
+
 .results {
     margin-top: 14px;
     display: flex;

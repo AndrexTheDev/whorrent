@@ -271,7 +271,7 @@ queues — neither is a value the engine honours.
 core/                      Rust workspace
   crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
   crates/blackbox-ffi/     JNI bridge for the Android client
-  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, info)
+  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, wipe, info)
   crates/blackbox-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
 web/                       the site: the landing page and the browser QA console
@@ -433,6 +433,39 @@ a pointer that is not valid is undefined behaviour, and the type system says
 so.  The Android client does not use that ABI: the JNI bridge of
 `blackbox-ffi` calls the Rust API directly and only converts the answer into
 a JSON string.
+
+### The boundary between the core and the application
+
+Two boundaries carry the risk of the whole project, and both are guarded.
+
+**A panic must not reach the boundary.**  A panic that unwinds out of a
+function of a foreign function interface aborts the whole process of the
+application: one poisoned lock or one failed assertion would kill the client
+without a reason and without a chance to save the state of the user.  Every
+entry point of the C ABI and of the JNI bridge therefore runs its body inside
+`blackbox_core::guard`, which turns a panic into an ordinary error answer.
+The workers of the engine (the polling of the overlay and the transfer
+worker) survive a panic as well: they carry on with the next round and the
+reason is shown to the user.
+
+**A failure must not be swallowed.**  Every native call of the Android
+client goes through `NativeBridge`, which turns the two ways a call can fail
+— the native library is missing, the call itself failed — into a message on
+the screen.  The answer of the core says whether a command worked; a command
+that was refused (a pause of an unknown transfer, a cancellation that could
+not remove the blinded data) reaches the user instead of disappearing.
+
+### The blinded store outlives the engine
+
+The store of the engine lives on the disk and is not bound to the life of the
+engine.  A restart of the client, a change of the privacy level or a crash
+leave files behind that the engine does not know any more — and such a file
+cannot be removed with the cancellation of a transfer, because the key that
+addresses it is derived from the secret of the content.  The way out is the
+wipe: `Engine::wipe_store` removes every file of the store and forgets the
+transfers.  It is reachable from the settings of the Android client, from
+the settings of the browser QA console and from the command line
+(`blackbox-node wipe [directory]`).
 
 ### The adversarial self test
 
