@@ -402,6 +402,12 @@ Without that step the application starts, but every call into the core fails
 with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
 pretending to work.
 
+The numbers of the settings screen are read as they are written.  A shard
+count that is too small and a rate that is not a number are named on the
+screen, and the engine is not restarted with a value that the user did not
+ask for.  A count that the core refuses (more shards than it can work with)
+is refused by the core, and its reason is shown.
+
 ### The site and the browser QA console
 
 The site of the project has two pages: the **landing page** at the root of
@@ -588,6 +594,7 @@ The transport and the store have their own regressions, they are part of
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
 | `console.spec.js: a refused read of the diagnostics shows its reason` | the numbers of the privacy screen are the ones of the last read: a read that failed says so, otherwise the user reads stale numbers as the state of the engine now |
 | `console.spec.js: a refused read of the transfers shows its reason` | the list of the transfers is the one of the last read: a read that failed says so, otherwise the user reads a stale list as the list of the transfers now |
+| `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
 
 ### The measurement of a transfer
 

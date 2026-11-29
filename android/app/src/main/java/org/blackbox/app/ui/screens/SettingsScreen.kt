@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.blackbox.app.PrivacyLevel
+import org.blackbox.app.SettingsInput
 import org.blackbox.app.ui.LabelValue
 import org.blackbox.app.ui.SectionCard
 import org.blackbox.app.ui.BlackBoxViewModel
@@ -35,9 +36,12 @@ import org.blackbox.app.ui.BlackBoxViewModel
 fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val running by viewModel.running.collectAsStateWithLifecycle()
+    val failure by viewModel.startFailure.collectAsStateWithLifecycle()
     var directory by remember(settings) { mutableStateOf(settings.dataDirectory) }
     var jitter by remember(settings) { mutableStateOf(settings.jitterRate.toString()) }
     var shards by remember(settings) { mutableStateOf(settings.indexShards.toString()) }
+    // The reason why the numbers of the screen could not be used.
+    var reading by remember { mutableStateOf<String?>(null) }
     // The erase of the store cannot be undone, the user confirms it.
     var confirmWipe by remember { mutableStateOf(false) }
 
@@ -88,7 +92,7 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             )
             OutlinedTextField(
                 value = shards,
-                onValueChange = { shards = it },
+                onValueChange = { shards = it; reading = null },
                 label = { Text("Index shards (at least two)") },
                 singleLine = true,
                 modifier = Modifier
@@ -97,26 +101,43 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             )
             OutlinedTextField(
                 value = jitter,
-                onValueChange = { jitter = it },
+                onValueChange = { jitter = it; reading = null },
                 label = { Text("Messages per second (mid latency)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             Button(
                 onClick = {
-                    viewModel.restart(
-                        settings.copy(
-                            dataDirectory = directory,
-                            // The split PIR needs two shards, the core
-                            // refuses a number it cannot honour.
-                            indexShards = shards.toIntOrNull()?.coerceIn(2, 8) ?: 2,
-                            jitterRate = jitter.toDoubleOrNull() ?: 6.0
-                        )
-                    )
+                    // The numbers are read as they are written.  A value
+                    // that the core cannot honour is named, and the engine
+                    // is not restarted with a number that the user did not
+                    // ask for.
+                    when (val read = SettingsInput.read(shards, jitter)) {
+                        is SettingsInput.Reading.Valid -> {
+                            reading = null
+                            viewModel.restart(
+                                settings.copy(
+                                    dataDirectory = directory,
+                                    indexShards = read.shards,
+                                    jitterRate = read.jitterRate
+                                )
+                            )
+                        }
+                        is SettingsInput.Reading.Invalid -> reading = read.reason
+                    }
                 },
                 modifier = Modifier.padding(top = 8.dp)
             ) {
                 Text("Apply and restart")
+            }
+            // The reason of the reading, or the refusal of the core.
+            if (reading != null || failure != null) {
+                Text(
+                    text = reading ?: failure!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             }
         }
 

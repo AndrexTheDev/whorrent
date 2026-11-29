@@ -93,6 +93,16 @@ class BlackBoxRepository(context: Context) {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    /**
+     * The reason why the last start of the engine failed.
+     *
+     * The reason of the start belongs to the settings that were applied:
+     * it is shown on the screen of the settings and not on the screens of
+     * the search and of the transfers, which have their own reasons.
+     */
+    private val _startFailure = MutableStateFlow<String?>(null)
+    val startFailure: StateFlow<String?> = _startFailure.asStateFlow()
+
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
         // Every run of the engine draws its own seed: a seed that is used
@@ -154,10 +164,12 @@ class BlackBoxRepository(context: Context) {
         if (run == null) {
             _status.value = "the engine could not be started"
             _lastError.value = failure ?: "the native engine refused to start"
+            _startFailure.value = _lastError.value
             return@withContext false
         }
         _status.value = "connected"
         _lastError.value = null
+        _startFailure.value = null
         refresh()
         true
     }
