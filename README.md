@@ -550,6 +550,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::a_client_without_entropy_gets_no_seed` | a client that cannot draw a random seed is told so instead of running with a seed that everybody knows |
 | `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
 | `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
+| `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
 
 ### The measurement of a transfer
 

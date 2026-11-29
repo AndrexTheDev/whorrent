@@ -161,7 +161,17 @@ function renderTransfers(torrents) {
 
         const actions = document.createElement('div');
         actions.className = 'actions';
-        for (const [action, label] of [['pause', 'Pause'], ['resume', 'Resume'], ['cancel', 'Cancel']]) {
+        // A transfer that failed can be tried again, a paused one is
+        // resumed and a running one is paused.  The console offers the
+        // same choice as the Android client: a failed transfer waits for
+        // the user, it is not paused and it is not left running.
+        const choice =
+            torrent.state === 'failed'
+                ? ['resume', 'Retry']
+                : torrent.state === 'paused'
+                  ? ['resume', 'Resume']
+                  : ['pause', 'Pause'];
+        for (const [action, label] of [choice, ['cancel', 'Cancel']]) {
             const button = document.createElement('button');
             button.textContent = label;
             button.dataset.action = action;

@@ -193,4 +193,48 @@ test.describe('BlackBox core in the browser', () => {
         await page.waitForTimeout(250);
         expect(await page.evaluate(() => window.__blackboxXss)).toBe(false);
     });
+
+    test('a failed transfer offers a retry and a running one a pause', async ({ page }) => {
+        // The console offers the same choice as the Android client: a
+        // transfer that failed waits for the user, who can start it once
+        // more, and a transfer that runs can be paused.
+        await page.evaluate(() => {
+            window.__blackboxRenderTransfers([
+                {
+                    id: 'transfer-failed',
+                    name: 'a content that failed',
+                    state: 'failed',
+                    completed: 0,
+                    chunk_count: 4,
+                    error: 'the provider did not answer 3 times in a row',
+                },
+                {
+                    id: 'transfer-paused',
+                    name: 'a content that is paused',
+                    state: 'paused',
+                    completed: 1,
+                    chunk_count: 4,
+                },
+                {
+                    id: 'transfer-running',
+                    name: 'a content that runs',
+                    state: 'downloading',
+                    completed: 2,
+                    chunk_count: 4,
+                },
+            ]);
+        });
+
+        const failed = page.locator('#transfer-list .result').filter({ hasText: 'a content that failed' });
+        await expect(failed.locator('button[data-action="resume"]')).toHaveText('Retry');
+        await expect(failed.locator('button[data-action="pause"]')).toHaveCount(0);
+
+        const paused = page.locator('#transfer-list .result').filter({ hasText: 'a content that is paused' });
+        await expect(paused.locator('button[data-action="resume"]')).toHaveText('Resume');
+        await expect(paused.locator('button[data-action="pause"]')).toHaveCount(0);
+
+        const running = page.locator('#transfer-list .result').filter({ hasText: 'a content that runs' });
+        await expect(running.locator('button[data-action="pause"]')).toHaveText('Pause');
+        await expect(running.locator('button[data-action="resume"]')).toHaveCount(0);
+    });
 });

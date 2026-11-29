@@ -214,10 +214,17 @@ impl SeededRng {
 
     /// Derive an independent generator (used to give every simulated node its
     /// own deterministic stream).
-    pub fn derive(&self, label: &[u8]) -> SeededRng {
+    ///
+    /// The stream depends on the generator it is derived from *and* on the
+    /// label: two generators that share a label but not a seed do not share
+    /// a stream.  The parent draws the material of the derivation, so the
+    /// stream of the child does not depend on what the parent draws later.
+    pub fn derive(&mut self, label: &[u8]) -> SeededRng {
+        let mut material = Vec::with_capacity(32 + label.len());
+        material.extend_from_slice(&self.bytes(32));
+        material.extend_from_slice(label);
         let mut seed = [0u8; 32];
-        let digest = sha3_512(label);
-        seed.copy_from_slice(&digest[..32]);
+        seed.copy_from_slice(&sha3_512(&material)[..32]);
         SeededRng::from_seed(seed)
     }
 
@@ -443,5 +450,31 @@ mod tests {
         let mut a = SeededRng::from_seed([42u8; 32]);
         let mut b = SeededRng::from_seed([42u8; 32]);
         assert_eq!(a.bytes(64), b.bytes(64));
+    }
+
+    #[test]
+    fn a_derived_generator_depends_on_its_parent_and_on_its_label() {
+        // Every simulated node draws from a generator of its own.  Two
+        // nodes that share a label must not share their stream, and a
+        // generator that is derived from two different parents must not
+        // produce the same stream either - otherwise the whole simulation
+        // would run the same way whatever seed it was given.
+        let mut parent = SeededRng::from_seed([42u8; 32]);
+        let mut first = parent.derive(b"node-1");
+        let mut second = parent.derive(b"node-2");
+        let mut other = SeededRng::from_seed([7u8; 32]);
+        let mut third = other.derive(b"node-1");
+
+        let one = first.bytes(32);
+        let two = second.bytes(32);
+        let three = third.bytes(32);
+        assert_ne!(one, two, "two labels share their stream");
+        assert_ne!(one, three, "two parents share their stream");
+
+        // The derivation is reproducible: the same parent and the same
+        // label give the same stream.
+        let mut again = SeededRng::from_seed([42u8; 32]);
+        let mut replay = again.derive(b"node-1");
+        assert_eq!(one, replay.bytes(32));
     }
 }
