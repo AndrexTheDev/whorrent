@@ -50,6 +50,9 @@ test.describe('BlackBox core in the browser', () => {
         // The paranoid padding of the balanced profile is 10 KiB.
         await expect(transport).toContainText('10240 B');
         await expect(page.locator('#privacy-discovery')).toContainText('splitpir');
+        // A packet that could not be understood is counted, so that it
+        // does not disappear without a trace.
+        await expect(page.locator('#privacy-counters')).toContainText('Packets dropped');
     });
 
     test('a blind search resolves a content without leaking the keyword', async ({ page }) => {

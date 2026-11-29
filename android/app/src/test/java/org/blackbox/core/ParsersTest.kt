@@ -137,6 +137,7 @@ class ParsersTest {
               "privacy": "balanced", "hops": 3, "frame_size": 10240, "mid_latency": true,
               "discovery_mode": "split_pir", "index_shards": 2, "indexed_keywords": 5,
               "routing_table": 8, "packets_sent": 11, "packets_relayed": 4, "packets_delivered": 7,
+              "packets_dropped": 2,
               "store": {"blocks": 3, "pool_blocks": 2, "total_bytes": 4096},
               "audit": {"clean": true, "files_scanned": 3, "plaintext_leaks": 0,
                         "name_leaks": 0, "min_entropy": 7.9, "summary": "the store is noise"}
@@ -151,6 +152,9 @@ class ParsersTest {
         assertTrue(diagnostics.midLatency)
         assertEquals(2, diagnostics.indexShards)
         assertEquals(11L, diagnostics.packetsSent)
+        // A packet that could not be understood is counted, so that it does
+        // not disappear without a trace.
+        assertEquals(2L, diagnostics.packetsDropped)
         assertEquals(4096L, diagnostics.storeBytes)
         assertTrue(diagnostics.audit.clean)
         assertEquals("the store is noise", diagnostics.audit.summary)

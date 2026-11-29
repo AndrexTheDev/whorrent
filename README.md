@@ -556,6 +556,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
 | `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
 | `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
+| `node::tests::a_packet_that_cannot_be_understood_is_counted` | a malformed packet is dropped without an answer, but it is counted: a packet that disappears without a trace is a failure nobody can see |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |

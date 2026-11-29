@@ -214,6 +214,10 @@ function renderPrivacy(diagnostics) {
         ['Packets sent', diagnostics.packets_sent],
         ['Packets relayed', diagnostics.packets_relayed],
         ['Packets delivered', diagnostics.packets_delivered],
+        // A packet that could not be understood is dropped without an
+        // answer, but it is counted: a packet that disappears without a
+        // trace is a failure nobody can see.
+        ['Packets dropped', diagnostics.packets_dropped],
     ]);
     const store = diagnostics.store || {};
     const storageFacts = [

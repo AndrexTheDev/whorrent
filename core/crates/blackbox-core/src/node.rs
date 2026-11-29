@@ -376,6 +376,11 @@ pub struct NodeStats {
     pub packets_relayed: u64,
     /// Packets that were delivered to the local application.
     pub packets_delivered: u64,
+    /// Packets that were dropped because they could not be understood.
+    ///
+    /// A malformed packet is never answered, but it is counted: a packet
+    /// that disappears without a trace is a failure nobody can see.
+    pub packets_dropped: u64,
     /// Sizes of the frames this node emitted (used by the padding invariant).
     ///
     /// Only the most recent frames are kept: a node that relays a lot of
@@ -1021,7 +1026,13 @@ impl Node {
                     let mut stats = crate::guard::lock(&self.stats);
                     stats.packets_received += 1;
                 }
-                let _ = self.handle_packet(&from, &data);
+                // A packet that cannot be understood is dropped without an
+                // answer, but it is counted: a packet that disappears
+                // without a trace is a failure nobody can see.
+                if self.handle_packet(&from, &data).is_err() {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.packets_dropped += 1;
+                }
                 true
             }
             None => false,
@@ -1049,7 +1060,15 @@ impl Node {
                     let is_final = payload.len() < 4 || &payload[0..4] != crate::transport::ONION_MAGIC;
                     (addr, payload, is_final)
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    // The packet is not for this node, or it is broken.  It
+                    // is dropped without an answer, but it is counted: a
+                    // packet that disappears without a trace is a failure
+                    // nobody can see.
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.packets_dropped += 1;
+                    return Ok(());
+                }
             };
         if !is_final {
             // Relay: forward the inner layer unchanged to the next hop.
@@ -1873,6 +1892,32 @@ mod tests {
         let frame = request_frame(&peer, Vec::new());
         assert!(node.handle_frame(&frame).is_err());
         assert_eq!(node.stats().packets_sent, before);
+    }
+
+    #[test]
+    fn a_packet_that_cannot_be_understood_is_counted() {
+        // A packet that is not for this node, or that is broken, is dropped
+        // without an answer.  It is counted as well: a packet that
+        // disappears without a trace is a failure nobody can see.
+        let network = SimNetwork::new([24u8; 32]);
+        let node = build_node(&network, 1);
+        let attacker = network.create_node("127.0.0.1");
+        let target = node.net.my_addr();
+        assert_eq!(node.stats().packets_dropped, 0);
+
+        // A packet of twelve bytes that is not an onion at all.
+        attacker.send(&target, &[0u8; 12]);
+        assert!(node.poll_once(), "the packet arrives");
+        assert_eq!(
+            node.stats().packets_dropped,
+            1,
+            "the packet that was dropped has to be counted"
+        );
+        assert_eq!(
+            node.stats().packets_delivered,
+            0,
+            "a packet that cannot be understood is not delivered"
+        );
     }
 
     #[test]

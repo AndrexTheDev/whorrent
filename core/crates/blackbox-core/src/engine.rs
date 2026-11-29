@@ -360,6 +360,11 @@ pub struct Diagnostics {
     pub packets_relayed: u64,
     /// Packets delivered to the application.
     pub packets_delivered: u64,
+    /// Packets that were dropped because they could not be understood.
+    ///
+    /// A malformed packet is never answered, but it is counted: a packet
+    /// that disappears without a trace is a failure nobody can see.
+    pub packets_dropped: u64,
     /// Statistics of the blinded store.
     pub store: StoreStats,
     /// Why the store could not be read (empty when it could).
@@ -911,6 +916,7 @@ impl Engine {
             packets_sent: stats.packets_sent,
             packets_relayed: stats.packets_relayed,
             packets_delivered: stats.packets_delivered,
+            packets_dropped: stats.packets_dropped,
             store,
             store_error,
             audit,

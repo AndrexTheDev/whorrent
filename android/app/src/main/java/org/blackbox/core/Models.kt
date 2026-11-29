@@ -71,6 +71,13 @@ data class Diagnostics(
     val packetsSent: Long,
     val packetsRelayed: Long,
     val packetsDelivered: Long,
+    /**
+     * Packets that were dropped because they could not be understood.
+     *
+     * A malformed packet is never answered, but it is counted: a packet
+     * that disappears without a trace is a failure nobody can see.
+     */
+    val packetsDropped: Long,
     val storeBlocks: Int,
     val storePoolBlocks: Int,
     val storeBytes: Long,
@@ -178,6 +185,7 @@ object Parsers {
                 packetsSent = item.optLong("packets_sent"),
                 packetsRelayed = item.optLong("packets_relayed"),
                 packetsDelivered = item.optLong("packets_delivered"),
+                packetsDropped = item.optLong("packets_dropped"),
                 storeBlocks = store.optInt("blocks"),
                 storePoolBlocks = store.optInt("pool_blocks"),
                 storeBytes = store.optLong("total_bytes"),

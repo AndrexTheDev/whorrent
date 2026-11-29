@@ -56,6 +56,10 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             LabelValue("Packets sent", "${value?.packetsSent ?: 0}")
             LabelValue("Packets relayed", "${value?.packetsRelayed ?: 0}")
             LabelValue("Packets delivered", "${value?.packetsDelivered ?: 0}")
+            // A packet that could not be understood is dropped without an
+            // answer, but it is counted: a packet that disappears without
+            // a trace is a failure nobody can see.
+            LabelValue("Packets dropped", "${value?.packetsDropped ?: 0}")
         }
 
         SectionCard(
