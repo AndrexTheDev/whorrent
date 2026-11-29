@@ -103,6 +103,16 @@ class BlackBoxRepository(context: Context) {
     private val _startFailure = MutableStateFlow<String?>(null)
     val startFailure: StateFlow<String?> = _startFailure.asStateFlow()
 
+    /**
+     * The reason why the last read of the diagnostics failed.
+     *
+     * The reason belongs to the privacy screen: the numbers that are on
+     * the screen are the ones of the last read, and a read that failed has
+     * to say so there.  The other screens have their own reasons.
+     */
+    private val _diagnosticsFailure = MutableStateFlow<String?>(null)
+    val diagnosticsFailure: StateFlow<String?> = _diagnosticsFailure.asStateFlow()
+
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
         // Every run of the engine draws its own seed: a seed that is used
@@ -126,6 +136,9 @@ class BlackBoxRepository(context: Context) {
         _hits.value = emptyList()
         _torrents.value = emptyList()
         _diagnostics.value = null
+        // The reason of a failed read of the last engine belongs to that
+        // engine: it must not stay on the screen of the new one.
+        _diagnosticsFailure.value = null
 
         // The engine of a previous start is released first.  The whole
         // change happens inside the session, so that two starts that
@@ -469,19 +482,29 @@ class BlackBoxRepository(context: Context) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
                 _lastError.value = answer.message
+                _diagnosticsFailure.value = answer.message
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
                 _lastError.value = answer.message
+                _diagnosticsFailure.value = answer.message
                 return@withContext
             }
         }
         when (val diagnostics = Parsers.parseDiagnostics(answered)) {
-            is NativeResult.Success -> _diagnostics.value = diagnostics.value
+            is NativeResult.Success -> {
+                _diagnostics.value = diagnostics.value
+                // The read worked: an old reason must not stay on the
+                // screen.
+                _diagnosticsFailure.value = null
+            }
             // The numbers of the privacy screen are the ones of the last
             // read: the reason of the failed read is shown, so that the
             // user does not read them as the state of the engine now.
-            is NativeResult.Failure -> _lastError.value = diagnostics.message
+            is NativeResult.Failure -> {
+                _lastError.value = diagnostics.message
+                _diagnosticsFailure.value = diagnostics.message
+            }
         }
     }
 

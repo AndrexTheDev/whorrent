@@ -21,6 +21,7 @@ import org.blackbox.app.ui.BlackBoxViewModel
 @Composable
 fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, status: String) {
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val failure by viewModel.diagnosticsFailure.collectAsStateWithLifecycle()
     val value = diagnostics
 
     Column(
@@ -41,6 +42,12 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             LabelValue("Padded frame size", if ((value?.frameSize ?: 0) > 0) "${value?.frameSize} B" else "off")
             LabelValue("Mid latency shaping", if (value?.midLatency == true) "active" else "off")
             LabelValue("Routing table", "${value?.routingTable ?: 0} nodes")
+            // The numbers above are the ones of the last read: a read that
+            // failed says so, otherwise the user reads stale numbers as
+            // the state of the engine now.
+            if (failure != null) {
+                LabelValue("Read error", failure!!)
+            }
         }
 
         SectionCard(

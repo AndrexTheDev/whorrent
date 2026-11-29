@@ -35,6 +35,9 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
     /** The reason why the last start of the engine failed. */
     val startFailure = repository.startFailure
 
+    /** The reason why the last read of the diagnostics failed. */
+    val diagnosticsFailure = repository.diagnosticsFailure
+
     /** The report of the last self test. */
     private val _selfTest = MutableStateFlow<SelfTestReport?>(null)
     val selfTest: StateFlow<SelfTestReport?> = _selfTest.asStateFlow()
