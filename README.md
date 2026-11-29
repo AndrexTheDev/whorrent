@@ -567,6 +567,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
 | `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
 | `engine::tests::a_provider_that_answers_without_a_chunk_fails_the_transfer` | a provider that answers with nothing is as gone as one that does not answer at all: the transfer fails with a reason instead of spinning forever |
+| `engine::tests::an_answer_that_the_client_did_not_ask_for_is_not_progress` | a peer that answers with a message the client did not ask for does not make the transfer spin forever: the attempt is counted like every other attempt that brought no chunk |
 | `engine::tests::a_store_that_cannot_be_read_is_reported_as_an_error` | a store that cannot be read is not an empty store: the reason reaches the user instead of "zero bytes on the disk" |
 | `engine::tests::an_audit_that_failed_is_tried_again` | a forensic audit that failed is tried again: a failure that is over is not reported for the whole lifetime of the client |
 | `engine::tests::an_export_that_cannot_be_moved_leaves_no_cleartext_behind` | the export is the one place where cleartext reaches the disk: a file that cannot be moved into place leaves no cleartext behind |

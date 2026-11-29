@@ -247,6 +247,48 @@ impl EngineConfig {
     }
 }
 
+/// The answer of a provider, read for what it means to a transfer.
+///
+/// The wire format allows a peer to answer with a message that the client
+/// did not ask for.  Such an answer is not progress: a transfer that
+/// counted it would wait for the provider for the whole lifetime of the
+/// client without ever telling anybody that it is stuck.
+#[derive(Debug)]
+enum ProviderAnswer {
+    /// The chunks that the provider sent.
+    Chunks(Vec<(u64, Vec<u8>)>),
+    /// The provider refused and said why.
+    Refused(String),
+    /// The provider answered something the client did not ask for.
+    Unexpected,
+}
+
+impl ProviderAnswer {
+    /// Read the answer of a provider.
+    fn read(message: Message) -> Self {
+        match message {
+            // The answer of a batch carries every chunk that the provider
+            // was able to serve.  A provider of the first protocol version
+            // answers with the single chunk that was asked for.
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data },
+                ..
+            } => ProviderAnswer::Chunks(vec![(index, data)]),
+            Message::Response {
+                payload: ResponsePayload::Chunks { chunks },
+                ..
+            } => ProviderAnswer::Chunks(
+                chunks
+                    .into_iter()
+                    .map(|chunk| (chunk.index, chunk.data))
+                    .collect(),
+            ),
+            Message::Error { message, .. } => ProviderAnswer::Refused(message),
+            Message::Request { .. } => ProviderAnswer::Unexpected,
+        }
+    }
+}
+
 /// A random seed for the engine.
 ///
 /// The seed drives the blind queries of the discovery plane and the choice
@@ -1259,21 +1301,11 @@ impl Engine {
             // The answer of a batch carries every chunk that the provider
             // was able to serve.  A provider of the first protocol version
             // answers with the single chunk that was asked for.
-            let chunks: Vec<(u64, Vec<u8>)> = match response {
-                Message::Response {
-                    payload: ResponsePayload::Chunk { index, data },
-                    ..
-                } => vec![(index, data)],
-                Message::Response {
-                    payload: ResponsePayload::Chunks { chunks },
-                    ..
-                } => chunks
-                    .into_iter()
-                    .map(|chunk| (chunk.index, chunk.data))
-                    .collect(),
+            let chunks: Vec<(u64, Vec<u8>)> = match ProviderAnswer::read(response) {
+                ProviderAnswer::Chunks(chunks) => chunks,
                 // A refusal of the seeder is not a hiccup: the reason is
                 // shown and the transfer can be retried.
-                Message::Error { message, .. } => {
+                ProviderAnswer::Refused(message) => {
                     let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
@@ -1281,7 +1313,20 @@ impl Engine {
                     }
                     continue;
                 }
-                _ => continue,
+                // The provider answered with a message the client did not
+                // ask for.  That is not progress either: a provider that
+                // answers with a request would keep the transfer waiting
+                // for the whole lifetime of the client without ever
+                // telling anybody that it is stuck.  The attempt is
+                // counted like every other attempt that did not bring a
+                // chunk.
+                ProviderAnswer::Unexpected => {
+                    self.note_transfer_failure(
+                        &id,
+                        "the provider answered with a request instead of an answer",
+                    );
+                    continue;
+                }
             };
             if chunks.is_empty() {
                 // The provider answered, but it did not send a single
@@ -2104,6 +2149,54 @@ mod tests {
             "nothing was stored for the chunks that never arrived"
         );
         engine.shutdown();
+    }
+
+    #[test]
+    fn an_answer_that_the_client_did_not_ask_for_is_not_progress() {
+        // The wire format allows a peer to answer with a message that the
+        // client did not ask for.  Such an answer is not progress: a
+        // transfer that counted it would wait for the provider for the
+        // whole lifetime of the client without ever telling anybody that
+        // it is stuck.
+        let answer = ProviderAnswer::read(Message::Request {
+            session_pub: [0u8; 32],
+            reply_path: Vec::new(),
+            request_id: 1,
+            payload: RequestPayload::NodeList,
+            wire_version: 0,
+        });
+        assert!(
+            matches!(answer, ProviderAnswer::Unexpected),
+            "a request is not an answer"
+        );
+
+        // A refusal is a refusal, and the reason is kept.
+        let answer = ProviderAnswer::read(Message::Error {
+            request_id: 1,
+            message: "the proof is wrong".to_string(),
+        });
+        match answer {
+            ProviderAnswer::Refused(reason) => assert_eq!(reason, "the proof is wrong"),
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // The chunks of a batch are the chunks of the answer.
+        let answer = ProviderAnswer::read(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![crate::node::ChunkData {
+                    index: 4,
+                    data: vec![1u8, 2u8],
+                }],
+            },
+        });
+        match answer {
+            ProviderAnswer::Chunks(chunks) => {
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0].0, 4);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
     }
 
     #[test]
