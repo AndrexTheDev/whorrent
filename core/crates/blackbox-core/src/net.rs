@@ -316,10 +316,7 @@ impl Net for SimHandle {
                 // with the endpoint.  A missing inbox is not a reason to
                 // end the process of the caller: there is simply nothing
                 // to deliver.
-                let inbox = match state.inboxes.get_mut(&self.addr) {
-                    Some(inbox) => inbox,
-                    None => return None,
-                };
+                let inbox = state.inboxes.get_mut(&self.addr)?;
                 let packet = inbox.remove(index)?;
                 Some((packet.from, packet.data))
             }

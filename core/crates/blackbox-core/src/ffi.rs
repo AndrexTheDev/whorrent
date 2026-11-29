@@ -127,10 +127,8 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
         map.insert(handle, engine);
         Ok(handle)
     });
-    match outcome {
-        Ok(handle) => handle,
-        Err(_) => -1,
-    }
+    // A start that failed is reported as `-1`, like every other failure.
+    outcome.unwrap_or(-1)
 }
 
 /// Stop an engine and release its resources.
@@ -160,13 +158,7 @@ pub extern "C" fn bb_tick(handle: i64) -> i32 {
         Ok(engine.tick())
     });
     match outcome {
-        Ok(progressed) => {
-            if progressed {
-                1
-            } else {
-                0
-            }
-        }
+        Ok(progressed) => i32::from(progressed),
         Err(_) => -1,
     }
 }

@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.blackbox.core.Diagnostics
 import org.blackbox.core.EngineRun
+import org.blackbox.core.EngineSeed
 import org.blackbox.core.EngineSession
 import org.blackbox.core.NativeBridge
 import org.blackbox.core.NativeResult
@@ -40,29 +41,9 @@ data class EngineSettings(
     val privacy: PrivacyLevel = PrivacyLevel.BALANCED,
     val dataDirectory: String,
     val indexShards: Int = 2,
-    /**
-     * Seed of the engine.
-     *
-     * It drives the blind queries of the discovery plane and the choice of
-     * the reply paths.  A fixed seed would let an operator recognise a query
-     * and link it to the ones before it, so the seed is random and only
-     * lives as long as the engine does.
-     */
-    val seed: Long = randomSeed(),
     val jitterRate: Double = 6.0,
     val frameSize: Int = 10 * 1024
 )
-
-/** A random seed for the engine. */
-private fun randomSeed(): Long {
-    val bytes = ByteArray(8)
-    java.security.SecureRandom().nextBytes(bytes)
-    var seed = 0L
-    for (index in bytes.indices.reversed()) {
-        seed = (seed shl 8) or (bytes[index].toLong() and 0xFF)
-    }
-    return seed
-}
 
 /**
  * Owns the native engine and exposes it to the UI.
@@ -114,6 +95,9 @@ class BlackBoxRepository(context: Context) {
 
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
+        // Every run of the engine draws its own seed: a seed that is used
+        // twice would let an operator recognise the blind queries of the
+        // second run and link them to the ones of the first run.
         val config = JSONObject().apply {
             put("data_dir", settings.dataDirectory)
             put("privacy", settings.privacy.id)
@@ -121,7 +105,7 @@ class BlackBoxRepository(context: Context) {
             put("jitter_rate", settings.jitterRate)
             put("discovery_mode", "split_pir")
             put("index_shards", settings.indexShards)
-            put("seed", settings.seed)
+            put("seed", EngineSeed.random())
             put("overlay", true)
             put("overlay_nodes", 8)
             put("background_threads", true)
