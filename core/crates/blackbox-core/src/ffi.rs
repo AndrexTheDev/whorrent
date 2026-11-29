@@ -533,7 +533,7 @@ mod tests {
         let raw = serde_json::to_vec(&config).unwrap();
         let handle = unsafe { bb_engine_start(raw.as_ptr(), raw.len()) };
         assert!(handle > 0, "the engine has to start");
-        unsafe { bb_engine_stop(handle) };
+        bb_engine_stop(handle);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

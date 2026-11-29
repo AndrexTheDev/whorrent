@@ -624,12 +624,12 @@ protocol and not the machine:
   chunks stored     : 3
   messages sent     : 10
   packets sent      : 11
-  packets relayed   : 8
-  packets on the wire: 19
-  onion layers      : 19
-  bytes on the wire : 222480
-  wire overhead     : 2.263 of the payload
-  wall clock        : 0.575 s
+  packets relayed   : 10
+  packets on the wire: 21
+  onion layers      : 21
+  bytes on the wire : 225436
+  wire overhead     : 2.293 of the payload
+  wall clock        : 0.499 s
 ```
 
 The overhead is above two because the answer of a batch travels twice: once
