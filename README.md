@@ -263,6 +263,12 @@ gigabyte would cost one allocation of that size per frame, and a
 configuration that asks for a million nodes would reserve a million keys and
 queues — neither is a value the engine honours.
 
+The engine also refuses a configuration that asks it to run without its
+in-process overlay (`overlay: false`): the directory answers the blind
+queries and the seeder serves the chunks, and a client that connects to a
+directory that runs somewhere else is not implemented yet.  The switch is
+refused with a reason instead of being silently ignored.
+
 ---
 
 ## Repository layout
@@ -668,6 +674,21 @@ These are not footnotes, they are the most important part of this document.
     transfer needs about 8192 messages and therefore more than twenty
     minutes of shaping delay.  Raising `jitter_rate` trades the timing
     privacy of the transfer for its speed.
+16. **The forensic audit is a self-check, not a watchdog.**  The report is
+    computed again when the engine writes to the store or when the known
+    contents change, and not before: a file that a third party changed on
+    the disk behind the back of the engine is not seen by the report until
+    the next write.  The audit proves that the engine does not write
+    readable bytes, it does not watch the disk against a tampering
+    attacker.
+17. **The seed of a run comes from the entropy of the system, and there is
+    no fallback.**  The seed drives the blind queries of the discovery
+    plane and the choice of the reply paths, so a seed that is known lets
+    an operator link the queries of two runs to each other.  A client that
+    cannot draw a random seed refuses to start instead of running with a
+    fixed one: the deterministic configuration (`EngineConfig::default`)
+    keeps its fixed seed and is meant for the tests and for reproducible
+    demonstrations only.
 
 ---
 

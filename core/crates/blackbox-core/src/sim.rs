@@ -481,12 +481,12 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     // invariants are the same in both cases.
     #[cfg(target_arch = "wasm32")]
     let (store, directory): (BlindedStore, Option<std::path::PathBuf>) =
-        (BlindedStore::in_memory([23u8; 32])?, None);
+        (BlindedStore::in_memory()?, None);
     #[cfg(not(target_arch = "wasm32"))]
     let (store, directory): (BlindedStore, Option<std::path::PathBuf>) = {
         let directory = std::env::temp_dir().join(format!("blackbox-qa-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
+        (BlindedStore::open(&directory)?, Some(directory))
     };
     let key = crate::storage::storage_key(&[7u8; 20]);
     let other_key = crate::storage::storage_key(&[9u8; 20]);

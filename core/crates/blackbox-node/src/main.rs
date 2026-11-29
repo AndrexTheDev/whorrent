@@ -90,7 +90,7 @@ fn wipe(args: &[String]) -> Result<(), String> {
         .cloned()
         .unwrap_or_else(|| "blackbox-data".to_string());
     let root = std::path::Path::new(&directory).join("store");
-    let store = BlindedStore::open(&root, [0u8; 32]).map_err(|error| error.to_string())?;
+    let store = BlindedStore::open(&root).map_err(|error| error.to_string())?;
     let stats = store.stats().map_err(|error| error.to_string())?;
     let files = stats.blocks + stats.pool_blocks + stats.descriptors + stats.journals;
     store.wipe().map_err(|error| error.to_string())?;
@@ -116,8 +116,10 @@ fn demo() -> Result<(), String> {
         privacy: PrivacyLevel::Balanced,
         background_threads: true,
         // A random seed: the blind queries and the reply paths must not be
-        // reproducible for an outsider.
-        ..EngineConfig::randomised()
+        // reproducible for an outsider.  A system that cannot give one
+        // stops the demonstration instead of running with a seed that
+        // everybody knows.
+        ..EngineConfig::randomised().map_err(|error| error.to_string())?
     };
     let engine = Engine::new(config).map_err(|error| error.to_string())?;
     println!("== blackbox demo ==");
@@ -199,7 +201,7 @@ fn bench() -> Result<(), String> {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Standard,
         background_threads: true,
-        ..EngineConfig::randomised()
+        ..EngineConfig::randomised().map_err(|error| error.to_string())?
     };
     let engine = Engine::new(config).map_err(|error| error.to_string())?;
     let hits = engine

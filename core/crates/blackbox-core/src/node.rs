@@ -322,11 +322,18 @@ pub fn serve_chunk_batch(
             None => continue,
         };
         let length = end - start;
-        if position > 0 && bytes + length > MAX_BATCH_BYTES {
+        // The sum is computed with a checked addition: on a 32 bit target
+        // the sizes of the chunks of a batch can wrap around, and a batch
+        // that is full would look like a batch that is empty.
+        let total = match bytes.checked_add(length) {
+            Some(total) => total,
+            None => break,
+        };
+        if position > 0 && total > MAX_BATCH_BYTES {
             // The batch is full, the remaining chunks are asked for again.
             break;
         }
-        bytes += length;
+        bytes = total;
         chunks.push(ChunkData {
             index: *chunk_index,
             data: data[start..end].to_vec(),

@@ -424,10 +424,15 @@ pub fn has_short_period(data: &[u8], period: usize) -> bool {
 
 impl BlindedStore {
     /// Open (or create) a store at the given root directory.
-    pub fn open(root: impl Into<PathBuf>, seed: [u8; 32]) -> Result<Self> {
+    ///
+    /// The store has no secret of its own: the confidentiality of the
+    /// files comes from the key of the content, which is the secret of the
+    /// magnet.  A seed of the store would have to survive every restart
+    /// of the client to be of any use, and the seed of a run does not: a
+    /// run draws a new one every time it starts.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let backend = FsBackend::new(root.clone())?;
-        let _ = seed;
         Ok(BlindedStore {
             backend: Arc::new(backend),
             root,
@@ -439,8 +444,7 @@ impl BlindedStore {
     ///
     /// The browser build has no file system, the in memory store keeps the
     /// blinded bytes nevertheless and the forensic audit stays meaningful.
-    pub fn in_memory(seed: [u8; 32]) -> Result<Self> {
-        let _ = seed;
+    pub fn in_memory() -> Result<Self> {
         Ok(BlindedStore {
             backend: Arc::new(MemBackend::new()),
             root: PathBuf::from("/memory"),
@@ -565,7 +569,11 @@ impl BlindedStore {
         fill_random(&mut choice_bytes)?;
         let choice = u64::from_le_bytes(choice_bytes) as usize % candidates.len();
         let path = self.pool_path(&candidates[choice]);
-        let len = self.backend.len(&path)? as u32;
+        // The length of a block of the pool is small, but a truncated
+        // value would describe a block that is not the one on the disk.
+        let len = u32::try_from(self.backend.len(&path)?).map_err(|_| {
+            Error::Protocol("the block of the pool is too large".into())
+        })?;
         Ok(FileRef { path, len })
     }
 
@@ -806,7 +814,12 @@ impl BlindedStore {
         let mut entries: Vec<ChunkEntry> = Vec::new();
         let mut offset = 0usize;
         while offset < plain.len() {
-            if plain.len() < offset + 12 {
+            // The offset never passes the end of the journal, so the
+            // remaining bytes can be counted with a subtraction: an
+            // addition of a length that comes from the file would wrap
+            // around on a 32 bit target, and the journal of a damaged
+            // store can hold any length at all.
+            if plain.len() - offset < 12 {
                 return Err(Error::Protocol(
                     "the journal of the chunks is truncated".into(),
                 ));
@@ -816,7 +829,7 @@ impl BlindedStore {
             let index =
                 u64::from_be_bytes(plain[offset + 4..offset + 12].try_into().expect("8 bytes"));
             offset += 12;
-            if plain.len() < offset + len {
+            if plain.len() - offset < len {
                 return Err(Error::Protocol(
                     "the journal of the chunks is truncated".into(),
                 ));
@@ -1114,7 +1127,7 @@ mod tests {
     fn temp_store(name: &str) -> BlindedStore {
         let dir = std::env::temp_dir().join(format!("blackbox-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
-        BlindedStore::open(dir, [1u8; 32]).unwrap()
+        BlindedStore::open(dir).unwrap()
     }
 
     #[test]
@@ -1525,5 +1538,43 @@ mod tests {
         for path in store.list_files().unwrap() {
             assert!(path.starts_with("pool/"), "{path} was not removed");
         }
+    }
+
+    #[test]
+    fn a_damaged_journal_is_refused() {
+        // The journal of a content is a file on the disk: a card that
+        // fails, or a file that is edited by hand, holds any length at
+        // all.  The length of a record is added to the offset of the
+        // record, and that addition wraps around on a 32 bit target: the
+        // reader of the journal has to count the bytes that are left
+        // instead of adding a length that it cannot trust.
+        let store = temp_store("damaged-journal");
+        let key = [23u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Damaged", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+
+        // A record that announces the largest length that a field of the
+        // journal can hold.
+        let mut record = Vec::new();
+        record.extend_from_slice(&u32::MAX.to_be_bytes());
+        record.extend_from_slice(&0u64.to_be_bytes());
+        let mask = metadata_keystream(&key, 0, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        let name = BlindedStore::descriptor_name(&key);
+        store
+            .write_raw(&store.journal_path(&name), &record)
+            .unwrap();
+
+        // The damaged journal must be refused with an ordinary error and
+        // not with a panic.
+        let error = store
+            .load_descriptor(&key)
+            .expect_err("the damaged journal must be refused");
+        assert!(
+            error.to_string().contains("truncated"),
+            "unexpected error: {error}"
+        );
     }
 }

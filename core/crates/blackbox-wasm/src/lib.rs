@@ -52,11 +52,18 @@ impl BlackBoxEngine {
     }
 
     /// The default configuration of the engine as a JSON document.
+    ///
+    /// The document is the configuration itself.  If the browser cannot
+    /// give the console a random seed, the document is an error document
+    /// instead: the console must not run with a seed that everybody knows.
     #[wasm_bindgen(js_name = defaultConfig)]
     pub fn default_config() -> String {
         // The seed of the console is random: it drives the blind queries and
         // the reply paths, a fixed seed would let an operator link them.
-        let mut config = EngineConfig::randomised();
+        let mut config = match EngineConfig::randomised() {
+            Ok(config) => config,
+            Err(error) => return error_json(&error),
+        };
         config.background_threads = false;
         serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string())
     }

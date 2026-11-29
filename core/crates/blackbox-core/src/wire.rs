@@ -155,6 +155,28 @@ pub fn decode(plaintext: &[u8], request_id: u64) -> Result<Message> {
     Ok(serde_json::from_slice(plaintext)?)
 }
 
+/// Whether a length that comes from the network fits in the bytes that
+/// are left of a message.
+///
+/// The comparison is made in 64 bits on purpose.  The lengths of the
+/// compact format are 32 bits wide, but they are added to the offset of
+/// the message: on a 32 bit target (the browser build and the 32 bit
+/// build of the client) that addition wraps around, and a message that
+/// announces `0xffffffff` bytes would be taken for a message that
+/// announces thirteen of them.
+fn fits(remaining: usize, announced: u32) -> bool {
+    u64::from(announced) <= remaining as u64
+}
+
+/// Whether a length that comes from the network describes exactly the
+/// bytes that are left of a message.
+///
+/// The comparison is made in 64 bits, for the same reason as in
+/// [`fits`].
+fn describes(remaining: usize, announced: u32) -> bool {
+    u64::from(announced) == remaining as u64
+}
+
 /// Decode a message of the compact format.
 fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
     if raw.len() < 2 {
@@ -166,12 +188,16 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 return Err(Error::Protocol("the compact chunk is truncated".into()));
             }
             let index = u64::from_be_bytes(raw[2..10].try_into().expect("8 bytes"));
-            let len = u32::from_be_bytes(raw[10..14].try_into().expect("4 bytes")) as usize;
-            if raw.len() != 14 + len {
+            let len = u32::from_be_bytes(raw[10..14].try_into().expect("4 bytes"));
+            // The announced length comes from the network: it is compared
+            // in 64 bits, so that it cannot wrap around on a 32 bit
+            // target and let the slice below run out of the message.
+            if !describes(raw.len() - 14, len) {
                 return Err(Error::Protocol(
                     "the compact chunk does not have the announced length".into(),
                 ));
             }
+            let len = len as usize;
             Ok(Message::Response {
                 request_id,
                 payload: ResponsePayload::Chunk {
@@ -196,19 +222,23 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             }
             let mut offset = 6usize;
             let mut chunks: Vec<ChunkData> = Vec::with_capacity(count);
-            let mut bytes = 0usize;
+            let mut bytes = 0u64;
             for position in 0..count {
-                if raw.len() < offset + 12 {
+                // The offset never passes the end of the message, so the
+                // bytes that are left can be counted with a subtraction.
+                if !fits(raw.len() - offset, 12) {
                     return Err(Error::Protocol(
                         "the compact batch is truncated".into(),
                     ));
                 }
                 let index = u64::from_be_bytes(raw[offset..offset + 8].try_into().expect("8 bytes"));
                 let len =
-                    u32::from_be_bytes(raw[offset + 8..offset + 12].try_into().expect("4 bytes"))
-                        as usize;
+                    u32::from_be_bytes(raw[offset + 8..offset + 12].try_into().expect("4 bytes"));
                 offset += 12;
-                if raw.len() < offset + len {
+                // The announced length of a chunk is compared in 64 bits:
+                // on a 32 bit target the addition of the length to the
+                // offset wraps around.
+                if !fits(raw.len() - offset, len) {
                     return Err(Error::Protocol(
                         "the compact batch is truncated".into(),
                     ));
@@ -216,14 +246,16 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 // The first chunk of a batch is the one that the request
                 // asked for, it is never refused because of its size: the
                 // limit of the batch only bounds what is sent along.
-                if position > 0 && bytes + len > crate::node::MAX_BATCH_BYTES {
+                let total = bytes + u64::from(len);
+                if position > 0 && total > crate::node::MAX_BATCH_BYTES as u64 {
                     return Err(Error::Protocol(format!(
                         "the compact batch carries {} bytes, at most {} are allowed",
-                        bytes + len,
+                        total,
                         crate::node::MAX_BATCH_BYTES
                     )));
                 }
-                bytes += len;
+                bytes = total;
+                let len = len as usize;
                 let data = raw[offset..offset + len].to_vec();
                 offset += len;
                 chunks.push(ChunkData { index, data });
@@ -244,24 +276,28 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                     "the compact descriptor is truncated".into(),
                 ));
             }
-            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes")) as usize;
-            if raw.len() < 6 + len + 1 {
+            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes"));
+            // The announced length comes from the network.  It is compared
+            // in 64 bits, so that it cannot wrap around on a 32 bit target
+            // and let the slices below run out of the message.
+            if raw.len() < 7 || !fits(raw.len() - 7, len) {
                 return Err(Error::Protocol(
                     "the compact descriptor is truncated".into(),
                 ));
             }
+            let len = len as usize;
             let blob = raw[6..6 + len].to_vec();
             let flag = raw[6 + len];
             let secret = match flag {
                 0 => None,
                 1 => {
-                    if raw.len() != 6 + len + 1 + crate::torrent::SECRET_LEN {
+                    if !describes(raw.len() - 7 - len, crate::torrent::SECRET_LEN as u32) {
                         return Err(Error::Protocol(
                             "the compact descriptor is truncated".into(),
                         ));
                     }
                     let mut secret = [0u8; crate::torrent::SECRET_LEN];
-                    secret.copy_from_slice(&raw[6 + len + 1..]);
+                    secret.copy_from_slice(&raw[7 + len..]);
                     Some(secret)
                 }
                 other => {
@@ -283,8 +319,11 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             if raw.len() < 6 {
                 return Err(Error::Protocol("the compact error is truncated".into()));
             }
-            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes")) as usize;
-            if raw.len() != 6 + len {
+            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes"));
+            // The announced length comes from the network: it is compared
+            // in 64 bits, so that it cannot wrap around on a 32 bit
+            // target and let the slice below run out of the message.
+            if !describes(raw.len() - 6, len) {
                 return Err(Error::Protocol(
                     "the compact error does not have the announced length".into(),
                 ));
@@ -535,5 +574,80 @@ mod tests {
                 other => panic!("unexpected message: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_length_that_does_not_fit_is_refused() {
+        // The comparison of the lengths is made in 64 bits, so that it
+        // gives the same answer on every target.  The largest length that
+        // a field of the format can announce is the largest number that a
+        // length can hold on a 32 bit target: adding it to an offset
+        // wraps around there, and a message that announces it would be
+        // taken for a short one.
+        assert!(!fits(0, u32::MAX));
+        assert!(!fits(1024, u32::MAX));
+        assert!(fits(0, 0));
+        assert!(fits(4096, 4096));
+        assert!(fits(4096, 4095));
+        assert!(!fits(4096, 4097));
+
+        // On a 32 bit target the largest length is the whole address
+        // space: it fits only in a message that holds every byte of it.
+        if usize::BITS == 32 {
+            assert!(fits(usize::MAX, u32::MAX));
+            assert!(!fits(usize::MAX - 1, u32::MAX));
+        }
+
+        assert!(!describes(0, 1));
+        assert!(describes(0, 0));
+        assert!(describes(4096, 4096));
+        assert!(!describes(4096, 4095));
+        assert!(!describes(4096, 4097));
+    }
+
+    #[test]
+    fn a_message_that_announces_the_largest_length_is_refused() {
+        // A peer that announces the largest length that a field can hold
+        // must be refused with an ordinary error.  On a 32 bit target the
+        // length used to be added to the offset of the message, and that
+        // addition wrapped around: the decoder then believed that the
+        // message was short and sliced out of it.
+        let largest = u32::MAX.to_be_bytes();
+
+        // A chunk that announces the largest length.
+        let mut chunk = vec![COMPACT_TAG, KIND_CHUNK];
+        chunk.extend_from_slice(&0u64.to_be_bytes());
+        chunk.extend_from_slice(&largest);
+        assert!(decode(&chunk, 1).is_err());
+
+        // The same chunk without its last byte: the length of the header
+        // is one byte short of what the decoder reads.
+        assert!(decode(&chunk[..chunk.len() - 1], 1).is_err());
+
+        // A batch whose chunk announces the largest length.
+        let mut batch = vec![COMPACT_TAG, KIND_CHUNKS];
+        batch.extend_from_slice(&1u32.to_be_bytes());
+        batch.extend_from_slice(&0u64.to_be_bytes());
+        batch.extend_from_slice(&largest);
+        assert!(decode(&batch, 1).is_err());
+
+        // A descriptor that announces the largest length.
+        let mut descriptor = vec![COMPACT_TAG, KIND_DESCRIPTOR];
+        descriptor.extend_from_slice(&largest);
+        descriptor.push(0);
+        assert!(decode(&descriptor, 1).is_err());
+
+        // A descriptor that announces the largest length and asks for the
+        // secret of the content.
+        let mut secret = vec![COMPACT_TAG, KIND_DESCRIPTOR];
+        secret.extend_from_slice(&largest);
+        secret.push(1);
+        secret.extend_from_slice(&[0u8; crate::torrent::SECRET_LEN]);
+        assert!(decode(&secret, 1).is_err());
+
+        // An error that announces the largest length.
+        let mut error = vec![COMPACT_TAG, KIND_ERROR];
+        error.extend_from_slice(&largest);
+        assert!(decode(&error, 1).is_err());
     }
 }

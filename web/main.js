@@ -258,9 +258,22 @@ function renderAudit(report) {
 
 // -------------------------------------------------------------- settings ---
 
+// The configuration of the engine, with a seed that the browser drew for
+// this run.  The seed drives the blind queries and the reply paths: a
+// fixed seed would let an operator link the queries of two runs to each
+// other.  A browser that cannot give one stops the console instead of
+// running with a seed that everybody knows.
+function engineConfig() {
+    const config = JSON.parse(BlackBoxEngine.defaultConfig());
+    if (config.ok === false) {
+        throw new Error(config.message || 'the browser could not draw a random seed');
+    }
+    return config;
+}
+
 async function applySettings() {
     state.privacy = $('privacy-level').value;
-    const config = JSON.parse(BlackBoxEngine.defaultConfig());
+    const config = engineConfig();
     config.privacy = state.privacy;
     config.background_threads = false;
     state.engine = BlackBoxEngine.start(JSON.stringify(config));
@@ -382,7 +395,7 @@ function connectActions() {
 async function boot() {
     try {
         await init();
-        const config = JSON.parse(BlackBoxEngine.defaultConfig());
+        const config = engineConfig();
         config.background_threads = false;
         state.config = config;
         state.engine = BlackBoxEngine.start(JSON.stringify(config));

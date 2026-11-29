@@ -105,6 +105,13 @@ pub struct EngineConfig {
     /// Seed of the deterministic generator.
     pub seed: u64,
     /// Whether the in process overlay (directory + seeder) is started.
+    ///
+    /// The engine needs its overlay: the directory answers the blind
+    /// queries and the seeder serves the chunks.  A client that connects
+    /// to a directory that runs somewhere else is not implemented yet, so
+    /// a configuration that asks for an engine without an overlay is
+    /// refused with a reason instead of starting an engine that cannot
+    /// work.
     pub overlay: bool,
     /// Number of nodes in the overlay.
     pub overlay_nodes: usize,
@@ -162,11 +169,16 @@ impl EngineConfig {
     /// The default configuration of a real client therefore uses a random
     /// seed; the deterministic one stays available for the tests and for
     /// reproducible demonstrations.
-    pub fn randomised() -> Self {
-        EngineConfig {
-            seed: random_seed(),
+    ///
+    /// The seed is drawn from the entropy of the system.  A system that
+    /// cannot give it refuses the configuration: a fixed seed is a seed
+    /// that everybody knows, and a client that cannot be private has to
+    /// say so instead of pretending that it is.
+    pub fn randomised() -> Result<Self> {
+        Ok(EngineConfig {
+            seed: random_seed()?,
             ..EngineConfig::default()
-        }
+        })
     }
 
     /// Check the configuration.
@@ -206,19 +218,40 @@ impl EngineConfig {
                 "the number of messages per second has to be a finite number".into(),
             ));
         }
+        if !self.overlay {
+            return Err(Error::InvalidArgument(
+                "the engine needs its in process overlay: a client that connects to an external \
+                 directory is not implemented yet"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 }
 
 /// A random seed for the engine.
-pub fn random_seed() -> u64 {
+///
+/// The seed drives the blind queries of the discovery plane and the choice
+/// of the reply paths.  A seed that is known would let an operator link the
+/// queries of two runs to each other.
+///
+/// The seed comes from the entropy of the system and there is **no
+/// fallback**: a fixed seed is a seed that everybody knows.  A client that
+/// cannot draw a random one is not private, and it is told so instead of
+/// running with a seed that an operator could recognise.
+pub fn random_seed() -> Result<u64> {
+    random_seed_from(crate::crypto::fill_random)
+}
+
+/// Draw a seed from a source of entropy.
+///
+/// The source is a parameter so that the behaviour of the engine without
+/// entropy can be tested: a client that cannot draw a seed has to refuse
+/// to start, and it must not fall back to a fixed one.
+fn random_seed_from(source: impl Fn(&mut [u8]) -> Result<()>) -> Result<u64> {
     let mut bytes = [0u8; 8];
-    // Without entropy the client cannot be private anyway, the fixed seed
-    // is the best that is left.
-    if crate::crypto::fill_random(&mut bytes).is_err() {
-        return 0xC0FFEE;
-    }
-    u64::from_le_bytes(bytes)
+    source(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// State of a torrent.
@@ -528,9 +561,9 @@ impl Engine {
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
         let store = Arc::new(if cfg!(target_arch = "wasm32") {
-            BlindedStore::in_memory(seed_bytes)?
+            BlindedStore::in_memory()?
         } else {
-            BlindedStore::open(std::path::Path::new(&config.data_dir).join("store"), seed_bytes)?
+            BlindedStore::open(std::path::Path::new(&config.data_dir).join("store"))?
         });
 
         let background_threads = config.background_threads;
@@ -1691,6 +1724,15 @@ mod tests {
             "unexpected error: {error}"
         );
 
+        // The engine needs its overlay.  A configuration that asks for an
+        // engine without one is refused with a reason instead of starting
+        // an engine that cannot answer a query.
+        let error = refuse(EngineConfig {
+            overlay: false,
+            ..temp_config("no-overlay")
+        });
+        assert!(error.contains("overlay"), "unexpected error: {error}");
+
         // The default configuration is accepted.
         let engine = Engine::new(temp_config("default")).unwrap();
         engine.shutdown();
@@ -2430,6 +2472,38 @@ mod tests {
             overhead < 8.0,
             "the wire overhead of the transfer is {overhead:.3} ({:?})",
             traffic
+        );
+    }
+
+    #[test]
+    fn a_client_without_entropy_gets_no_seed() {
+        // The seed drives the blind queries of the discovery plane and the
+        // choice of the reply paths.  A fixed seed is a seed that
+        // everybody knows: an operator could link the queries of two runs
+        // to each other.  A client that cannot draw a random one is
+        // therefore told so, and it must not fall back to a fixed seed.
+        fn no_entropy(_buffer: &mut [u8]) -> Result<()> {
+            Err(Error::Crypto("no entropy".into()))
+        }
+        let error = random_seed_from(no_entropy).expect_err("the seed must not be drawn");
+        assert!(
+            error.to_string().contains("entropy"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn every_run_of_the_engine_draws_a_seed_of_its_own() {
+        // Two runs of the engine must not share their seed, and neither
+        // of them may use the fixed seed of the deterministic
+        // configuration.
+        let first = EngineConfig::randomised().expect("the system gives entropy");
+        let second = EngineConfig::randomised().expect("the system gives entropy");
+        assert_ne!(first.seed, second.seed, "two runs share their seed");
+        assert_ne!(
+            first.seed,
+            EngineConfig::default().seed,
+            "the run uses the fixed seed"
         );
     }
 }
