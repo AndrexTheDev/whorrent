@@ -438,14 +438,12 @@ class BlackBoxRepository(context: Context) {
                 return@withContext
             }
         }
-        val torrents = Parsers.parseTorrents(listed)
-        if (torrents is NativeResult.Success) {
-            _torrents.value = torrents.value
-        } else {
+        when (val torrents = Parsers.parseTorrents(listed)) {
+            is NativeResult.Success -> _torrents.value = torrents.value
             // The list that is on the screen is the one of the last read:
             // the reason of the failed read is shown, so that the user
             // does not read it as the list of the transfers now.
-            _lastError.value = torrents.message
+            is NativeResult.Failure -> _lastError.value = torrents.message
         }
         val answered = when (
             val answer = NativeBridge.call("diagnostics") {
@@ -462,14 +460,12 @@ class BlackBoxRepository(context: Context) {
                 return@withContext
             }
         }
-        val diagnostics = Parsers.parseDiagnostics(answered)
-        if (diagnostics is NativeResult.Success) {
-            _diagnostics.value = diagnostics.value
-        } else {
+        when (val diagnostics = Parsers.parseDiagnostics(answered)) {
+            is NativeResult.Success -> _diagnostics.value = diagnostics.value
             // The numbers of the privacy screen are the ones of the last
             // read: the reason of the failed read is shown, so that the
             // user does not read them as the state of the engine now.
-            _lastError.value = diagnostics.message
+            is NativeResult.Failure -> _lastError.value = diagnostics.message
         }
     }
 
