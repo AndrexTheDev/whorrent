@@ -140,6 +140,25 @@ jobs:
             exit 1
           }
 
+      - name: Erase a store from the command line
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The store of the engine outlives the engine.  The command that
+          # erases it is the way out for a client that was restarted, so it
+          # has to work on a store that holds data as well.
+          rm -rf /tmp/blackbox-wipe
+          timeout 120 cargo run -p blackbox-node -- wipe /tmp/blackbox-wipe 2>&1 | tee /tmp/wipe.log || {
+            echo "::error title=the wipe of the store failed::see the log below"
+            python3 ../scripts/emit-annotations.py /tmp/wipe.log wipe
+            exit 1
+          }
+          grep -q "empty" /tmp/wipe.log || {
+            echo "::error title=the wipe of the store failed::the command did not report the empty store"
+            cat /tmp/wipe.log
+            exit 1
+          }
+
       - name: Measure the throughput of a transfer
         working-directory: core
         run: |

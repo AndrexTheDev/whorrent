@@ -717,6 +717,10 @@ impl Engine {
     /// A torrent whose descriptor was never fetched is resolved again: the
     /// first attempt can fail when the provider is temporarily unreachable
     /// and the transfer would never start otherwise.
+    ///
+    /// The reason of an old failure is cleared: the transfer runs again,
+    /// and a reason that describes a run that is over would confuse the
+    /// user.
     pub fn resume(&self, id: &str) -> Result<TorrentStatus> {
         {
             let mut torrents = crate::guard::lock(&self.torrents);
@@ -724,6 +728,7 @@ impl Engine {
                 .iter_mut()
                 .find(|item| item.status.id == id)
                 .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            entry.status.error = None;
             if entry.descriptor.is_some() {
                 entry.status.state = TorrentStateKind::Downloading;
                 return Ok(entry.status.clone());
@@ -1186,6 +1191,13 @@ impl Engine {
     }
 
     fn store_chunk(&self, id: &str, index: u64, data: &[u8]) -> Result<()> {
+        // A chunk that arrives after the engine was stopped is dropped: the
+        // engine that is stopped does not own the store any more, and a
+        // file that is written behind the back of a new engine would stay
+        // on the disk without anybody knowing its name.
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // The lock is held while the chunk is written.  A cancellation that
         // runs at the same time must not be able to remove the files of a
         // chunk that is written afterwards: such a file would stay on the
@@ -1708,6 +1720,50 @@ mod tests {
         assert_eq!(resumed.state, TorrentStateKind::Downloading);
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_failed_transfer_can_be_tried_again() {
+        // A transfer that failed waits for the user: the reason is shown
+        // and the transfer is started once more when the user asks for it.
+        // The reason of the failure that is over must not stay on the
+        // screen, it describes a run that does not exist any more.
+        let engine = Engine::new(temp_config("retry")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        // The transfer failed: the provider refused the request.
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.status.state = TorrentStateKind::Failed;
+            entry.status.error = Some("the provider refused the request".into());
+        }
+
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the failed transfer stays in the list");
+        assert_eq!(listed[0].state, TorrentStateKind::Failed);
+        assert!(
+            listed[0].error.is_some(),
+            "the reason of the failure has to be visible"
+        );
+
+        let retried = engine.resume(&status.id).unwrap();
+        assert_eq!(
+            retried.state,
+            TorrentStateKind::Downloading,
+            "the transfer has to run again"
+        );
+        assert!(
+            retried.error.is_none(),
+            "the reason of the old failure must not stay on the screen"
+        );
         engine.shutdown();
     }
 

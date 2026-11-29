@@ -71,7 +71,17 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             title = "Forensic audit",
             subtitle = value?.audit?.summary ?: "The audit has not run yet."
         ) {
-            LabelValue("Result", if (value?.audit?.clean == true) "clean" else "not clean")
+            // The audit of a store that was not looked at yet is unknown,
+            // not a failure: a result that was never computed must not be
+            // shown as a leak.
+            LabelValue(
+                "Result",
+                when {
+                    value?.audit == null -> "not run yet"
+                    value?.audit?.clean == true -> "clean"
+                    else -> "not clean"
+                }
+            )
             LabelValue("Files scanned", "${value?.audit?.filesScanned ?: 0}")
             LabelValue("Plaintext leaks", "${value?.audit?.plaintextLeaks ?: 0}")
             LabelValue("Readable names", "${value?.audit?.nameLeaks ?: 0}")

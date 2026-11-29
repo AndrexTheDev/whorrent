@@ -79,10 +79,16 @@ fun TransfersScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier)
                             onClick = {},
                             label = { Text(stateLabel(torrent.state)) }
                         )
-                        if (torrent.state == TransferState.PAUSED) {
-                            Button(onClick = { viewModel.resume(torrent.id) }) { Text("Resume") }
-                        } else {
-                            OutlinedButton(onClick = { viewModel.pause(torrent.id) }) { Text("Pause") }
+                        // A transfer that failed can be tried again: the
+                        // reason of the failure is shown and the transfer
+                        // waits for the user to start it once more.
+                        when (torrent.state) {
+                            TransferState.PAUSED ->
+                                Button(onClick = { viewModel.resume(torrent.id) }) { Text("Resume") }
+                            TransferState.FAILED ->
+                                Button(onClick = { viewModel.resume(torrent.id) }) { Text("Retry") }
+                            else ->
+                                OutlinedButton(onClick = { viewModel.pause(torrent.id) }) { Text("Pause") }
                         }
                         OutlinedButton(onClick = { viewModel.cancel(torrent.id) }) { Text("Remove") }
                     }
