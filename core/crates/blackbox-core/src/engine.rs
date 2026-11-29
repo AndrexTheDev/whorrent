@@ -157,6 +157,12 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const MAX_OVERLAY_NODES: usize = 64;
 /// Largest number of index shards a configuration may ask for.
 pub const MAX_INDEX_SHARDS: usize = 32;
+/// The number of attempts that fail in a row before a transfer is failed.
+///
+/// Every attempt waits for the timeout of the request, so three of them
+/// are already more than half a minute of a transfer that makes no
+/// progress at all.
+pub const MAX_TRANSFER_FAILURES: u32 = 3;
 
 impl EngineConfig {
     /// A configuration with a random seed.
@@ -383,6 +389,12 @@ struct TorrentEntry {
     completed: BTreeSet<u64>,
     chunks: Vec<ChunkEntry>,
     route: Option<CompiledRoute>,
+    /// The number of attempts that failed in a row.
+    ///
+    /// A provider that does not answer is counted: a transfer that waits
+    /// for a provider that is gone would never show a reason, and it would
+    /// hold up every other transfer while it waits.
+    failures: u32,
 }
 
 /// The engine.
@@ -718,6 +730,7 @@ impl Engine {
                 completed: BTreeSet::new(),
                 chunks: Vec::new(),
                 route: None,
+                failures: 0,
             });
         }
         // The provider information is stored inside the magnet of the entry.
@@ -762,6 +775,10 @@ impl Engine {
                 .find(|item| item.status.id == id)
                 .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
             entry.status.error = None;
+            // The attempts that failed before are forgotten: the transfer
+            // runs again, and a counter that describes a run that is over
+            // would fail the transfer right away.
+            entry.failures = 0;
             if entry.descriptor.is_some() {
                 entry.status.state = TorrentStateKind::Downloading;
                 return Ok(entry.status.clone());
@@ -1071,6 +1088,9 @@ impl Engine {
             entry.status.state = TorrentStateKind::Downloading;
             // The reason of the last failure is not shown any more.
             entry.status.error = None;
+            // The attempts that failed before are forgotten: the transfer
+            // starts again.
+            entry.failures = 0;
             entry.route = Some(compiled);
         }
         self.list_torrents()
@@ -1174,7 +1194,7 @@ impl Engine {
                 })
                 .collect();
             let hops = route.hops();
-            let response = self.node.request(
+            let response = match self.node.request(
                 &hops,
                 RequestPayload::Chunk {
                     index: missing[0],
@@ -1182,26 +1202,35 @@ impl Engine {
                     extra,
                 },
                 self.node.config.request_timeout,
-            );
+            ) {
+                Ok(response) => response,
+                Err(error) => {
+                    // The provider did not answer.  A few attempts in a row
+                    // mean that it is gone: the transfer is failed with a
+                    // reason the user can see, and it stops holding up the
+                    // other transfers while it waits for a timeout.
+                    self.note_transfer_failure(&id, &error.to_string());
+                    continue;
+                }
+            };
             // The answer of a batch carries every chunk that the provider
             // was able to serve.  A provider of the first protocol version
             // answers with the single chunk that was asked for.
             let chunks: Vec<(u64, Vec<u8>)> = match response {
-                Ok(Message::Response {
+                Message::Response {
                     payload: ResponsePayload::Chunk { index, data },
                     ..
-                }) => vec![(index, data)],
-                Ok(Message::Response {
+                } => vec![(index, data)],
+                Message::Response {
                     payload: ResponsePayload::Chunks { chunks },
                     ..
-                }) => chunks
+                } => chunks
                     .into_iter()
                     .map(|chunk| (chunk.index, chunk.data))
                     .collect(),
                 // A refusal of the seeder is not a hiccup: the reason is
-                // shown and the transfer can be retried.  A transport error
-                // is transient, the chunk is simply requested again.
-                Ok(Message::Error { message, .. }) => {
+                // shown and the transfer can be retried.
+                Message::Error { message, .. } => {
                     let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
@@ -1211,6 +1240,9 @@ impl Engine {
                 }
                 _ => continue,
             };
+            // The provider answered: the transfer made progress and the
+            // attempts that failed before are forgotten.
+            self.note_transfer_progress(&id);
             for (index, data) in chunks {
                 if let Err(error) = self.store_chunk(&id, index, &data) {
                     let mut torrents = crate::guard::lock(&self.torrents);
@@ -1220,6 +1252,40 @@ impl Engine {
                     }
                 }
             }
+        }
+    }
+
+    /// Count an attempt of a transfer that failed.
+    ///
+    /// A provider that does not answer is counted, and a transfer that
+    /// failed several times in a row is failed with a reason the user can
+    /// see.  Without the counter a transfer would wait for a provider
+    /// that is gone for the whole lifetime of the client, without ever
+    /// telling anybody that it is stuck.
+    fn note_transfer_failure(&self, id: &str, reason: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+            Some(entry) => entry,
+            None => return,
+        };
+        entry.failures += 1;
+        if entry.failures < MAX_TRANSFER_FAILURES {
+            return;
+        }
+        entry.status.state = TorrentStateKind::Failed;
+        entry.status.error = Some(format!(
+            "the provider did not answer {} times in a row: {reason}",
+            entry.failures
+        ));
+    }
+
+    /// Forget the attempts of a transfer that failed.
+    ///
+    /// The provider answered: the transfer makes progress again.
+    fn note_transfer_progress(&self, id: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+            entry.failures = 0;
         }
     }
 
@@ -1762,6 +1828,65 @@ mod tests {
         assert_eq!(resumed.state, TorrentStateKind::Downloading);
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_transfer_that_cannot_reach_its_provider_fails_with_a_reason() {
+        // A provider that does not answer must not leave the transfer
+        // waiting for the whole lifetime of the client.  The user has to
+        // see a reason, the transfer has to stop holding up the other
+        // transfers, and the user has to be able to try it again.
+        let engine = Engine::new(temp_config("no-provider")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The route of the transfer is broken: the request fails at once,
+        // the way it does when the provider does not answer.
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.route = Some(CompiledRoute::default());
+        }
+
+        // The transfer is tried a few times and then failed with a reason.
+        for _ in 0..32 {
+            engine.tick();
+            if engine.list_torrents().first().map(|item| item.state)
+                == Some(TorrentStateKind::Failed)
+            {
+                break;
+            }
+        }
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the transfer stays in the list");
+        assert_eq!(
+            listed[0].state,
+            TorrentStateKind::Failed,
+            "a transfer that cannot reach its provider has to fail"
+        );
+        let reason = listed[0].error.clone().expect("the reason has to be visible");
+        assert!(
+            reason.contains("did not answer"),
+            "unexpected reason: {reason}"
+        );
+
+        // The user can try the transfer again: the reason of the old
+        // failure is cleared and the transfer runs again.
+        let retried = engine.resume(&status.id).unwrap();
+        assert_eq!(
+            retried.state,
+            TorrentStateKind::Downloading,
+            "the transfer has to run again"
+        );
+        assert!(
+            retried.error.is_none(),
+            "the reason of the old failure must not stay on the screen"
+        );
         engine.shutdown();
     }
 

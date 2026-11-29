@@ -201,6 +201,12 @@ slot vector is refused with a reason instead of taking the process down.
   wakes up every 200 milliseconds while it waits for a packet; a reader
   that treated that as an error would stop the node from receiving
   anything after the first pause of half a second.
+* A **provider that does not answer fails the transfer**.  Three attempts
+  in a row that reach nobody are enough: the transfer is failed with a
+  reason the user can see and the user can start it again.  Without the
+  counter a transfer would wait for a provider that is gone for the whole
+  lifetime of the client, without ever telling anybody that it is stuck —
+  and it would hold up every other transfer while it waits for a timeout.
 
 ### Layer 3 — plausible deniability storage
 
@@ -526,6 +532,8 @@ The transport and the store have their own regressions, they are part of
 | `wire::tests::a_batch_that_announces_too_many_chunks_is_refused` | a peer cannot make the receiver reserve the memory of a huge batch |
 | `wire::tests::a_batch_that_announces_too_many_bytes_is_refused` | the size of a batch is bounded on the receiving side as well |
 | `wire::tests::a_descriptor_with_an_unknown_flag_is_refused` | an unknown flag of the compact format is refused |
+| `wire::tests::a_message_that_announces_the_largest_length_is_refused` | a peer that announces `0xffffffff` bytes is refused: on a 32 bit target the length used to be added to the offset of the message, and the addition wrapped around |
+| `wire::tests::a_malformed_message_never_panics` | the bytes of a message are chosen by the peer that sends it, and none of them makes the decoder slice out of the message |
 | `node::tests::the_compact_format_is_negotiated` | a peer of the first protocol version still gets the JSON answer, a peer that announces the compact format gets the cheap one |
 | `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
 | `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
@@ -536,7 +544,12 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
+| `storage::tests::a_damaged_journal_is_refused` | the journal of a card that fails holds any length at all, and the reader refuses it with an ordinary error |
+| `storage::tests::a_damaged_journal_never_panics` | not one of the bytes of a damaged journal makes the reader slice out of the file |
 | `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
+| `engine::tests::a_client_without_entropy_gets_no_seed` | a client that cannot draw a random seed is told so instead of running with a seed that everybody knows |
+| `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
+| `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
 
 ### The measurement of a transfer
 
