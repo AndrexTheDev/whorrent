@@ -381,6 +381,12 @@ cargo run -p blackbox-node -- index --port 9000
 cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
 ```
 
+Every command names an argument that it does not understand: a command
+that ignores an argument that was typed runs something that the caller did
+not ask for, and the caller has no way of knowing that the argument was
+dropped.  The commands that take no argument at all (`demo`, `bench`,
+`selftest`, `panic-probe`, `info`) say so as well.
+
 ### The Android application
 
 The application needs JDK 17 and the Android SDK (platform 34, build tools
@@ -614,11 +620,13 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 | `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
 | `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the directories of the shards when it starts |
+| `discovery::tests::a_shard_that_holds_another_number_of_slots_is_refused` | the shards have to hold the same number of slots: the blind query carries one scalar per slot, and a shard that holds another number of slots would answer with a vector of another length |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind, and a second path is named instead of being ignored |
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port, and an argument that is not understood is named as well |
 | `blackbox-node::tests::the_arguments_of_the_search_are_read` | the search takes the addresses of the shards and one keyword: an argument that is not understood is named instead of being taken for the keyword |
 | `blackbox-node::tests::the_directory_of_the_last_run_is_removed` | the store of the last run is removed before a demonstration or a measurement: a store that is left behind would mix the numbers of this run with the ones of the last one |
+| `blackbox-node::tests::the_commands_that_take_no_argument_say_so` | the commands that take no argument name the argument that was typed: a command that ignores it runs something that the caller did not ask for |
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
 | `console.spec.js: a refused read of the diagnostics shows its reason` | the numbers of the privacy screen are the ones of the last read: a read that failed says so, otherwise the user reads stale numbers as the state of the engine now |
 | `console.spec.js: a refused read of the transfers shows its reason` | the list of the transfers is the one of the last read: a read that failed says so, otherwise the user reads a stale list as the list of the transfers now |
@@ -793,14 +801,16 @@ These are not footnotes, they are the most important part of this document.
     the answers of the two shards, and the combination only describes the
     wanted slot if both of them hold the same copy of the index.  The
     client therefore compares the keyword directories of the shards when
-    it starts and refuses to run when they differ.  That comparison only
-    covers the directory: a shard that holds the same directory but
-    another copy of the slots still answers for another content, and the
-    client finds out when the descriptor of the provider does not match
-    the content id — the transfer is refused with that reason.  The
-    catalogue of the demo replicates the index exactly; a real deployment
-    has to hand the index to the shards without letting them drift apart,
-    and that is not implemented.
+    it starts and refuses to run when they differ, and it compares the
+    number of slots of the shards, because the blind query carries one
+    scalar per slot.  That comparison only covers the directory and the
+    number of slots: a shard that holds the same directory and the same
+    number of slots but another copy of the slots still answers for
+    another content, and the client finds out when the descriptor of the
+    provider does not match the content id — the transfer is refused with
+    that reason.  The catalogue of the demo replicates the index exactly; a
+    real deployment has to hand the index to the shards without letting
+    them drift apart, and that is not implemented.
 
 ---
 

@@ -461,6 +461,12 @@ pub struct DiscoveryClient {
     mode: DiscoveryMode,
     shards: Vec<Arc<dyn PirBackend>>,
     directory: KeywordDirectory,
+    /// The number of slots that every shard of the index holds.
+    ///
+    /// The number is read once, when the client is built: the blind
+    /// query carries one scalar per slot, and the client sends the same
+    /// query to the two shards it picked.
+    slot_count: usize,
     rng: std::sync::Mutex<SeededRng>,
 }
 
@@ -506,10 +512,32 @@ impl DiscoveryClient {
                 )));
             }
         }
+        // The shards have to hold the same number of slots as well.  The
+        // blind query carries one scalar per slot, and the client sends
+        // the same query to the two shards it picked: a shard that holds
+        // a different number of slots would answer with a vector of a
+        // different length, which the client would read as a broken
+        // answer instead of as a shard that holds another index.
+        let slot_count = shards[0].slot_count()?;
+        if slot_count > MAX_INDEX_SLOTS {
+            return Err(Error::Protocol(format!(
+                "the index announces {slot_count} slots, at most {MAX_INDEX_SLOTS} are allowed"
+            )));
+        }
+        for (number, shard) in shards.iter().enumerate().skip(1) {
+            let count = shard.slot_count()?;
+            if count != slot_count {
+                return Err(Error::Protocol(format!(
+                    "the index shard {number} holds {count} slots and the first one holds \
+                     {slot_count}: the shards have to hold the same index"
+                )));
+            }
+        }
         Ok(DiscoveryClient {
             mode,
             shards,
             directory,
+            slot_count,
             rng: std::sync::Mutex::new(SeededRng::from_seed(seed)),
         })
     }
@@ -560,15 +588,10 @@ impl DiscoveryClient {
 
     /// Resolve a slot position without revealing it.
     pub fn resolve_slot(&self, slot_index: u32) -> Result<IndexSlot> {
-        let count = self.shards[0].slot_count()?;
-        // The size of the index is a number of the shard, and the blind query
-        // has one scalar per slot.  A shard that announces a huge index must
-        // not be able to make the client allocate that amount of memory.
-        if count > MAX_INDEX_SLOTS {
-            return Err(Error::Protocol(format!(
-                "the index announces {count} slots, at most {MAX_INDEX_SLOTS} are allowed"
-            )));
-        }
+        // The number of slots was read and checked when the client was
+        // built: every shard of the index holds the same number of slots
+        // and the number is within the bound.
+        let count = self.slot_count;
         if slot_index as usize >= count {
             return Err(Error::NotFound("slot index out of range".into()));
         }
@@ -770,24 +793,24 @@ mod tests {
     fn an_index_that_announces_too_many_slots_is_refused() {
         // The size of the index decides the size of the blind query: a shard
         // that announces a huge index must not make the client allocate that
-        // amount of memory.
+        // amount of memory.  The refusal happens when the client is built,
+        // before a single scalar is sent.
         let db = demo_db();
         let lying = Arc::new(LyingShard {
             db: db.clone(),
             slots: u32::MAX as usize,
         });
         let honest = Arc::new(LyingShard { db: db.clone(), slots: 16 });
-        let client = DiscoveryClient::new(
+        let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![lying, honest],
             [3u8; 32],
-        )
-        .unwrap();
-        let error = client
-            .resolve_keyword("file7")
-            .expect_err("the index is too large");
+        ) {
+            Ok(_) => panic!("the index is too large"),
+            Err(error) => error.to_string(),
+        };
         assert!(
-            error.to_string().contains("slots"),
+            error.contains("slots"),
             "unexpected error: {error}"
         );
     }
@@ -802,13 +825,42 @@ mod tests {
             slots: MAX_INDEX_SLOTS + 1,
         });
         let honest = Arc::new(LyingShard { db: db.clone(), slots: 16 });
-        let client = DiscoveryClient::new(
+        let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![lying, honest],
             [4u8; 32],
-        )
-        .unwrap();
-        assert!(client.resolve_slot(3).is_err());
+        ) {
+            Ok(_) => panic!("the index is too large"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("slots"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_shard_that_holds_another_number_of_slots_is_refused() {
+        // The blind query carries one scalar per slot, and the client
+        // sends the same query to the two shards it picked.  A shard that
+        // holds a different number of slots would answer with a vector of
+        // a different length, and the client would read that as a broken
+        // answer instead of as a shard that holds another index.
+        let db = demo_db();
+        let honest = Arc::new(LyingShard { db: db.clone(), slots: 16 });
+        let other = Arc::new(LyingShard { db: db.clone(), slots: 8 });
+        let error = match DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![honest, other],
+            [6u8; 32],
+        ) {
+            Ok(_) => panic!("the shards do not hold the same index"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("slots"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

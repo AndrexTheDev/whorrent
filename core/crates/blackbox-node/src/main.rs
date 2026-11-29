@@ -38,14 +38,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
     let result = match command.as_str() {
-        "demo" => demo(),
-        "bench" => bench(),
-        "selftest" => selftest(),
+        "demo" => demo(&args[1..]),
+        "bench" => bench(&args[1..]),
+        "selftest" => selftest(&args[1..]),
         "search" => search(&args[1..]),
         "index" => index_server(&args[1..]),
         "wipe" => wipe(&args[1..]),
-        "panic-probe" => panic_probe(),
+        "panic-probe" => panic_probe(&args[1..]),
         "info" => {
+            refuse_arguments("info", &args[1..])?;
             println!("blackbox-node {}", blackbox_core::VERSION);
             println!("layers:");
             println!("  1. zero knowledge discovery plane (split PIR over two shards)");
@@ -64,6 +65,20 @@ fn main() {
     }
 }
 
+/// Refuse the arguments that a command does not understand.
+///
+/// A command that ignores an argument that was typed runs something that
+/// the caller did not ask for, and the caller has no way of knowing that
+/// the argument was dropped.
+fn refuse_arguments(command: &str, args: &[String]) -> Result<(), String> {
+    match args.first() {
+        None => Ok(()),
+        Some(argument) => Err(format!(
+            "the {command} takes no argument, not '{argument}'"
+        )),
+    }
+}
+
 /// Prove that the build unwinds a panic.
 ///
 /// The core is called through a foreign function interface: a panic that
@@ -74,7 +89,8 @@ fn main() {
 /// The command proves it for the build it belongs to.  A build that aborts
 /// ends the process here, with the message of the panic instead of the
 /// line that says that the panic was caught.
-fn panic_probe() -> Result<(), String> {
+fn panic_probe(args: &[String]) -> Result<(), String> {
+    refuse_arguments("panic-probe", args)?;
     let outcome = blackbox_core::guard::guard(|| -> blackbox_core::Result<()> {
         panic!("the probe panics on purpose");
     });
@@ -151,7 +167,8 @@ fn remove_previous_run(directory: &std::path::Path) -> Result<(), String> {
 }
 
 /// Run the loopback demonstration: search, download, audit.
-fn demo() -> Result<(), String> {
+fn demo(args: &[String]) -> Result<(), String> {
+    refuse_arguments("demo", args)?;
     let data_dir = std::env::temp_dir().join("blackbox-demo");
     // The store of the last run is removed: a store that is left behind
     // would mix the numbers of this run with the ones of the last one.
@@ -244,7 +261,8 @@ fn demo() -> Result<(), String> {
 /// the private route, and a route with more hops costs more onion layers
 /// and more bytes on the wire.  The overhead stays far below the bound of
 /// eight that the regression of the engine checks.
-fn bench() -> Result<(), String> {
+fn bench(args: &[String]) -> Result<(), String> {
+    refuse_arguments("bench", args)?;
     let data_dir = std::env::temp_dir().join("blackbox-bench");
     // The store of the last run is removed: a store that is left behind
     // would mix the numbers of this run with the ones of the last one.
@@ -325,7 +343,8 @@ fn bench() -> Result<(), String> {
 }
 
 /// Run the adversarial QA scenarios.
-fn selftest() -> Result<(), String> {
+fn selftest(args: &[String]) -> Result<(), String> {
+    refuse_arguments("selftest", args)?;
     let report = sim::run_self_test();
     println!("== adversarial self test ==");
     for scenario in &report.scenarios {
@@ -765,5 +784,23 @@ mod tests {
             parse_search_args(&args(&["--shard", "127.0.0.1:9000", "ubuntu"]))
                 .expect_err("one shard is not enough");
         assert!(error.contains("shards"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_commands_that_take_no_argument_say_so() {
+        // A command that ignores an argument that was typed runs something
+        // that the caller did not ask for, and the caller has no way of
+        // knowing that the argument was dropped.  The argument is named
+        // instead.
+        for command in ["demo", "bench", "selftest", "panic-probe", "info"] {
+            let error = refuse_arguments(command, &args(&["--whatever"]))
+                .expect_err("the argument is not understood");
+            assert!(
+                error.contains("--whatever"),
+                "unexpected error of {command}: {error}"
+            );
+            // A command without an argument is fine.
+            assert!(refuse_arguments(command, &[]).is_ok());
+        }
     }
 }
