@@ -84,7 +84,16 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStart(
         };
         let parsed: blackbox_core::engine::EngineConfig = match serde_json::from_str(&config_json) {
             Ok(parsed) => parsed,
-            Err(_) => return -1,
+            Err(_) => {
+                // A configuration that cannot be read is a mistake of the
+                // caller, and the reason is kept like every other refusal.
+                blackbox_core::engine::remember_start_failure(
+                    &blackbox_core::error::Error::InvalidArgument(
+                        "the configuration is not a document".into(),
+                    ),
+                );
+                return -1;
+            }
         };
         match blackbox_core::engine::Engine::new(parsed) {
             Ok(engine) => {
@@ -96,6 +105,8 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStart(
                 map.insert(handle, engine);
                 handle
             }
+            // The reason of the refusal is kept by the core: the client
+            // asks for it and shows it to the user.
             Err(_) => -1,
         }
     })
@@ -114,7 +125,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStartFailure(
     guarded(&mut env, |env| {
         let payload = serde_json::json!({
             "ok": true,
-            "failure": blackbox_core::ffi::last_start_failure(),
+            "failure": blackbox_core::engine::last_start_failure(),
         });
         to_java_string(env, &payload.to_string())
     })

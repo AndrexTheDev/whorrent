@@ -519,10 +519,59 @@ struct AuditCache {
     report: ForensicsReport,
 }
 
+/// The reason of the last start that failed.
+///
+/// A start that is refused answers with nothing but the refusal, and the
+/// caller needs to know *why* the engine did not start: a configuration
+/// that the core cannot honour has to be named, otherwise the user does
+/// not know what to change.
+///
+/// The reason is kept by the core itself, so that every boundary (the C
+/// ABI, the JNI bridge and the WebAssembly binding) carries it without
+/// having to remember to do so.  Only a start that failed writes it: a
+/// start that worked says nothing about a refusal that is over.
+static LAST_START_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The reason of the last start that failed.
+///
+/// The reason is `None` when no start failed yet.
+pub fn last_start_failure() -> Option<String> {
+    match LAST_START_FAILURE.lock() {
+        Ok(slot) => slot.clone(),
+        // A poisoned lock holds the reason of the last failure anyway.
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Remember the reason of a start that failed.
+pub fn remember_start_failure(error: &Error) {
+    match LAST_START_FAILURE.lock() {
+        Ok(mut slot) => *slot = Some(error.to_string()),
+        Err(poisoned) => *poisoned.into_inner() = Some(error.to_string()),
+    }
+}
+
 impl Engine {
     /// Create an engine with the in process overlay (directory, seeder and the
     /// client itself).
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>> {
+        // The reason of a refusal is kept: the caller has to be able to
+        // name it, and every boundary of the core (the C ABI, the JNI
+        // bridge and the WebAssembly binding) carries it without having to
+        // remember to do so.
+        match Self::build(config) {
+            Ok(engine) => Ok(engine),
+            Err(error) => {
+                remember_start_failure(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Build the engine.
+    ///
+    /// Every failure of the build is a failure of the start.
+    fn build(config: EngineConfig) -> Result<Arc<Engine>> {
         // The configuration decides how much memory the engine reserves, a
         // configuration that asks for more than the engine can honour is
         // refused before anything is allocated.

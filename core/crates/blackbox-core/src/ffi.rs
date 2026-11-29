@@ -19,42 +19,8 @@ use crate::error::{Error, Result};
 static ENGINES: OnceLock<Mutex<HashMap<i64, Arc<Engine>>>> = OnceLock::new();
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
-/// The reason of the last start that failed.
-///
-/// A start answers with `-1` and nothing else, but the caller needs to
-/// know *why* the engine did not start: a configuration that the core
-/// refuses has to be named, otherwise the user does not know what to
-/// change.
-static LAST_START_FAILURE: Mutex<Option<String>> = Mutex::new(None);
-
 fn engines() -> &'static Mutex<HashMap<i64, Arc<Engine>>> {
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The reason of the last start that failed.
-///
-/// The reason is `None` when the last start worked or when no start was
-/// tried yet.
-pub fn last_start_failure() -> Option<String> {
-    match LAST_START_FAILURE.lock() {
-        Ok(slot) => slot.clone(),
-        // A poisoned lock holds the reason of the last failure anyway.
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
-}
-
-fn remember_start_failure(error: &Error) {
-    match LAST_START_FAILURE.lock() {
-        Ok(mut slot) => *slot = Some(error.to_string()),
-        Err(poisoned) => *poisoned.into_inner() = Some(error.to_string()),
-    }
-}
-
-fn forget_start_failure() {
-    match LAST_START_FAILURE.lock() {
-        Ok(mut slot) => *slot = None,
-        Err(poisoned) => *poisoned.into_inner() = None,
-    }
 }
 
 /// Allocate a buffer of `len` bytes that can be passed back to [`bb_free`].
@@ -162,14 +128,11 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
         Ok(handle)
     });
     match outcome {
-        Ok(handle) => {
-            forget_start_failure();
-            handle
-        }
+        Ok(handle) => handle,
         // The reason of the refusal is kept: the caller can ask for it
         // with [`bb_last_start_failure`].
         Err(error) => {
-            remember_start_failure(&error);
+            crate::engine::remember_start_failure(&error);
             -1
         }
     }
@@ -186,7 +149,7 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
 /// valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn bb_last_start_failure(out_len: *mut usize) -> *mut u8 {
-    let payload = serde_json::json!({ "ok": true, "failure": last_start_failure() });
+    let payload = serde_json::json!({ "ok": true, "failure": crate::engine::last_start_failure() });
     return_json(&payload, out_len)
 }
 
@@ -478,13 +441,6 @@ pub unsafe extern "C" fn bb_version(out_len: *mut usize) -> *mut u8 {
 mod tests {
     use super::*;
 
-    /// The lock of the tests that start an engine.
-    ///
-    /// The reason of the last refused start is a property of the library
-    /// and not of a call, so the tests that start an engine must not run
-    /// at the same time.
-    static START_LOCK: Mutex<()> = Mutex::new(());
-
     /// Read the answer of a call and release the buffer.
     unsafe fn read(pointer: *mut u8, len: usize) -> String {
         let text = String::from_utf8_lossy(std::slice::from_raw_parts(pointer, len)).to_string();
@@ -532,7 +488,6 @@ mod tests {
         // what to change.
         let directory = std::env::temp_dir().join("blackbox-ffi-refused");
         let _ = std::fs::remove_dir_all(&directory);
-        let _guard = crate::guard::lock(&START_LOCK);
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
@@ -560,7 +515,9 @@ mod tests {
             "the reason has to name the setting: {reason}"
         );
 
-        // A start that works forgets the reason of the last refusal.
+        // The reason of the last refusal stays: a start that works says
+        // nothing about a refusal that is over, and a client that asks
+        // for the reason of its own refusal always gets one.
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
@@ -576,11 +533,6 @@ mod tests {
         let raw = serde_json::to_vec(&config).unwrap();
         let handle = unsafe { bb_engine_start(raw.as_ptr(), raw.len()) };
         assert!(handle > 0, "the engine has to start");
-        let answer = unsafe { call(|len| bb_last_start_failure(len)) };
-        assert!(
-            answer["failure"].is_null(),
-            "a start that worked has no reason: {answer}"
-        );
         unsafe { bb_engine_stop(handle) };
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -592,7 +544,6 @@ mod tests {
         // read.
         let directory = std::env::temp_dir().join("blackbox-ffi-boundary");
         let _ = std::fs::remove_dir_all(&directory);
-        let _guard = crate::guard::lock(&START_LOCK);
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
