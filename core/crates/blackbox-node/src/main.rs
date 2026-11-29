@@ -94,6 +94,15 @@ fn panic_probe() -> Result<(), String> {
 /// file cannot be removed with the cancellation of a transfer.  The
 /// command removes them.
 fn wipe(args: &[String]) -> Result<(), String> {
+    // The command erases one directory.  A second one is named instead of
+    // being ignored: a caller who wrote two paths would erase the first
+    // one and believe that both of them are gone.
+    if args.len() > 1 {
+        return Err(format!(
+            "the wipe takes one directory, not '{}'",
+            args[1]
+        ));
+    }
     let directory = args
         .first()
         .cloned()
@@ -619,6 +628,15 @@ mod tests {
             !directory.exists(),
             "the wipe must not create the store it erases"
         );
+        // A second directory is named instead of being ignored: the caller
+        // would erase the first one and believe that both of them are
+        // gone.
+        let error = wipe(&[
+            directory.to_string_lossy().to_string(),
+            "/tmp/blackbox-node-wipe-second".to_string(),
+        ])
+        .expect_err("the wipe takes one directory");
+        assert!(error.contains("one directory"), "unexpected error: {error}");
     }
 
     #[test]
