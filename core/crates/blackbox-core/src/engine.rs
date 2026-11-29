@@ -1240,8 +1240,18 @@ impl Engine {
                 }
                 _ => continue,
             };
-            // The provider answered: the transfer made progress and the
-            // attempts that failed before are forgotten.
+            if chunks.is_empty() {
+                // The provider answered, but it did not send a single
+                // chunk.  That is not progress: a provider that answers
+                // with nothing is as gone as a provider that does not
+                // answer at all, and the transfer would wait for it for
+                // the whole lifetime of the client without ever telling
+                // anybody that it is stuck.
+                self.note_transfer_failure(&id, "the provider answered without a chunk");
+                continue;
+            }
+            // The provider answered with a chunk: the transfer made
+            // progress and the attempts that failed before are forgotten.
             self.note_transfer_progress(&id);
             for (index, data) in chunks {
                 if let Err(error) = self.store_chunk(&id, index, &data) {
@@ -1930,6 +1940,74 @@ mod tests {
         assert!(
             retried.error.is_none(),
             "the reason of the old failure must not stay on the screen"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_provider_that_answers_without_a_chunk_fails_the_transfer() {
+        // A provider that answers with nothing is as gone as a provider
+        // that does not answer at all.  The transfer must not wait for it
+        // for the whole lifetime of the client: it has to fail with a
+        // reason the user can see.
+        struct SilentChunks {
+            inner: SeederHandler,
+        }
+
+        impl RequestHandler for SilentChunks {
+            fn handle(
+                &self,
+                node: &Node,
+                session_key: &[u8; 32],
+                payload: &RequestPayload,
+            ) -> Result<ResponsePayload> {
+                match payload {
+                    // The descriptor is still served, the transfer has to
+                    // start before the provider can be silent.
+                    RequestPayload::Chunk { .. } => {
+                        Ok(ResponsePayload::Chunks { chunks: Vec::new() })
+                    }
+                    other => self.inner.handle(node, session_key, other),
+                }
+            }
+        }
+
+        let engine = Engine::new(temp_config("silent-provider")).unwrap();
+        // The provider of the overlay answers the chunks with nothing.
+        engine.overlay_nodes[1].set_handler(Arc::new(SilentChunks {
+            inner: SeederHandler {
+                content: engine.provider.clone(),
+            },
+        }));
+
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The transfer is tried a few times and then failed with a reason.
+        for _ in 0..64 {
+            engine.tick();
+            if engine.list_torrents().first().map(|item| item.state)
+                == Some(TorrentStateKind::Failed)
+            {
+                break;
+            }
+        }
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the transfer stays in the list");
+        assert_eq!(
+            listed[0].state,
+            TorrentStateKind::Failed,
+            "a provider that answers nothing has to fail the transfer"
+        );
+        let reason = listed[0].error.clone().expect("the reason has to be visible");
+        assert!(
+            reason.contains("did not answer"),
+            "unexpected reason: {reason}"
+        );
+        assert_eq!(
+            listed[0].completed, 0,
+            "nothing was stored for the chunks that never arrived"
         );
         engine.shutdown();
     }
