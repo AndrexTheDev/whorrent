@@ -2005,7 +2005,7 @@ mod tests {
 
         let hits = engine.search("blackbox").unwrap();
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
-        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        engine.add_torrent(&hits[0].magnet_uri).unwrap();
 
         // The transfer is tried a few times and then failed with a reason.
         for _ in 0..64 {
