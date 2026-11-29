@@ -581,7 +581,7 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     let data = store.read_raw(&torn)?;
     store.write_raw(&torn, &data[..data.len() / 2])?;
 
-    let report = store.audit(&hashes, &[secret_title.clone()])?;
+    let report = store.audit(&hashes, std::slice::from_ref(&secret_title))?;
     // The torn write must be detected: the store either refuses the chunk
     // because it is shorter than the plan, or it hands out one that does
     // not match the hash of the plan.

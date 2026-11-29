@@ -902,7 +902,7 @@ impl BlindedStore {
         for relative in &files {
             let data = self.backend.read(relative)?;
             let digest = sha3_512(&data);
-            if known_hashes.iter().any(|known| *known == digest) {
+            if known_hashes.contains(&digest) {
                 report.plaintext_leaks += 1;
                 report.leaking_files.push(relative.clone());
             }

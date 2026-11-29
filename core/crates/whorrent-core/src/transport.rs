@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn onion_tampering_is_detected() {
         let (hop_a, secret_a) = hop([3u8; 32]);
-        let mut wrapped = wrap_onion(&[hop_a.clone()], b"payload").unwrap();
+        let mut wrapped = wrap_onion(std::slice::from_ref(&hop_a), b"payload").unwrap();
         let last = wrapped.len() - 1;
         wrapped[last] ^= 0xff;
         assert!(unwrap_onion(&secret_a, hop_a.node_id, &wrapped).is_err());
@@ -1040,7 +1040,7 @@ mod tests {
         // be added to the length of the layer: on a 32 bit target the sum
         // would wrap around and the slice below would panic.
         let (hop_a, secret_a) = hop([31u8; 32]);
-        let mut wrapped = wrap_onion(&[hop_a.clone()], b"payload").unwrap();
+        let mut wrapped = wrap_onion(std::slice::from_ref(&hop_a), b"payload").unwrap();
         let header = 4 + ONION_HEADER_LEN;
         // The four bytes that carry the length of the ciphertext.
         wrapped[header..header + 4].copy_from_slice(&u32::MAX.to_le_bytes());

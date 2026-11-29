@@ -1296,8 +1296,8 @@ impl Node {
                     // the client.
                     table
                         .values()
-                        .cloned()
                         .take(MAX_ROUTING_TABLE)
+                        .cloned()
                         .collect::<Vec<NodeInfo>>()
                 };
                 Ok(ResponsePayload::Nodes { nodes })
