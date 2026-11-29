@@ -20,6 +20,20 @@ fn to_java_string(env: &mut JNIEnv, value: &str) -> jstring {
     }
 }
 
+/// The answer of a call that could not be carried out.
+///
+/// Every failure of the bridge carries a machine readable code and a
+/// reason, the same way the C ABI of the core does.  A caller never has
+/// to guess what went wrong.
+fn failure(env: &mut JNIEnv, code: &str, message: &str) -> jstring {
+    let payload = serde_json::json!({
+        "ok": false,
+        "code": code,
+        "message": message,
+    });
+    to_java_string(env, &payload.to_string())
+}
+
 /// Run the body of a JNI call and turn a panic into an answer.
 ///
 /// A panic that reaches the boundary of a foreign function aborts the
@@ -31,10 +45,7 @@ fn guarded(env: &mut JNIEnv, body: impl FnOnce(&mut JNIEnv) -> jstring) -> jstri
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env)));
     match outcome {
         Ok(answer) => answer,
-        Err(_) => to_java_string(
-            &mut *env,
-            "{\"ok\":false,\"code\":\"invariant\",\"message\":\"the core stopped unexpectedly\"}",
-        ),
+        Err(_) => failure(&mut *env, "invariant", "the core stopped unexpectedly"),
     }
 }
 
@@ -131,11 +142,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeSearch(
     guarded(&mut env, |env| {
         let query = match env.get_string(&query) {
             Ok(value) => value.to_string_lossy().to_string(),
-            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid query\"}"),
+            Err(_) => return failure(env, "invalid_argument", "invalid query"),
         };
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.search(&query) {
             Ok(hits) => {
@@ -165,11 +176,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeAddTorrent(
     guarded(&mut env, |env| {
         let magnet = match env.get_string(&magnet) {
             Ok(value) => value.to_string_lossy().to_string(),
-            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid magnet\"}"),
+            Err(_) => return failure(env, "invalid_argument", "invalid magnet"),
         };
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.add_torrent(&magnet) {
             Ok(status) => {
@@ -198,7 +209,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeListTorrents(
     guarded(&mut env, |env| {
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         let payload = serde_json::json!({ "ok": true, "torrents": engine.list_torrents() });
         to_java_string(env, &payload.to_string())
@@ -215,7 +226,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeDiagnostics(
     guarded(&mut env, |env| {
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         let payload = serde_json::json!({ "ok": true, "diagnostics": engine.diagnostics() });
         to_java_string(env, &payload.to_string())
@@ -246,11 +257,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePause(
     guarded(&mut env, |env| {
         let id = match env.get_string(&id) {
             Ok(value) => value.to_string_lossy().to_string(),
-            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+            Err(_) => return failure(env, "invalid_argument", "invalid id"),
         };
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.pause(&id) {
             Ok(status) => {
@@ -258,7 +269,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePause(
                 to_java_string(env, &payload.to_string())
             }
             Err(error) => {
-                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
                 to_java_string(env, &payload.to_string())
             }
         }
@@ -276,11 +291,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeResume(
     guarded(&mut env, |env| {
         let id = match env.get_string(&id) {
             Ok(value) => value.to_string_lossy().to_string(),
-            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+            Err(_) => return failure(env, "invalid_argument", "invalid id"),
         };
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.resume(&id) {
             Ok(status) => {
@@ -288,7 +303,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeResume(
                 to_java_string(env, &payload.to_string())
             }
             Err(error) => {
-                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
                 to_java_string(env, &payload.to_string())
             }
         }
@@ -306,11 +325,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeCancel(
     guarded(&mut env, |env| {
         let id = match env.get_string(&id) {
             Ok(value) => value.to_string_lossy().to_string(),
-            Err(_) => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid id\"}"),
+            Err(_) => return failure(env, "invalid_argument", "invalid id"),
         };
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.cancel(&id) {
             Ok(status) => {
@@ -318,7 +337,11 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeCancel(
                 to_java_string(env, &payload.to_string())
             }
             Err(error) => {
-                let payload = serde_json::json!({ "ok": false, "message": error.to_string() });
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
                 to_java_string(env, &payload.to_string())
             }
         }
@@ -335,7 +358,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeWipe(
     guarded(&mut env, |env| {
         let engine = match engine_of(handle) {
             Some(engine) => engine,
-            None => return to_java_string(env, "{\"ok\":false,\"message\":\"invalid handle\"}"),
+            None => return failure(env, "not_found", "invalid handle"),
         };
         match engine.wipe_store() {
             Ok(forgotten) => {

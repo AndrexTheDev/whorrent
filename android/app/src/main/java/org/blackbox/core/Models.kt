@@ -131,7 +131,10 @@ object Parsers {
         val root = runCatching { JSONObject(raw) }.getOrNull()
             ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
         if (!root.optBoolean("ok", false)) {
-            return NativeResult.Failure("error", root.optString("message", "the request failed"))
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the request failed")
+            )
         }
         val array = root.optJSONArray("torrents") ?: JSONArray()
         return NativeResult.Success((0 until array.length()).map { index ->
@@ -154,7 +157,10 @@ object Parsers {
         val root = runCatching { JSONObject(raw) }.getOrNull()
             ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
         if (!root.optBoolean("ok", false)) {
-            return NativeResult.Failure("error", root.optString("message", "the request failed"))
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the request failed")
+            )
         }
         val item = root.optJSONObject("diagnostics") ?: JSONObject()
         val store = item.optJSONObject("store") ?: JSONObject()

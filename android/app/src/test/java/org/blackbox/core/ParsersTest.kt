@@ -59,6 +59,29 @@ class ParsersTest {
     }
 
     @Test
+    fun `a refused transfer keeps the code of the refusal`() {
+        // Every refusal of the core carries a machine readable code: the
+        // client shows the reason, and it does not have to guess what kind
+        // of failure it was.
+        val raw = """{"ok": false, "code": "not_found", "message": "unknown torrent"}"""
+        val parsed = Parsers.parseTorrents(raw)
+        assertTrue(parsed is NativeResult.Failure)
+        val failure = parsed as NativeResult.Failure
+        assertEquals("not_found", failure.code)
+        assertEquals("unknown torrent", failure.message)
+    }
+
+    @Test
+    fun `a refused diagnostics keeps the code of the refusal`() {
+        val raw = """{"ok": false, "code": "not_found", "message": "invalid handle"}"""
+        val parsed = Parsers.parseDiagnostics(raw)
+        assertTrue(parsed is NativeResult.Failure)
+        val failure = parsed as NativeResult.Failure
+        assertEquals("not_found", failure.code)
+        assertEquals("invalid handle", failure.message)
+    }
+
+    @Test
     fun `a transfer answer is translated into transfers`() {
         val raw = """
             {"ok": true, "torrents": [
