@@ -18,6 +18,8 @@ const state = {
     diagnostics: null,
     // The transfers of the last read, for the same reason.
     torrents: null,
+    // The results of the last search, for the same reason.
+    hits: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -69,11 +71,21 @@ function describeError(payload) {
 
 // ---------------------------------------------------------------- search ---
 
-function renderSearch(hits) {
+function renderSearch(hits, reason) {
     const box = $('search-results');
     box.replaceChildren();
+    if (reason) {
+        // The results that are on the screen are the ones of the last
+        // search: the reason of the failed search is shown next to them.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = reason;
+        box.appendChild(line);
+    }
     if (!hits || hits.length === 0) {
-        box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "blackbox".</p>';
+        if (!reason) {
+            box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "blackbox".</p>';
+        }
         return;
     }
     for (const hit of hits) {
@@ -118,11 +130,14 @@ async function runSearch() {
     if (!query) return;
     const payload = parse(state.engine.search(query));
     if (!payload.ok) {
-        renderSearch([]);
+        // The search failed: the results that are on the screen are the
+        // ones of the last search, and the reason is shown next to them.
+        renderSearch(state.hits, describeError(payload));
         setEngineState(describeError(payload), 'error');
         return;
     }
-    renderSearch(payload.value);
+    state.hits = payload.value;
+    renderSearch(state.hits, null);
     setEngineState('ready', 'ok');
 }
 
@@ -332,12 +347,33 @@ function engineConfig() {
     return config;
 }
 
+/**
+ * Release an engine that is not used any more.
+ *
+ * The engine of the console lives in the memory of the module of the
+ * browser.  An engine that is replaced but not released stays there for
+ * the whole life of the tab, and a console that is restarted a few times
+ * grows without a bound.
+ *
+ * @param {object} engine the engine that is not used any more.
+ */
+function releaseEngine(engine) {
+    if (!engine) return;
+    if (typeof engine.shutdown === 'function') engine.shutdown();
+    if (typeof engine.free === 'function') engine.free();
+}
+
 async function applySettings() {
     state.privacy = $('privacy-level').value;
     const config = engineConfig();
     config.privacy = state.privacy;
     config.background_threads = false;
-    state.engine = BlackBoxEngine.start(JSON.stringify(config));
+    // The new engine is built first: a start that fails leaves the console
+    // with the engine that runs, and the reason of the failure is shown.
+    const previous = state.engine;
+    const engine = BlackBoxEngine.start(JSON.stringify(config));
+    state.engine = engine;
+    releaseEngine(previous);
     // The engine that is replaced knows nothing about the transfers of its
     // predecessor.  The screen must not show them any more and the user
     // has to know that the transfers were stopped.
@@ -494,6 +530,13 @@ async function boot() {
         // The rendering of the diagnostics is exposed as well: a read that
         // the core refused has to show its reason.
         window.__blackboxRenderPrivacy = renderPrivacy;
+        // The rendering of the search results is exposed as well: a search
+        // that the core refused has to show its reason.
+        window.__blackboxRenderSearch = renderSearch;
+        // The state of the console is exposed for the test suite: the
+        // engine that is replaced has to be released, and the test has to
+        // be able to look at the engine that was replaced.
+        window.__blackboxState = state;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

@@ -190,6 +190,40 @@ test.describe('BlackBox core in the browser', () => {
         await expect(transfers).not.toContainText('No transfer yet');
     });
 
+    test('a refused search shows its reason', async ({ page }) => {
+        // The results that are on the screen are the ones of the last
+        // search.  A search that failed has to say so, otherwise the user
+        // reads an empty list as the answer of the index.
+        await page.evaluate(() => {
+            window.__blackboxRenderSearch([], 'the engine did not answer');
+        });
+
+        const results = page.locator('#search-results');
+        await expect(results).toContainText('the engine did not answer');
+        await expect(results).not.toContainText('No result');
+    });
+
+    test('the engine that is replaced is released', async ({ page }) => {
+        // The engine of the console lives in the memory of the module of
+        // the browser.  An engine that is replaced but not released stays
+        // there for the whole life of the tab.
+        const released = await page.evaluate(async () => {
+            const previous = window.__blackboxState.engine;
+            document.getElementById('apply-settings').click();
+            await new Promise((resolve) => setTimeout(resolve, 750));
+            try {
+                // The released engine does not answer any more.
+                previous.listTorrents();
+                return 'the old engine still works';
+            } catch (error) {
+                return 'released';
+            }
+        });
+        expect(released).toBe('released');
+        // The console still works with the engine that replaced it.
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+    });
+
     test('the blinded store can be erased', async ({ page }) => {
         // The store of the engine outlives the engine: the files that a
         // restart leaves behind cannot be removed with a cancellation.

@@ -111,6 +111,15 @@ impl BlackBoxEngine {
         ok_json(&self.engine.diagnostics())
     }
 
+    /// Stop the engine.
+    ///
+    /// The browser has no threads and the caller pumps the engine, but an
+    /// engine that is replaced has to be stopped before it is released:
+    /// the workers that it may have started have to end.
+    pub fn shutdown(&self) {
+        self.engine.shutdown();
+    }
+
     /// Pause a transfer.
     pub fn pause(&self, id: &str) -> String {
         match self.engine.pause(id) {
