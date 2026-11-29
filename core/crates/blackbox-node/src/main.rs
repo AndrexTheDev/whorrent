@@ -344,7 +344,21 @@ fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
                 }
                 shards.push(address.clone());
             }
-            other => query = Some(other.to_string()),
+            // An argument that is not understood is a mistake of the caller:
+            // it is named instead of being taken for the keyword.
+            other if other.starts_with("--") => {
+                return Err(format!(
+                    "unknown argument '{other}' (the search takes --shard host:port and a keyword)"
+                ));
+            }
+            other => {
+                // Only one keyword is searched for: a second one would
+                // replace the first in silence.
+                if query.is_some() {
+                    return Err("only one keyword can be searched for".into());
+                }
+                query = Some(other.to_string());
+            }
         }
         index += 1;
     }
@@ -620,5 +634,61 @@ mod tests {
         // well, and not silently turned into the default port.
         let error = parse_index_args(&args(&["--port", "70000"])).expect_err("the port is too big");
         assert!(error.contains("--port"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_arguments_of_the_search_are_read() {
+        // The search takes the addresses of the shards and one keyword.
+        // An argument that is not understood is a mistake of the caller:
+        // it is named instead of being taken for the keyword.
+        let (shards, query) = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+        ]))
+        .expect("the arguments are read");
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0], "127.0.0.1:9000");
+        assert_eq!(query, "ubuntu");
+
+        // A shard without an address is named.
+        let error = parse_search_args(&args(&["--shard"]))
+            .expect_err("the address of the shard is missing");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+
+        // An unknown argument is named instead of being taken for the
+        // keyword: a keyword that the caller did not write would be
+        // searched for.
+        let error = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "--keyword",
+            "ubuntu",
+        ]))
+        .expect_err("the argument is not understood");
+        assert!(error.contains("--keyword"), "unexpected error: {error}");
+
+        // Two keywords are refused: the second one would replace the first
+        // in silence.
+        let error = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+            "debian",
+        ]))
+        .expect_err("only one keyword is searched for");
+        assert!(error.contains("keyword"), "unexpected error: {error}");
+
+        // The split PIR needs two shards.
+        let error =
+            parse_search_args(&args(&["--shard", "127.0.0.1:9000", "ubuntu"]))
+                .expect_err("one shard is not enough");
+        assert!(error.contains("shards"), "unexpected error: {error}");
     }
 }
