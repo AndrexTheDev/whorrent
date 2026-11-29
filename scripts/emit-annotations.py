@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""Turn a cargo log into GitHub check annotations.
+"""Turn a build log into GitHub check annotations.
 
-The runner log cannot be downloaded from the sandbox, therefore the compiler
-diagnostics are emitted as check annotations (one compact annotation per
-error) so that they can be read through the GitHub API.
+The runner log cannot be downloaded from the sandbox, therefore the
+compiler diagnostics are emitted as check annotations (one compact
+annotation per error) so that they can be read through the GitHub API.
+
+Three kinds of log are read:
+
+* cargo writes `error[E0308]:` and `error:`,
+* the Kotlin compiler writes `e: file:///...` and `w: file:///...`,
+* Gradle writes a `What went wrong:` block that names the cause of the
+  failure of a task.
+
+The annotations are ordered by how much they say.  A diagnostic that
+names a file and a line is worth more than the summary of the build,
+and a summary that only says that the build failed is worth the least:
+a reader who only sees the summary does not know what to change.
 """
 import re
 import sys
@@ -14,53 +26,123 @@ title = sys.argv[2] if len(sys.argv) > 2 else "compiler"
 with open(log_path, "r", errors="replace") as handle:
     lines = handle.read().splitlines()
 
-errors = []
-index = 0
-pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE)
-interesting = re.compile(r"(\[FAIL\]|\[PASS\]|panicked|failures:|FAILED)", re.IGNORECASE)
-while index < len(lines):
-    line = lines[index]
-    if (pattern.search(line) or interesting.search(line)) and "could not compile" not in line:
-        block = [line.strip()]
-        cursor = index + 1
-        while cursor < len(lines) and len(block) < 8:
-            candidate = lines[cursor]
-            if (pattern.search(candidate) or interesting.search(candidate)) and "could not compile" not in candidate:
-                break
-            stripped = candidate.strip()
-            if stripped.startswith(
-                (
-                    "-->",
-                    "help:",
-                    "note:",
-                    "Expected",
-                    "Received",
-                    "Locator:",
-                    "Call log",
-                    "- unexpected value",
-                    "Timeout",
-                    "browserType",
-                    "waiting for",
-                    "the console",
-                    "boot error",
-                    "console:",
-                )
-            ):
-                block.append(stripped)
-            cursor += 1
-        errors.append(" | ".join(block))
-    index += 1
+# The kinds of diagnostics, with the weight of each one.  The weight
+# decides the order of the annotations: the most telling one comes
+# first.
+CARGO = 90
+KOTLIN = 100
+KOTLIN_WARNING = 60
+GRADLE = 80
+SUMMARY = 10
 
+cargo_pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE)
+kotlin_pattern = re.compile(r"^([ew]): (\S+?):([0-9]+):([0-9]+)?\s*(.*)$")
+gradle_marker = "What went wrong:"
+failed_pattern = re.compile(r"(FAILED|failures:|panicked|\[FAIL\])", re.IGNORECASE)
+
+# The lines that continue a diagnostic.  They are the lines that the
+# compiler or the build tool prints under the line that names the
+# problem.
+CONTINUATION = (
+    "-->",
+    "help:",
+    "note:",
+    "e: ",
+    "w: ",
+    "Expected",
+    "Received",
+    "Locator:",
+    "Call log",
+    "- unexpected value",
+    "Timeout",
+    "browserType",
+    "waiting for",
+    "the console",
+    "boot error",
+    "console:",
+)
+
+
+def block_at(index):
+    """The lines that continue the diagnostic that starts at the index."""
+    block = []
+    cursor = index + 1
+    while cursor < len(lines) and len(block) < 8:
+        candidate = lines[cursor]
+        stripped = candidate.strip()
+        if not stripped:
+            break
+        if (
+            stripped.startswith(CONTINUATION)
+            or candidate.startswith((" ", "\t"))
+            or " | " in candidate
+        ):
+            block.append(stripped)
+            cursor += 1
+            continue
+        break
+    return block
+
+
+diagnostics = []
+in_gradle = False
+for index, line in enumerate(lines):
+    stripped = line.strip()
+    if gradle_marker in line:
+        in_gradle = True
+        diagnostics.append((GRADLE, index, stripped))
+        continue
+
+    kotlin = kotlin_pattern.match(line)
+    if kotlin:
+        # The Kotlin compiler names the file, the line and the column of
+        # the problem: the whole line is the diagnostic.
+        weight = KOTLIN if kotlin.group(1) == "e" else KOTLIN_WARNING
+        diagnostics.append((weight, index, stripped))
+        continue
+
+    if cargo_pattern.search(line) and "could not compile" not in line:
+        diagnostics.append((CARGO, index, stripped))
+        continue
+
+    if failed_pattern.search(line):
+        diagnostics.append((SUMMARY, index, stripped))
+        continue
+
+    if in_gradle and stripped:
+        # The cause of the failure of a task is printed under the marker
+        # as an indented list.
+        diagnostics.append((GRADLE, index, stripped))
+        continue
+
+    if in_gradle and not stripped:
+        # The list of causes ends with an empty line.
+        in_gradle = False
+
+# The blocks of the diagnostics are built after the scan, so that the
+# continuation of a diagnostic is not turned into a diagnostic of its
+# own.
+blocks = []
+for weight, index, head in diagnostics:
+    block = [head]
+    if weight in (CARGO, KOTLIN):
+        block.extend(block_at(index))
+    blocks.append((weight, index, " | ".join(block)))
+
+# The first one of a repeated diagnostic is the one that is kept: the
+# build tools print the same problem more than once when they retry.
 seen = set()
 unique = []
-for error in errors:
-    if error in seen:
+for weight, index, block in blocks:
+    if block in seen:
         continue
-    seen.add(error)
-    unique.append(error)
+    seen.add(block)
+    unique.append((weight, index, block))
 
-for error in unique[:8]:
-    safe = error.replace("%", "%25").replace("\r", "%0D")
+unique.sort(key=lambda entry: (-entry[0], entry[1]))
+
+for weight, index, block in unique[:12]:
+    safe = block.replace("%", "%25").replace("\r", "%0D")
     print(f"::error title={title}::{safe}")
 
 if not unique:

@@ -40,6 +40,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the reader of the build log
+        run: |
+          set -o pipefail
+          # The log of a failed build cannot be downloaded from the
+          # sandbox: the diagnostics are read from the log and are
+          # emitted as annotations of the run.  A reader that drops the
+          # diagnostics of a toolchain leaves a failure that nobody can
+          # see, so the reader is proved here.
+          python3 scripts/check-annotations.py
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -464,6 +464,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `npx playwright test tests/landing.spec.js` | the landing page shows the mark of the brand, plays the intro and survives an animation that cannot be loaded |
 | `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
 | `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
+| `python3 scripts/check-annotations.py` | the reader of the log of a failed build names the diagnostics of cargo, of the Kotlin compiler and of Gradle: a failure that is only visible as a summary is a failure that nobody can act on |
 
 ### The C ABI of the core
 
