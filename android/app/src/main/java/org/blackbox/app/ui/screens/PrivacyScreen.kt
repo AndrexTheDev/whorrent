@@ -64,12 +64,13 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
         ) {
             LabelValue("Blinded blocks", "${value?.storeBlocks ?: 0}")
             LabelValue("Shared mask blocks", "${value?.storePoolBlocks ?: 0}")
-            LabelValue("Bytes on disk", formatBytes(value?.storeBytes ?: 0}))
+            LabelValue("Bytes on disk", formatBytes(value?.storeBytes ?: 0))
             // A store that cannot be read is not an empty store: the
             // reason is shown, so that the numbers above are not read as
             // "there is nothing on the disk".
-            value?.storeError?.let { reason ->
-                LabelValue("Read error", reason)
+            val storeError = value?.storeError
+            if (storeError != null) {
+                LabelValue("Read error", storeError)
             }
         }
 

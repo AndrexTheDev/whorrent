@@ -159,7 +159,7 @@ class ParsersTest {
         val parsed = Parsers.parseDiagnostics(raw)
         assertTrue(parsed is NativeResult.Success)
         val diagnostics = (parsed as NativeResult.Success).value
-        assertEquals("permission denied", diagnostics.storeError)
+        assertEquals("permission denied", diagnostics.storeError ?: "")
         assertEquals(0L, diagnostics.storeBytes)
     }
 

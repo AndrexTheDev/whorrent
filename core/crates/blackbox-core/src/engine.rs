@@ -937,25 +937,33 @@ impl Engine {
             }
         }
         self.audit_runs.fetch_add(1, Ordering::Relaxed);
-        let report = self
-            .store
-            .audit(&known_hashes, &names)
-            .unwrap_or_else(|_| ForensicsReport {
-                clean: false,
-                files_scanned: 0,
-                plaintext_leaks: 0,
-                leaking_files: Vec::new(),
-                min_entropy: 0.0,
-                name_leaks: 0,
-                summary: "the audit could not be executed".into(),
-            });
-        *cache = Some(AuditCache {
-            version,
-            hashes: known_hashes,
-            names,
-            report: report.clone(),
-        });
-        report
+        match self.store.audit(&known_hashes, &names) {
+            Ok(report) => {
+                *cache = Some(AuditCache {
+                    version,
+                    hashes: known_hashes,
+                    names,
+                    report: report.clone(),
+                });
+                report
+            }
+            Err(error) => {
+                // A failed audit is not cached: the store may be readable
+                // again a moment later, and a report that describes a
+                // failure that is over would be read as "not clean" for
+                // the whole lifetime of the client.  The report names the
+                // reason instead.
+                ForensicsReport {
+                    clean: false,
+                    files_scanned: 0,
+                    plaintext_leaks: 0,
+                    leaking_files: Vec::new(),
+                    min_entropy: 0.0,
+                    name_leaks: 0,
+                    summary: format!("the audit could not be executed: {error}"),
+                }
+            }
+        }
     }
 
     /// The number of the forensic audits that were executed.
@@ -2715,6 +2723,37 @@ mod tests {
         assert_eq!(
             diagnostics.store.total_bytes, 0,
             "the numbers of a store that could not be read describe nothing"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn an_audit_that_failed_is_tried_again() {
+        // A failure that is over is not a failure that lasts: the audit is
+        // tried again instead of being reported for the whole lifetime of
+        // the client.
+        let engine = Engine::new(temp_config("audit-retry")).unwrap();
+        let blocks = std::path::PathBuf::from(&engine.config.data_dir)
+            .join("store")
+            .join("blocks");
+        std::fs::remove_dir_all(&blocks).expect("the directory of the chunks is there");
+        std::fs::write(&blocks, b"not a directory").expect("the file is written");
+
+        let failed = engine.diagnostics();
+        assert!(
+            failed.audit.summary.contains("could not be executed"),
+            "unexpected summary: {}",
+            failed.audit.summary
+        );
+
+        // The store is readable again: the audit runs again and succeeds.
+        std::fs::remove_file(&blocks).expect("the file is removed");
+        std::fs::create_dir_all(&blocks).expect("the directory is back");
+        let repaired = engine.diagnostics();
+        assert!(
+            !repaired.audit.summary.contains("could not be executed"),
+            "unexpected summary: {}",
+            repaired.audit.summary
         );
         engine.shutdown();
     }
