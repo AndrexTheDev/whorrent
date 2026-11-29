@@ -1319,18 +1319,19 @@ impl Engine {
                 }
                 // The provider answered with a message the client did not
                 // ask for.  That is not progress either: a provider that
-                // answers with a request would keep the transfer waiting
-                // for the whole lifetime of the client without ever
-                // telling anybody that it is stuck.  The attempt is
+                // answers with something else would keep the transfer
+                // waiting for the whole lifetime of the client without
+                // ever telling anybody that it is stuck.  The attempt is
                 // counted like every other attempt that did not bring a
                 // chunk.
                 ProviderAnswer::Unexpected => {
                     self.note_transfer_failure(
                         &id,
-                        "the provider answered with a request instead of an answer",
+                        "the provider answered with something that is not a chunk",
                     );
                     continue;
                 }
+
             };
             if chunks.is_empty() {
                 // The provider answered, but it did not send a single
