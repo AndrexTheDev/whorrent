@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- The only permission of the client: it needs the network to talk to
+         the peers.  The state of the network is not asked for, the client
+         does not read it: an anonymity tool that asks for what it does not
+         use asks the user for trust it has not earned. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="false"

@@ -413,6 +413,11 @@ Without that step the application starts, but every call into the core fails
 with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
 pretending to work.
 
+The client asks for one permission: the network.  The state of the network
+is not asked for, because the client does not read it.  The backup of the
+application is switched off, so that the blinded store is not copied
+somewhere else by the system.
+
 The numbers of the settings screen are read as they are written.  A shard
 count that is too small and a rate that is not a number are named on the
 screen, and the engine is not restarted with a value that the user did not
