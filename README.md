@@ -445,6 +445,13 @@ npm test          # starts the site and drives it with Chromium
 The landing page needs the WebAssembly bundle only for the link to the
 console; the console itself needs it to start the core.
 
+The server hands out the files of the site and nothing else.  The
+directory of the console holds the dependencies of the test suite, the
+tests and the reports of the runs, and a server that hands them out
+publishes the working directory of the person who started it.  A path
+that leaves the directory is refused, and a path that stays inside it
+but is not part of the site does not exist.
+
 The engine of the console lives in the memory of the WebAssembly module.
 An engine that is replaced by a restart of the settings is stopped and
 released, otherwise a console that is restarted a few times would grow
@@ -474,7 +481,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
-| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root and survives a malformed request |
+| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root, survives a malformed request and hands out the files of the site only |
 | `npx playwright test tests/landing.spec.js` | the landing page shows the mark of the brand, plays the intro and survives an animation that cannot be loaded |
 | `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
 | `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |

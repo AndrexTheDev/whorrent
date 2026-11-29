@@ -90,4 +90,26 @@ test.describe('the console server', () => {
         const response = await rawGet('/main.js%00.png');
         expect(response.status).toBe(403);
     });
+
+    test('it does not serve the files that are not part of the site', async () => {
+        // The directory of the console holds the dependencies of the test
+        // suite, the tests themselves and the reports of the runs: a
+        // server that hands them out publishes the working directory of the
+        // person who started it.
+        for (const file of [
+            '/package.json',
+            '/playwright.config.js',
+            '/server.js',
+            '/tests/server.spec.js',
+            '/node_modules/playwright/package.json',
+        ]) {
+            const response = await rawGet(file);
+            expect(response.status, `the server served ${file}`).toBe(404);
+        }
+        // The files of the site are still served.
+        for (const file of ['/index.html', '/styles.css', '/main.js', '/landing.css']) {
+            const response = await rawGet(file);
+            expect(response.status, `the server refused ${file}`).toBe(200);
+        }
+    });
 });
