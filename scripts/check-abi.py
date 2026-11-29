@@ -22,8 +22,10 @@ CRATE = ROOT / "core/crates/blackbox-core/src/ffi.rs"
 EXPORTED = re.compile(
     r"#\[no_mangle\]\s*pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+([a-zA-Z0-9_]+)"
 )
-# The functions that the header declares.
-DECLARED = re.compile(r"\b(bb_[a-zA-Z0-9_]+)\s*\(")
+# The functions that the header declares.  A declaration is a name that
+# is followed by its parameters and by a semicolon, and it may be spread
+# over several lines.
+DECLARED = re.compile(r"\b(bb_[a-zA-Z0-9_]+)\s*\([^;]*\)\s*;", re.DOTALL)
 
 
 def exported_names():
@@ -35,16 +37,11 @@ def exported_names():
 def declared_names():
     """The names that the header declares."""
     header = HEADER.read_text(encoding="utf-8")
-    # The comment of the header mentions the names as well: only the
-    # declarations are read, which are the ones that end with a
-    # semicolon.
-    names = set()
-    for line in header.splitlines():
-        code = line.split("/*")[0].split("//")[0]
-        for name in DECLARED.findall(code):
-            if ";" in code:
-                names.add(name)
-    return names
+    # The comments of the header mention the names as well: they are
+    # removed before the declarations are read.
+    without_comments = re.sub(r"/\*.*?\*/", "", header, flags=re.DOTALL)
+    without_comments = re.sub(r"//[^\n]*", "", without_comments)
+    return set(DECLARED.findall(without_comments))
 
 
 def main():

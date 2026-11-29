@@ -112,6 +112,56 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStart(
     })
 }
 
+/// Start an engine and carry the reason of a refusal with the refusal.
+///
+/// The answer is a JSON document: `{"ok":true,"handle":N}` when the
+/// engine started, and `{"ok":false,"code":"...","message":"..."}` when
+/// it did not.  The reason belongs to this start: a client that starts
+/// the engine from several threads gets the reason of its own refusal
+/// and not the reason of a refusal that happened in between.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStartReasoned(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let config_json = match env.get_string(&config) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "the configuration is not a document"),
+        };
+        let parsed: blackbox_core::engine::EngineConfig = match serde_json::from_str(&config_json) {
+            Ok(parsed) => parsed,
+            Err(_) => return failure(env, "invalid_argument", "the configuration is not a document"),
+        };
+        match blackbox_core::engine::Engine::new(parsed) {
+            Ok(engine) => {
+                let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+                let mut map = match engines().lock() {
+                    Ok(map) => map,
+                    Err(_) => {
+                        return failure(env, "invariant", "the engine registry was poisoned")
+                    }
+                };
+                map.insert(handle, engine);
+                let payload = serde_json::json!({ "ok": true, "handle": handle });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                // The reason travels with the refusal: the client does not
+                // have to ask for the reason of the last refusal, which
+                // could be the reason of another thread.
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
 /// The reason of the last start that failed.
 ///
 /// A start that fails answers with `-1`, and the reason of the refusal is

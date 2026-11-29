@@ -490,13 +490,18 @@ worked, so a caller never has to guess whether an empty answer is an empty
 result or a failure.  A start that the core refuses answers with `-1`, and
 the reason of the refusal is asked for with `bb_last_start_failure`: a
 configuration that the core cannot honour has to be named, otherwise the
-user does not know what to change.  Every
+user does not know what to change.  A caller that starts engines from
+several threads uses `bb_engine_start_reasoned` instead: the reason travels
+with the refusal, so the caller gets the reason of its own refusal and not
+the reason of a refusal that happened in between.  Every
 function that reads a buffer of the caller or writes through a pointer of the
 caller is `unsafe` and documents the contract that the caller has to uphold —
 a pointer that is not valid is undefined behaviour, and the type system says
 so.  The Android client does not use that ABI: the JNI bridge of
 `blackbox-ffi` calls the Rust API directly and only converts the answer into
-a JSON string.
+a JSON string.  The bridge offers the same two ways of learning the reason
+of a refusal: `nativeStart` answers with the handle alone, and
+`nativeStartReasoned` carries the reason of the refusal with the refusal.
 
 ### The boundary between the core and the application
 
@@ -631,11 +636,12 @@ The transport and the store have their own regressions, they are part of
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
 | `console.spec.js: a refused read of the diagnostics shows its reason` | the numbers of the privacy screen are the ones of the last read: a read that failed says so, otherwise the user reads stale numbers as the state of the engine now |
 | `console.spec.js: a refused read of the transfers shows its reason` | the list of the transfers is the one of the last read: a read that failed says so, otherwise the user reads a stale list as the list of the transfers now |
-| `ParsersTest` | the Android client reads the answers of the core the way the file already reads them: a reason that is not JSON, a refusal and a reason of a refused start are all failures that the user can read |
+| `ParsersTest` | the Android client reads the answers of the core the way the file already reads them: a reason that is not JSON, a refusal and a reason of a refused start are all failures that the user can read, and a start that carries its handle is read as such |
 | `console.spec.js: a refused search shows its reason` | the results that are on the screen are the ones of the last search: a search that failed says so, otherwise the user reads an empty list as the answer of the index |
 | `console.spec.js: the engine that is replaced is released` | the engine of the console lives in the memory of the module of the browser: an engine that is replaced but not released stays there for the whole life of the tab |
 | `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
 | `ffi::tests::a_start_that_is_refused_names_its_reason` | a start that the core refuses answers with `-1` and nothing else, but the reason of the refusal is asked for with `bb_last_start_failure`: the user has to know what to change |
+| `ffi::tests::a_refusal_carries_its_own_reason` | the reason of a refusal travels with the refusal: a caller that starts engines from several threads gets the reason of its own refusal and not the reason of a refusal that happened in between |
 
 ### The measurement of a transfer
 

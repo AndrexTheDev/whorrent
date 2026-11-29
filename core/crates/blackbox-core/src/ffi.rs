@@ -143,6 +143,11 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
 /// The document is `{"ok":true,"failure":"the reason"}` while the last
 /// start failed, and `{"ok":true,"failure":null}` when it worked.
 ///
+/// The reason is the one of the last refused start, not the one of a
+/// particular start: a caller that starts engines from several threads
+/// asks for the reason of its own refusal with
+/// [`bb_engine_start_reasoned`].
+///
 /// # Safety
 ///
 /// The pointer `out_len` has to point to a writable `usize` that stays
@@ -151,6 +156,82 @@ pub unsafe extern "C" fn bb_engine_start(config: *const u8, len: usize) -> i64 {
 pub unsafe extern "C" fn bb_last_start_failure(out_len: *mut usize) -> *mut u8 {
     let payload = serde_json::json!({ "ok": true, "failure": crate::engine::last_start_failure() });
     return_json(&payload, out_len)
+}
+
+/// Start an engine and carry the reason of a refusal with the refusal.
+///
+/// The document is `{"ok":true,"handle":N}` when the engine started, and
+/// `{"ok":false,"code":"...","message":"..."}` when it did not.  The
+/// handle is written into `out_handle` as well: it is `-1` when the
+/// engine was refused.
+///
+/// The reason travels with the refusal: a caller that starts engines
+/// from several threads gets the reason of its own refusal and not the
+/// reason of a refusal that happened in between.
+///
+/// # Safety
+///
+/// The pointer has to point to `len` readable bytes that stay valid for
+/// the duration of the call, and the pointers `out_handle` and `out_len`
+/// have to point to writable values that stay valid for the duration of
+/// the call.
+#[no_mangle]
+pub unsafe extern "C" fn bb_engine_start_reasoned(
+    config: *const u8,
+    len: usize,
+    out_handle: *mut i64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let raw = slice_from(config, len);
+    let parsed: EngineConfig = match serde_json::from_slice(raw) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let error = Error::InvalidArgument("the configuration is not a document".into());
+            let payload = serde_json::json!({
+                "ok": false,
+                "code": error.code(),
+                "message": error.to_string(),
+            });
+            if !out_handle.is_null() {
+                *out_handle = -1;
+            }
+            return return_json(&payload, out_len);
+        }
+    };
+    // The body of the call is guarded: a panic that reaches the boundary
+    // of a foreign function aborts the process of the caller.
+    let outcome = crate::guard::guard(|| -> Result<i64> {
+        let engine = Engine::new(parsed)?;
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let mut map = engines()
+            .lock()
+            .map_err(|_| Error::Invariant("the engine registry was poisoned".into()))?;
+        map.insert(handle, engine);
+        Ok(handle)
+    });
+    match outcome {
+        Ok(handle) => {
+            let payload = serde_json::json!({ "ok": true, "handle": handle });
+            if !out_handle.is_null() {
+                *out_handle = handle;
+            }
+            return return_json(&payload, out_len);
+        }
+        Err(error) => {
+            // The reason is kept for the callers that ask for it later,
+            // and it is handed to this caller right away.
+            crate::engine::remember_start_failure(&error);
+            let payload = serde_json::json!({
+                "ok": false,
+                "code": error.code(),
+                "message": error.to_string(),
+            });
+            if !out_handle.is_null() {
+                *out_handle = -1;
+            }
+            return return_json(&payload, out_len);
+        }
+    }
 }
 
 /// Stop an engine and release its resources.
@@ -534,6 +615,81 @@ mod tests {
         let handle = unsafe { bb_engine_start(raw.as_ptr(), raw.len()) };
         assert!(handle > 0, "the engine has to start");
         bb_engine_stop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_refusal_carries_its_own_reason() {
+        // The reason of a refusal travels with the refusal: a caller that
+        // starts engines from several threads gets the reason of its own
+        // refusal and not the reason of a refusal that happened in
+        // between.
+        let directory = std::env::temp_dir().join("blackbox-ffi-reasoned");
+        let _ = std::fs::remove_dir_all(&directory);
+        let config = serde_json::json!({
+            "data_dir": directory.to_string_lossy(),
+            "privacy": "balanced",
+            "frame_size": 1024,
+            "jitter_rate": 6.0,
+            "discovery_mode": "split_pir",
+            // The split PIR needs two independent operators.
+            "index_shards": 1,
+            "seed": 42,
+            "overlay": true,
+            "overlay_nodes": 8,
+            "background_threads": false,
+        });
+        let raw = serde_json::to_vec(&config).unwrap();
+        let mut len = 0usize;
+        let mut handle: i64 = 0;
+        let pointer = unsafe {
+            bb_engine_start_reasoned(raw.as_ptr(), raw.len(), &mut handle, &mut len)
+        };
+        assert_eq!(handle, -1, "the engine must not start");
+        let answer = unsafe { read(pointer, len) };
+        let answer: serde_json::Value =
+            serde_json::from_str(&answer).expect("the answer has to be a JSON document");
+        assert_eq!(answer["ok"], serde_json::json!(false));
+        let reason = answer["message"]
+            .as_str()
+            .expect("the refusal has a reason")
+            .to_string();
+        assert!(
+            reason.contains("shards"),
+            "the reason has to name the setting: {reason}"
+        );
+
+        // A start that works answers with the handle, and the reason of
+        // the refusal before it is still the one of that refusal.
+        let config = serde_json::json!({
+            "data_dir": directory.to_string_lossy(),
+            "privacy": "balanced",
+            "frame_size": 1024,
+            "jitter_rate": 6.0,
+            "discovery_mode": "split_pir",
+            "index_shards": 2,
+            "seed": 42,
+            "overlay": true,
+            "overlay_nodes": 8,
+            "background_threads": false,
+        });
+        let raw = serde_json::to_vec(&config).unwrap();
+        let mut len = 0usize;
+        let mut handle: i64 = 0;
+        let pointer = unsafe {
+            bb_engine_start_reasoned(raw.as_ptr(), raw.len(), &mut handle, &mut len)
+        };
+        assert!(handle > 0, "the engine has to start");
+        let answer = unsafe { read(pointer, len) };
+        let answer: serde_json::Value =
+            serde_json::from_str(&answer).expect("the answer has to be a JSON document");
+        assert_eq!(answer["ok"], serde_json::json!(true));
+        assert_eq!(answer["handle"], serde_json::json!(handle));
+        bb_engine_stop(handle);
+
+        // The reason of the refusal is still the one of the last refusal.
+        let answer = unsafe { call(|len| bb_last_start_failure(len)) };
+        assert!(answer["failure"].as_str().unwrap().contains("shards"));
         let _ = std::fs::remove_dir_all(&directory);
     }
 

@@ -146,19 +146,16 @@ class BlackBoxRepository(context: Context) {
         var failure: String? = null
         val run = session.replace {
             when (val started = NativeBridge.call("start") {
-                BlackBoxNative.nativeStart(config.toString())
+                BlackBoxNative.nativeStartReasoned(config.toString())
             }) {
                 is NativeBridge.Outcome.Ok -> {
-                    val handle = started.value
-                    if (handle <= 0L) {
-                        // The core refused the configuration.  It names the
-                        // reason, and the reason is asked for: otherwise
-                        // the user does not know what to change.
-                        failure = startFailureReason()
-                        null
-                    } else {
-                        EngineRun(
-                            handle,
+                    // The reason of a refusal travels with the refusal:
+                    // the client does not have to ask for the reason of
+                    // the last refusal, which could be the reason of
+                    // another start.
+                    when (val outcome = Parsers.parseStartOutcome(started.value)) {
+                        is NativeResult.Success -> EngineRun(
+                            outcome.value,
                             scope.launch {
                                 while (true) {
                                     refresh()
@@ -166,6 +163,20 @@ class BlackBoxRepository(context: Context) {
                                 }
                             }
                         )
+                        is NativeResult.Failure -> {
+                            // The core refused the configuration and it
+                            // named the reason: the user knows what to
+                            // change.  A bridge that answers with
+                            // something else is asked for the reason of
+                            // the last refusal, which is the best that
+                            // can be done then.
+                            failure = if (outcome.message.isBlank()) {
+                                startFailureReason() ?: outcome.message
+                            } else {
+                                outcome.message
+                            }
+                            null
+                        }
                     }
                 }
                 is NativeBridge.Outcome.Missing -> {

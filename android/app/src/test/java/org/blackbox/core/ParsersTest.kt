@@ -253,4 +253,43 @@ class ParsersTest {
         assertTrue(parsed is NativeResult.Failure)
         assertTrue((parsed as NativeResult.Failure).message.isNotBlank())
     }
+
+    @Test
+    fun `a start that worked carries its handle`() {
+        // The reason of a refusal travels with the refusal: a start that
+        // worked answers with the handle of the engine.
+        val parsed = Parsers.parseStartOutcome("""{"ok": true, "handle": 7}""")
+        assertTrue(parsed is NativeResult.Success)
+        assertEquals(7L, (parsed as NativeResult.Success<Long>).value)
+    }
+
+    @Test
+    fun `a refused start carries its own reason`() {
+        // The reason belongs to this start and not to the last refusal of
+        // the core: the client does not have to ask for it afterwards.
+        val parsed = Parsers.parseStartOutcome(
+            """{"ok": false, "code": "invalid_argument", "message": "the configuration asks for 1 index shards"}"""
+        )
+        assertTrue(parsed is NativeResult.Failure)
+        val failure = parsed as NativeResult.Failure
+        assertEquals("invalid_argument", failure.code)
+        assertTrue(failure.message.contains("shards"))
+    }
+
+    @Test
+    fun `a start without a handle is a failure`() {
+        // A core that answers that the engine started without a handle is
+        // not believed: the client would wait for an engine that is not
+        // there.
+        val parsed = Parsers.parseStartOutcome("""{"ok": true}""")
+        assertTrue(parsed is NativeResult.Failure)
+        assertEquals("invariant", (parsed as NativeResult.Failure).code)
+    }
+
+    @Test
+    fun `a start that is not JSON is a failure`() {
+        val parsed = Parsers.parseStartOutcome("not JSON")
+        assertTrue(parsed is NativeResult.Failure)
+        assertTrue((parsed as NativeResult.Failure).message.isNotBlank())
+    }
 }

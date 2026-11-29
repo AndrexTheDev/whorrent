@@ -17,6 +17,17 @@ object BlackBoxNative {
     external fun nativeStart(configJson: String): Long
 
     /**
+     * Start the engine and carry the reason of a refusal with the refusal.
+     *
+     * Returns `{ "ok": true, "handle": N }` when the engine started and
+     * `{ "ok": false, "code": ..., "message": ... }` when it did not.  The
+     * reason belongs to this start: a client that starts the engine from
+     * several threads gets the reason of its own refusal and not the
+     * reason of a refusal that happened in between.
+     */
+    external fun nativeStartReasoned(configJson: String): String
+
+    /**
      * The reason of the last start that failed.
      *
      * Returns `{ "ok": true, "failure": <the reason or null> }`.  A start

@@ -46,8 +46,24 @@ int64_t bb_engine_start(const uint8_t *config, size_t len);
 
 /* The reason of the last start that failed.  The document is
  * {"ok":true,"failure":"the reason"} while the last start failed and
- * {"ok":true,"failure":null} when it worked. */
+ * {"ok":true,"failure":null} when it worked.  The reason is the one of
+ * the last refused start, not the one of a particular start: a caller
+ * that starts engines from several threads asks for the reason of its
+ * own refusal with `bb_engine_start_reasoned`. */
 uint8_t *bb_last_start_failure(size_t *out_len);
+
+/* Start an engine and carry the reason of a refusal with the refusal.
+ * The document is {"ok":true,"handle":N} when the engine started and
+ * {"ok":false,"code":"...","message":"..."} when it did not.  The handle
+ * is written into `out_handle` as well: it is -1 when the engine was
+ * refused.  The reason travels with the refusal, so a caller that
+ * starts engines from several threads gets the reason of its own
+ * refusal and not the reason of a refusal that happened in between. */
+uint8_t *bb_engine_start_reasoned(
+    const uint8_t *config,
+    size_t len,
+    int64_t *out_handle,
+    size_t *out_len);
 
 /* Stop an engine and release its resources.  An unknown handle is
  * ignored. */

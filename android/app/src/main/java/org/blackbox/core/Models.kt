@@ -132,6 +132,33 @@ object Parsers {
         return NativeResult.Success(root.optString("failure"))
     }
 
+    /**
+     * Parse the answer of `nativeStartReasoned`.
+     *
+     * The answer carries the handle of the engine that started, or the
+     * reason of the refusal.  The reason belongs to this start, so the
+     * client does not have to ask for the reason of the last refusal,
+     * which could be the reason of another start.
+     */
+    fun parseStartOutcome(raw: String): NativeResult<Long> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the engine did not start")
+            )
+        }
+        val handle = root.optLong("handle", -1L)
+        if (handle <= 0L) {
+            return NativeResult.Failure(
+                "invariant",
+                "the core started the engine without a handle"
+            )
+        }
+        return NativeResult.Success(handle)
+    }
+
     /** Parse the answer of `nativeSearch`. */
     fun parseSearch(raw: String): NativeResult<List<SearchHit>> {
         val root = runCatching { JSONObject(raw) }.getOrNull()
