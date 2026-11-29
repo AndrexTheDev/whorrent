@@ -1,0 +1,87 @@
+package org.blackbox.app.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.blackbox.app.ui.LabelValue
+import org.blackbox.app.ui.SectionCard
+import org.blackbox.app.ui.BlackBoxViewModel
+
+/** The privacy screen: what the client does to stay untraceable. */
+@Composable
+fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, status: String) {
+    val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val value = diagnostics
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        SectionCard(
+            title = "Transport",
+            subtitle = "Safety route and private route are combined into a compiled route; " +
+                "no relay knows the complete path."
+        ) {
+            LabelValue("Engine status", status)
+            LabelValue("Privacy level", value?.privacy ?: "-")
+            LabelValue("Hops per compiled route", (value?.hops ?: 0).toString())
+            LabelValue("Padded frame size", if ((value?.frameSize ?: 0) > 0) "${value?.frameSize} B" else "off")
+            LabelValue("Mid latency shaping", if (value?.midLatency == true) "active" else "off")
+            LabelValue("Routing table", "${value?.routingTable ?: 0} nodes")
+        }
+
+        SectionCard(
+            title = "Discovery",
+            subtitle = "Metadata lookups are information theoretically blind against every single shard."
+        ) {
+            LabelValue("Mode", value?.discoveryMode ?: "-")
+            LabelValue("Index shards", "${value?.indexShards ?: 0}")
+            LabelValue("Indexed keywords", "${value?.indexedKeywords ?: 0}")
+        }
+
+        SectionCard(title = "Traffic counters") {
+            LabelValue("Packets sent", "${value?.packetsSent ?: 0}")
+            LabelValue("Packets relayed", "${value?.packetsRelayed ?: 0}")
+            LabelValue("Packets delivered", "${value?.packetsDelivered ?: 0}")
+        }
+
+        SectionCard(
+            title = "Storage",
+            subtitle = "Every byte on disk is XOR blinded - the store is indistinguishable from noise."
+        ) {
+            LabelValue("Blinded blocks", "${value?.storeBlocks ?: 0}")
+            LabelValue("Shared mask blocks", "${value?.storePoolBlocks ?: 0}")
+            LabelValue("Bytes on disk", formatBytes(value?.storeBytes ?: 0))
+        }
+
+        SectionCard(
+            title = "Forensic audit",
+            subtitle = value?.audit?.summary ?: "The audit has not run yet."
+        ) {
+            LabelValue("Result", if (value?.audit?.clean == true) "clean" else "not clean")
+            LabelValue("Files scanned", "${value?.audit?.filesScanned ?: 0}")
+            LabelValue("Plaintext leaks", "${value?.audit?.plaintextLeaks ?: 0}")
+            LabelValue("Readable names", "${value?.audit?.nameLeaks ?: 0}")
+            LabelValue("Lowest entropy", String.format("%.2f bit/byte", value?.audit?.minEntropy ?: 0.0))
+        }
+
+        Text(
+            text = "No Tor, no VPN, no proxy: the privacy comes from the protocol itself.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}

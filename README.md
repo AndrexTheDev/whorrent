@@ -1,9 +1,9 @@
-# Whorrent
+# BlackBox - anonymous torrents
 
-Whorrent is an experimental **private content client** for Android.  It is built
-around one idea: the metadata lookup and the data transfer must not reveal
-who is talking to whom — not to the index, not to the peers and not to the
-network operator.
+BlackBox - anonymous torrents is an experimental **private content client**
+for Android.  It is built around one idea: the metadata lookup and the data
+transfer must not reveal who is talking to whom — not to the index, not to
+the peers and not to the network operator.
 
 The project is a *research prototype*.  It is written to be audited, not to be
 trusted blindly.  Read the [Honest limitations](#honest-limitations) section
@@ -269,13 +269,14 @@ queues — neither is a value the engine honours.
 
 ```text
 core/                      Rust workspace
-  crates/whorrent-core/    the protocol core (discovery, transport, storage, engine, simulator)
-  crates/whorrent-ffi/     JNI bridge for the Android client
-  crates/whorrent-node/    command line front end (demo, bench, selftest, search, index, info)
-  crates/whorrent-wasm/    WebAssembly binding for the browser QA console
+  crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
+  crates/blackbox-ffi/     JNI bridge for the Android client
+  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, info)
+  crates/blackbox-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
 web/                       the site: the landing page and the browser QA console
 assets/brand/              the mark of the project and the intro animation
+assets/brand/source/       the delivered animation, the source of the brand
 tools/build_brand.py       builds every artefact of the brand
 .github/workflows/ci.yml   the build and validation pipeline
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
@@ -287,26 +288,34 @@ scripts/emit-annotations.py  turns cargo logs into compact check annotations
 
 The icon of the launcher, the mark of the landing site and the intro of the
 application are three views of **one** geometry: an open package seen from
-above, with a download arrow that drops into the opening.  The geometry
-lives in `tools/build_brand.py` and nowhere else, so a change of the mark
-has to be made once and every artefact follows:
+above, with a download arrow that drops into the opening.
+
+The geometry is not written down in the code, it comes from the delivered
+animation: `assets/brand/source/logo-intro.json` is the source of the whole
+brand.  `tools/build_brand.py` reads it, works out where every piece of the
+mark ends up and writes the artefacts that are deployed.  A change of the
+mark therefore has to be made once and every artefact follows:
 
 ```bash
 python3 tools/build_brand.py          # write the artefacts
 python3 tools/build_brand.py --check  # fail when they are out of date
 ```
 
+The palette is read from the animation as well, so the colours of the page,
+of the launcher icon and of the client cannot drift away from the
+animation either.  The check above fails when they do.
+
 The script writes
 
 | artefact | purpose |
 | --- | --- |
-| `assets/brand/whorrent-mark.svg` | the mark of the project |
-| `assets/brand/whorrent-logo-intro.json` | the intro animation |
+| `assets/brand/blackbox-mark.svg` | the mark of the project |
+| `assets/brand/blackbox-logo-intro.json` | the intro animation |
 | `android/app/src/main/res/drawable/ic_launcher_{foreground,background}.xml` | the adaptive icon |
 | `android/app/src/main/res/mipmap-anydpi*/ic_launcher*.xml` | the icon of the launcher |
-| `android/app/src/main/res/raw/whorrent_logo_intro.json` | the intro of the application |
+| `android/app/src/main/res/raw/blackbox_logo_intro.json` | the intro of the application |
 | `web/brand/mark.js` | the mark and the timeline for the landing site |
-| `web/brand/whorrent-logo-intro.json` | the intro of the landing site |
+| `web/brand/blackbox-logo-intro.json` | the intro of the landing site |
 
 The animation is deployed twice and both copies are written from the same
 bytes, so the intro of the page and the intro of the application cannot
@@ -331,17 +340,17 @@ cargo build --workspace
 cargo test --workspace
 
 # the eight adversarial scenarios
-cargo run -p whorrent-node -- selftest
+cargo run -p blackbox-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
-cargo run -p whorrent-node -- demo
+cargo run -p blackbox-node -- demo
 
 # the throughput of a transfer (messages, packets, bytes on the wire)
-cargo run -p whorrent-node -- bench
+cargo run -p blackbox-node -- bench
 
 # a split PIR query against two shards
-cargo run -p whorrent-node -- index --port 9000
-cargo run -p whorrent-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
+cargo run -p blackbox-node -- index --port 9000
+cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
 ```
 
 ### The Android application
@@ -363,7 +372,7 @@ The native library is **not** checked in.  It is built with
 cargo install cargo-ndk --locked
 cd core
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-  -o ../android/app/src/main/jniLibs build -p whorrent-ffi --release
+  -o ../android/app/src/main/jniLibs build -p blackbox-ffi --release
 ```
 
 Without that step the application starts, but every call into the core fails
@@ -378,7 +387,7 @@ served by the same dependency free static server.
 
 ```bash
 cd core
-wasm-pack build crates/whorrent-wasm --target web --out-dir ../../../web/pkg --release
+wasm-pack build crates/blackbox-wasm --target web --out-dir ../../../web/pkg --release
 
 cd ../web
 npm install
@@ -402,10 +411,10 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
-| `whorrent-node selftest` | the eight adversarial scenarios hold |
-| `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
-| `whorrent-node bench` | the traffic of a transfer is measured and published as a notice of the run |
-| `cargo ndk … build -p whorrent-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
+| `blackbox-node selftest` | the eight adversarial scenarios hold |
+| `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
+| `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |
+| `cargo ndk … build -p blackbox-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
@@ -416,18 +425,18 @@ environment that can compile Rust, Kotlin and WebAssembly.
 
 ### The C ABI of the core
 
-`whorrent-core` exposes a small C ABI (`wh_alloc`, `wh_free`, `wh_engine_start`,
-`wh_search`, …) for the consumers that cannot use the Rust API.  Every
+`blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
+`bb_search`, …) for the consumers that cannot use the Rust API.  Every
 function that reads a buffer of the caller or writes through a pointer of the
 caller is `unsafe` and documents the contract that the caller has to uphold —
 a pointer that is not valid is undefined behaviour, and the type system says
 so.  The Android client does not use that ABI: the JNI bridge of
-`whorrent-ffi` calls the Rust API directly and only converts the answer into
+`blackbox-ffi` calls the Rust API directly and only converts the answer into
 a JSON string.
 
 ### The adversarial self test
 
-`whorrent-node selftest` runs eight deterministic scenarios inside the
+`blackbox-node selftest` runs eight deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -468,12 +477,12 @@ The transport and the store have their own regressions, they are part of
 
 ### The measurement of a transfer
 
-`whorrent-node bench` measures the traffic of a whole transfer inside the
+`blackbox-node bench` measures the traffic of a whole transfer inside the
 simulator of the engine — no socket is opened, so the numbers describe the
 protocol and not the machine:
 
 ```text
-== whorrent benchmark ==
+== blackbox benchmark ==
   content           : 98304 bytes in 3 chunks
   chunks stored     : 3
   messages sent     : 10
@@ -517,7 +526,7 @@ the sender does not wait.
 These are not footnotes, they are the most important part of this document.
 
 1. **Absolute anonymity, low overhead and low latency cannot all be
-   guaranteed at the same time.**  Whorrent trades bandwidth (fixed size
+   guaranteed at the same time.**  BlackBox trades bandwidth (fixed size
    frames, multi hop routes) and latency (jitter, relay chains) for a smaller
    amount of metadata leakage.  A configuration that is fast is also more
    observable.  The privacy level in the settings (`standard`, `balanced`,

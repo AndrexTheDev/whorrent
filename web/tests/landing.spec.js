@@ -29,11 +29,12 @@ test.describe('the landing site', () => {
         // The intro plays first and hands over to the page.
         await expect(page.locator('#intro')).toBeHidden({ timeout: 20000 });
 
-        await expect(page.locator('h1')).toHaveText('Whorrent');
-        await expect(page.locator('.brand__name')).toHaveText('Whorrent');
-        // The mark of the header and the mark of the hero are drawn.
-        await expect(page.locator('.brand__mark svg path')).toHaveCount(10);
-        await expect(page.locator('.hero__mark svg path')).toHaveCount(10);
+        await expect(page.locator('h1')).toHaveText('BlackBox - anonymous torrents');
+        await expect(page.locator('.brand__name')).toHaveText('BlackBox');
+        // The mark of the header and the mark of the hero are drawn: the
+        // thirteen pieces of the box and the arrow.
+        await expect(page.locator('.brand__mark svg path')).toHaveCount(13);
+        await expect(page.locator('.hero__mark svg path')).toHaveCount(13);
 
         expect(pageFailures, `console: ${pageFailures.join(' | ')}`).toEqual([]);
     });
@@ -44,32 +45,42 @@ test.describe('the landing site', () => {
         const intro = page.locator('#intro');
         await expect(intro).toBeVisible();
 
-        // The animation is drawn: one group per piece of the mark.
-        await expect(page.locator('#intro-mark svg g')).toHaveCount(10);
+        // The animation is drawn: one group per piece of the mark, plus
+        // the tile that carries it and the background of the animation.
+        await expect(page.locator('#intro-mark svg g[data-layer]')).toHaveCount(15);
 
-        // The first piece of the box turns into its place while the intro is
-        // on the screen.  It starts turned by fourteen degrees and ends
+        // The first piece of the box turns into its place while the intro
+        // is on the screen.  It starts turned by eight degrees and ends
         // straight, so the end of its movement proves that the animation
         // runs.
-        const piece = page.locator('#intro-mark svg g[data-layer="back-left"]');
+        const piece = page.locator('#intro-mark svg g[data-layer="Top left front"]');
         await expect(piece).toHaveCount(1);
         await expect
             .poll(async () => piece.getAttribute('transform'), { timeout: 15000 })
             .toContain('rotate(0)');
 
-        // The arrow drops into the opening and becomes visible.
-        const arrow = page.locator('#intro-mark svg g[data-layer="arrow"]');
+        // The arrow drops into the opening and becomes visible.  The
+        // opacity of an SVG element is a number between zero and one.
+        const arrow = page.locator('#intro-mark svg g[data-layer="Download arrow"]');
         await expect(arrow).toHaveCount(1);
         await expect
             .poll(async () => Number(await arrow.getAttribute('opacity')), { timeout: 15000 })
-            .toBeGreaterThan(90);
+            .toBeGreaterThan(0.9);
 
         // The intro gives the page back on its own.
         await expect(intro).toBeHidden({ timeout: 20000 });
     });
 
+    test('the intro is skipped when the reader asked for less movement', async ({ page }) => {
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.goto('/');
+
+        await expect(page.locator('#intro')).toBeHidden({ timeout: 20000 });
+        await expect(page.locator('h1')).toHaveText('BlackBox - anonymous torrents');
+    });
+
     test('the page works when the animation cannot be loaded', async ({ page }) => {
-        await page.route('**/brand/whorrent-logo-intro.json', (route) =>
+        await page.route('**/brand/blackbox-logo-intro.json', (route) =>
             route.fulfill({ status: 404, body: 'not found' })
         );
 
@@ -77,8 +88,8 @@ test.describe('the landing site', () => {
 
         // The intro never blocks the page.
         await expect(page.locator('#intro')).toBeHidden({ timeout: 20000 });
-        await expect(page.locator('h1')).toHaveText('Whorrent');
-        await expect(page.locator('.brand__mark svg path')).toHaveCount(10);
+        await expect(page.locator('h1')).toHaveText('BlackBox - anonymous torrents');
+        await expect(page.locator('.brand__mark svg path')).toHaveCount(13);
     });
 
     test('the link to the QA console leads to the console', async ({ page }) => {
@@ -86,6 +97,6 @@ test.describe('the landing site', () => {
         await page.locator('.site-nav__console').click();
 
         await expect(page).toHaveURL(/\/index\.html$/);
-        await expect(page).toHaveTitle('Whorrent QA console');
+        await expect(page).toHaveTitle('BlackBox - anonymous torrents QA console');
     });
 });

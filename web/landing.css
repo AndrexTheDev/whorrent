@@ -1,4 +1,4 @@
-/* The landing site of Whorrent.
+/* The landing site of BlackBox.
  *
  * The colours are the palette of the brand, see tools/build_brand.py.  The
  * surface of the page is the surface of the launcher icon and of the
@@ -8,14 +8,14 @@
 :root {
     color-scheme: dark;
     --surface: #080b11;
-    --surface-raised: #0e1219;
+    --surface-raised: #0e1117;
     --surface-line: #1c222b;
     --text: #e4e8ee;
     --muted: #97a1b6;
-    --accent: #85fd0f;
-    --accent-ink: #101800;
-    --mark: #ffffff;
-    --mark-shaded: #ced5df;
+    --accent: #57e51c;
+    --accent-ink: #0a2100;
+    --mark: #f5f7fa;
+    --mark-shaded: #d6dee6;
 }
 
 * {
@@ -216,8 +216,8 @@ a {
 
 .button-primary:hover,
 .button-primary:focus-visible {
-    background: #a1ff45;
-    border-color: #a1ff45;
+    background: #8bff55;
+    border-color: #8bff55;
 }
 
 /* The sections. */

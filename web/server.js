@@ -1,4 +1,4 @@
-// A dependency free static server for the site of Whorrent.
+// A dependency free static server for the site of BlackBox.
 //
 // The site has two pages: the landing page is the root of the server and
 // the QA console lives in index.html.  Both are module based web
@@ -90,6 +90,6 @@ const server = http.createServer((request, response) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-    console.log(`the Whorrent site is served on http://127.0.0.1:${port}`);
+    console.log(`the BlackBox site is served on http://127.0.0.1:${port}`);
     console.log(`the QA console is served on http://127.0.0.1:${port}/index.html`);
 });

@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "org.whorrent.app"
+    namespace = "org.blackbox.app"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "org.whorrent.app"
+        applicationId = "org.blackbox.app"
         minSdk = 26
         targetSdk = 34
         versionCode = 1

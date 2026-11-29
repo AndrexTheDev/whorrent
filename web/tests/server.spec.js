@@ -42,14 +42,14 @@ test.describe('the console server', () => {
     test('it serves the console', async () => {
         const response = await rawGet('/index.html');
         expect(response.status).toBe(200);
-        expect(response.body).toContain('Whorrent');
+        expect(response.body).toContain('BlackBox');
     });
 
     test('it serves the landing page at the root of the site', async () => {
         const response = await rawGet('/');
         expect(response.status).toBe(200);
         expect(response.body).toContain('landing.css');
-        expect(response.body).toContain('Whorrent');
+        expect(response.body).toContain('BlackBox');
     });
 
     test('it refuses to serve a file outside of its directory', async () => {

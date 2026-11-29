@@ -4,12 +4,14 @@
          client share it, so the transition from the icon to the intro is
          invisible. -->
     <color name="background">#FF080B11</color>
-    <color name="primary">#FF85FD0F</color>
+    <color name="primary">#FF57E51C</color>
 
-    <!-- The palette of the mark, see tools/build_brand.py. -->
+    <!-- The palette of the mark.  It is read from the delivered animation
+         by tools/build_brand.py, the check of the brand in the CI makes
+         sure that the two cannot drift apart. -->
     <color name="brand_surface">#FF080B11</color>
-    <color name="brand_surface_raised">#FF0E1219</color>
-    <color name="brand_accent">#FF85FD0F</color>
-    <color name="brand_mark">#FFFFFFFF</color>
-    <color name="brand_mark_shaded">#FFCED5DF</color>
+    <color name="brand_surface_raised">#FF0E1117</color>
+    <color name="brand_accent">#FF57E51C</color>
+    <color name="brand_mark">#FFF5F7FA</color>
+    <color name="brand_mark_shaded">#FFD6DEE6</color>
 </resources>

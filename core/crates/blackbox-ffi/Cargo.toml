@@ -1,0 +1,17 @@
+[package]
+name = "blackbox-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "JNI bridge between the BlackBox core and the Android client"
+
+[lib]
+name = "blackbox_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+blackbox-core = { path = "../blackbox-core" }
+jni = "0.21"
+serde_json = "1"

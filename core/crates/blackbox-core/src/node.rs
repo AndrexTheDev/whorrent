@@ -1,0 +1,2271 @@
+//! The private routing node.
+//!
+//! This module implements the actual *Veilid style* routing behaviour:
+//!
+//! * a node publishes a **private route** (a chain of relays that ends in the
+//!   node itself) in the directory,
+//! * a sender allocates a **safety route** (a chain of random relays) and
+//!   combines both into a **compiled route**,
+//! * the payload is wrapped in an onion with one encrypted layer per hop,
+//! * every request carries the reply path, so the answer travels back through
+//!   relays and the receiver never learns the address of the sender.
+//!
+//! The node is deliberately transport agnostic: it only needs a [`Net`]
+//! implementation, which makes it usable with the deterministic simulator as
+//! well as with real UDP sockets.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{derive_key, fill_random, Aead, KeyPair, SeededRng};
+use crate::error::{Error, Result};
+use crate::net::Net;
+use crate::transport::{
+    wrap_onion, unwrap_onion, CompiledRoute, Frame, FrameKind, LatencyPolicy, Mux, NodeAddr,
+    NodeId, NodeInfo, PaddingPolicy, PrivateRoute, RouteHop, SafetyRoute, DEFAULT_FRAME_SIZE,
+};
+use crate::wire;
+
+/// Channel used for control frames.
+pub const CONTROL_CHANNEL: u16 = 1;
+/// Tag that marks a response payload (the cleartext request id follows).
+///
+/// A request travels as a plain JSON message, a response carries the tag and
+/// the request id in the clear so that the receiver can find the session key
+/// without decrypting the payload first.  The tag keeps the two apart.
+pub const RESPONSE_TAG: u8 = 0xA7;
+/// Length of the cleartext response header (tag + request id).
+pub const RESPONSE_HEADER_LEN: usize = 9;
+/// Largest route blob that the directory accepts.
+pub const MAX_ROUTE_BLOB: usize = 64 * 1024;
+/// Largest number of routes that the directory keeps.
+pub const MAX_DIRECTORY_ROUTES: usize = 4096;
+/// Largest number of routes that a single publisher may keep.
+///
+/// The directory accepts a route from anybody who can seal it, so without
+/// this limit one publisher could fill the whole registry and lock out
+/// every other publisher.
+pub const MAX_ROUTES_PER_PUBLISHER: usize = 64;
+/// Largest number of bytes that the directory keeps for published routes.
+///
+/// The number of routes alone does not bound the memory of the directory: a
+/// blob may be up to [`MAX_ROUTE_BLOB`] bytes large, so 4096 routes would
+/// be 256 MiB.
+pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of nodes in the routing table of a node.
+///
+/// A directory that answers with a huge node list must not be able to
+/// exhaust the memory of the client.
+pub const MAX_ROUTING_TABLE: usize = 512;
+/// Largest number of nodes that the directory keeps in its registry.
+///
+/// The registry of the directory grows with every node that joins the
+/// network.  Without a bound a directory would empty the memory of the
+/// process, and the answer of a node list would grow with it.
+pub const MAX_DIRECTORY_NODES: usize = 4096;
+/// Largest number of frame sizes a node keeps for the padding inspection.
+///
+/// The counter of the emitted frames is exact, the list of the sizes is a
+/// sample of the most recent frames.  A node that relays a lot of traffic
+/// must not collect one entry per packet for the whole lifetime of the
+/// process.
+pub const MAX_EMITTED_FRAME_SIZES: usize = 1024;
+/// Largest number of hops a reply path may have.
+///
+/// The reply path is chosen by the sender, but it reaches the receiver
+/// through the network: every peer decides how long it is.  The answer is
+/// wrapped into one onion layer per hop and every layer copies the whole
+/// onion, so a reply path of thousands of hops would cost thousands of key
+/// agreements and a quadratic amount of copying.  A real reply path has a
+/// handful of relays, so a longer one is malformed and is dropped.
+pub const MAX_REPLY_PATH: usize = 16;
+/// Largest number of chunks that one request may ask for.
+///
+/// The chunks of a batch travel in a single message, so the number of
+/// messages - and with it the number of delays of the mid latency shaping -
+/// does not grow with the number of chunks.  The batch is bounded, so a
+/// request cannot make the provider build an endless answer.
+pub const MAX_CHUNK_BATCH: usize = 16;
+/// Largest number of bytes that the answer of a batched request may carry.
+///
+/// The bound keeps the answer of a batch inside the budget of the
+/// reassembly buffer of the receiver.
+pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
+
+/// A route blob that a publisher deposited in the directory.
+///
+/// The publisher is remembered so that a route cannot be taken over by
+/// somebody else.
+#[derive(Clone, Debug)]
+pub struct PublishedRoute {
+    /// The public key of the publisher that sealed the blob.
+    pub publisher: [u8; 32],
+    /// The sealed route.
+    pub blob: Vec<u8>,
+}
+
+/// A chunk that is asked for.
+///
+/// Every chunk of a request carries its own proof, so a peer that may read
+/// one chunk does not learn anything about the others.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkRequest {
+    /// Index of the chunk.
+    pub index: u64,
+    /// Proof that the requester knows the secret of the content.
+    pub proof: [u8; 32],
+}
+
+/// A chunk of the content that travels through the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkData {
+    /// Index of the chunk.
+    pub index: u64,
+    /// Chunk payload.
+    pub data: Vec<u8>,
+}
+
+/// Request payloads exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RequestPayload {
+    /// Ask the directory for a published private route.
+    FetchRoute {
+        /// Route identifier.
+        route_id: [u8; 32],
+        /// Ephemeral public key of the requester.
+        ephemeral_pub: [u8; 32],
+    },
+    /// Publish a private route in the directory.
+    PublishRoute {
+        /// Route identifier.
+        route_id: [u8; 32],
+        /// Route blob, sealed to the directory.
+        blob: Vec<u8>,
+    },
+    /// Ask the directory for known nodes (bootstrap of the routing table).
+    NodeList,
+    /// Request an encrypted descriptor.
+    Descriptor {
+        /// Identifier of the descriptor.
+        descriptor_id: [u8; 16],
+    },
+    /// Request one or more chunks.
+    ///
+    /// The first chunk is named by the request itself, the other chunks of
+    /// the batch are listed in `extra`.  A peer of the first protocol
+    /// version does not know the field and answers with the single chunk
+    /// that was asked for.
+    Chunk {
+        /// Index of the chunk.
+        index: u64,
+        /// Proof that the requester knows the secret of the content.
+        ///
+        /// The route of a content is not a secret, so the chunks are only
+        /// served to a peer that can prove that it holds the magnet secret.
+        proof: [u8; 32],
+        /// The other chunks of the batch.
+        #[serde(default)]
+        extra: Vec<ChunkRequest>,
+    },
+    /// Ping used for liveness checks of the *directory* only (never towards a
+    /// private route hop, see the QA scenario "liveness ping leak").
+    DirectoryPing,
+}
+
+/// Response payloads exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ResponsePayload {
+    /// The requested private route.
+    Route {
+        /// Sealed route blob.
+        blob: Vec<u8>,
+    },
+    /// A list of known nodes.
+    Nodes {
+        /// Node descriptions.
+        nodes: Vec<NodeInfo>,
+    },
+    /// An encrypted descriptor blob.
+    Descriptor {
+        /// Ciphertext of the descriptor.
+        blob: Vec<u8>,
+        /// The magnet secret that unlocks the descriptor.
+        ///
+        /// It is delivered inside the encrypted tunnel, the blind index
+        /// never learns it.
+        secret: Option<[u8; 20]>,
+    },
+    /// A chunk of the content.
+    Chunk {
+        /// Index of the chunk.
+        index: u64,
+        /// Chunk payload.
+        data: Vec<u8>,
+    },
+    /// Several chunks of the content.
+    ///
+    /// The answer of a batched request.  A peer of the first protocol
+    /// version never receives this payload: it never asks for a batch.
+    Chunks {
+        /// The chunks of the batch.
+        chunks: Vec<ChunkData>,
+    },
+    /// Acknowledgement.
+    Ok,
+}
+
+/// A message exchanged inside the tunnel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Message {
+    /// A request including the reply path.
+    Request {
+        /// Ephemeral public key of the requester.
+        session_pub: [u8; 32],
+        /// Relays plus the final destination of the reply.
+        reply_path: Vec<NodeInfo>,
+        /// Correlation identifier.
+        request_id: u64,
+        /// The actual payload.
+        payload: RequestPayload,
+        /// The wire format that the sender understands.
+        ///
+        /// A peer of the first protocol version does not know the field
+        /// and answers with the JSON document, so the two generations of
+        /// clients can talk to each other.
+        #[serde(default)]
+        wire_version: u8,
+    },
+    /// A response to a request.
+    Response {
+        /// Correlation identifier.
+        request_id: u64,
+        /// The actual payload.
+        payload: ResponsePayload,
+    },
+    /// An error response.
+    Error {
+        /// Correlation identifier.
+        request_id: u64,
+        /// Human readable reason.
+        message: String,
+    },
+}
+
+/// Handler that answers the requests of a node.
+pub trait RequestHandler: Send + Sync {
+    /// Produce a response for the given payload.
+    fn handle(
+        &self,
+        node: &Node,
+        session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload>;
+}
+
+/// Serve the chunks that a request asks for.
+///
+/// The first chunk is named by the request itself, the other chunks of the
+/// batch are listed in `extra`.  Every chunk of the batch carries its own
+/// proof of the knowledge of the secret, so a proof for one chunk does not
+/// open another one.
+///
+/// A request that asks for a single chunk is answered with the single chunk
+/// payload of the first protocol version, so that a peer of the first
+/// version understands the answer.
+pub fn serve_chunk_batch(
+    secret: &[u8; crate::torrent::SECRET_LEN],
+    info_hash: &[u8; crate::torrent::CONTENT_ID_LEN],
+    chunk_size: u32,
+    data: &[u8],
+    index: u64,
+    proof: &[u8; 32],
+    extra: &[ChunkRequest],
+) -> Result<ResponsePayload> {
+    if extra.len() >= MAX_CHUNK_BATCH {
+        return Err(Error::Protocol(format!(
+            "the request asks for {} chunks, at most {MAX_CHUNK_BATCH} are allowed",
+            extra.len() + 1
+        )));
+    }
+    let mut wanted: Vec<(u64, &[u8; 32])> = Vec::with_capacity(extra.len() + 1);
+    wanted.push((index, proof));
+    for request in extra {
+        wanted.push((request.index, &request.proof));
+    }
+    let mut chunks: Vec<ChunkData> = Vec::with_capacity(wanted.len());
+    let mut bytes = 0usize;
+    for (position, (chunk_index, chunk_proof)) in wanted.iter().enumerate() {
+        // The route of a content is not a secret: the chunks are only
+        // served to a peer that proves that it holds the magnet secret.
+        if !crate::torrent::verify_chunk_proof(secret, info_hash, *chunk_index, chunk_proof) {
+            return Err(Error::Protocol(
+                "the request does not prove the knowledge of the secret".into(),
+            ));
+        }
+        // The index comes from the network: the range of the chunk is
+        // computed with a checked multiplication, an index that does not
+        // address a chunk of the content is refused instead of wrapping
+        // around.
+        let (start, end) = match crate::torrent::chunk_range(*chunk_index, chunk_size, data.len())
+        {
+            Some(range) => range,
+            None if position == 0 => {
+                return Err(Error::NotFound("chunk index out of range".into()))
+            }
+            // A chunk of the batch that does not exist is skipped: the
+            // requester asks for it again.
+            None => continue,
+        };
+        let length = end - start;
+        if position > 0 && bytes + length > MAX_BATCH_BYTES {
+            // The batch is full, the remaining chunks are asked for again.
+            break;
+        }
+        bytes += length;
+        chunks.push(ChunkData {
+            index: *chunk_index,
+            data: data[start..end].to_vec(),
+        });
+    }
+    if extra.is_empty() {
+        // The first protocol version knows a single chunk only.
+        let only = chunks.into_iter().next().ok_or_else(|| {
+            Error::NotFound("the chunk does not exist in the content".into())
+        })?;
+        return Ok(ResponsePayload::Chunk {
+            index: only.index,
+            data: only.data,
+        });
+    }
+    Ok(ResponsePayload::Chunks { chunks })
+}
+
+/// Statistics of a node.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NodeStats {
+    /// Packets sent by this node.
+    pub packets_sent: u64,
+    /// Messages sent by this node.
+    ///
+    /// A message is a request or an answer; it may be split into several
+    /// frames.  The counter is what the throughput of a transfer is
+    /// measured with.
+    pub messages_sent: u64,
+    /// Bytes that this node put on the wire.
+    pub bytes_sent: u64,
+    /// Onion layers that this node created.
+    ///
+    /// Every hop of a route adds one layer, so the number of the layers is
+    /// the number of the copies that the payload of a message costs.
+    pub onion_layers: u64,
+    /// Packets received by this node.
+    pub packets_received: u64,
+    /// Packets that were relayed for other nodes.
+    pub packets_relayed: u64,
+    /// Packets that were delivered to the local application.
+    pub packets_delivered: u64,
+    /// Sizes of the frames this node emitted (used by the padding invariant).
+    ///
+    /// Only the most recent frames are kept: a node that relays a lot of
+    /// traffic would otherwise collect one entry per packet for the whole
+    /// lifetime of the process.
+    pub emitted_frame_sizes: VecDeque<usize>,
+    /// Total number of frames this node emitted.
+    pub emitted_frames: u64,
+    /// Answers that were written in the compact format.
+    pub answers_compact: u64,
+    /// Answers that fell back to the JSON document of the first protocol
+    /// version.
+    pub answers_legacy: u64,
+}
+
+impl NodeStats {
+    /// Remember the size of an emitted frame.
+    fn record_frame(&mut self, size: usize) {
+        self.emitted_frames = self.emitted_frames.saturating_add(1);
+        if self.emitted_frame_sizes.len() >= MAX_EMITTED_FRAME_SIZES {
+            self.emitted_frame_sizes.pop_front();
+        }
+        self.emitted_frame_sizes.push_back(size);
+    }
+}
+
+/// Configuration of a node.
+#[derive(Clone, Debug)]
+pub struct NodeConfig {
+    /// Padding policy of the tunnel.
+    pub padding: PaddingPolicy,
+    /// Latency policy of the tunnel.
+    pub latency: LatencyPolicy,
+    /// Number of safety hops.
+    pub safety_hops: usize,
+    /// Number of private hops the receiver publishes.
+    pub private_hops: usize,
+    /// Timeout for requests.
+    pub request_timeout: Duration,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        NodeConfig {
+            padding: PaddingPolicy::Fixed(DEFAULT_FRAME_SIZE),
+            latency: LatencyPolicy::Immediate,
+            safety_hops: 1,
+            private_hops: 1,
+            request_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The identity of a node.
+#[derive(Clone)]
+pub struct NodeIdentity {
+    /// Key pair of the node.
+    pub keys: KeyPair,
+    /// Node identifier.
+    pub node_id: NodeId,
+    /// Public description of the node.
+    pub info: NodeInfo,
+}
+
+/// A node of the private routing network.
+pub struct Node {
+    /// Identity of the node.
+    pub identity: NodeIdentity,
+    /// The transport.
+    pub net: Arc<dyn Net>,
+    /// Configuration.
+    pub config: NodeConfig,
+    /// Known nodes.
+    routing: Mutex<Vec<NodeInfo>>,
+    /// The directory node (if this node knows one).
+    directory: Mutex<Option<NodeInfo>>,
+    /// Published routes of this node.
+    private_route: Mutex<Option<PrivateRoute>>,
+    /// Pending requests.
+    pending: Mutex<HashMap<u64, Sender<Message>>>,
+    /// Session keys of outgoing requests.
+    sessions: Mutex<HashMap<u64, [u8; 32]>>,
+    /// Directory role: published route blobs.
+    pub directory_routes: Mutex<HashMap<[u8; 32], PublishedRoute>>,
+    /// Directory role: known nodes.
+    ///
+    /// The registry is private: it is filled through
+    /// [`Node::register_node`], which keeps it inside its bounds.
+    directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
+    /// Application handler.
+    handler: Mutex<Option<Arc<dyn RequestHandler>>>,
+    /// Random source.
+    rng: Mutex<SeededRng>,
+    /// Multiplexer state.
+    mux: Mutex<Mux>,
+    /// Statistics.
+    stats: Mutex<NodeStats>,
+    /// Stop flag of the background loop.
+    stop: AtomicBool,
+    /// Next request id.
+    next_request: Mutex<u64>,
+    /// Optional callback that drives the network while a request is pending.
+    ///
+    /// On a platform with threads a background worker polls the network; the
+    /// browser build (`wasm32-unknown-unknown`) has no threads, there the
+    /// caller installs a pump that polls the sibling nodes instead.
+    pump: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Node {
+    /// Create a node.
+    pub fn new(net: Arc<dyn Net>, addr: NodeAddr, config: NodeConfig, seed: [u8; 32]) -> Result<Self> {
+        let keys = KeyPair::generate()?;
+        let node_id = NodeId::from_public_key(&keys.public());
+        let info = NodeInfo {
+            node_id,
+            public_key: keys.public(),
+            addr,
+        };
+        Ok(Node {
+            identity: NodeIdentity { keys, node_id, info },
+            net,
+            config,
+            routing: Mutex::new(Vec::new()),
+            directory: Mutex::new(None),
+            private_route: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            directory_routes: Mutex::new(HashMap::new()),
+            directory_nodes: Mutex::new(HashMap::new()),
+            handler: Mutex::new(None),
+            rng: Mutex::new(SeededRng::from_seed(seed)),
+            mux: Mutex::new(Mux::new()),
+            stats: Mutex::new(NodeStats::default()),
+            stop: AtomicBool::new(false),
+            next_request: Mutex::new(1),
+            pump: Mutex::new(None),
+        })
+    }
+
+    /// Install a callback that is invoked while a request is pending.
+    ///
+    /// The callback has to make progress on the network (for example by
+    /// polling the sibling nodes), otherwise the request would time out.
+    pub fn set_pump(&self, pump: Arc<dyn Fn() + Send + Sync>) {
+        *self.pump.lock().expect("pump poisoned") = Some(pump);
+    }
+
+    /// Install the application handler.
+    pub fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
+        *self.handler.lock().expect("handler poisoned") = Some(handler);
+    }
+
+    /// Set the directory node.
+    pub fn set_directory(&self, directory: NodeInfo) {
+        self.add_node(directory.clone());
+        *self.directory.lock().expect("directory poisoned") = Some(directory);
+    }
+
+    /// The directory node, if known.
+    pub fn directory(&self) -> Option<NodeInfo> {
+        self.directory.lock().expect("directory poisoned").clone()
+    }
+
+    /// Remember a node in the routing table.
+    pub fn add_node(&self, info: NodeInfo) {
+        let mut routing = self.routing.lock().expect("routing poisoned");
+        if routing.iter().any(|entry| entry.node_id == info.node_id) {
+            return;
+        }
+        // The table is bounded: a directory that answers with a huge node
+        // list must not be able to exhaust the memory of the client.
+        if routing.len() >= MAX_ROUTING_TABLE {
+            return;
+        }
+        routing.push(info);
+    }
+
+    /// Known nodes.
+    pub fn routing_table(&self) -> Vec<NodeInfo> {
+        self.routing.lock().expect("routing poisoned").clone()
+    }
+
+    /// Remember a node in the registry of the directory.
+    ///
+    /// The registry is bounded: a directory that is asked to remember an
+    /// unbounded number of nodes would empty the memory of the process, and
+    /// the answer of a node list would grow with it.  The method reports
+    /// whether the node was remembered.
+    pub fn register_node(&self, info: NodeInfo) -> bool {
+        let mut table = self.directory_nodes.lock().expect("nodes poisoned");
+        if table.len() >= MAX_DIRECTORY_NODES && !table.contains_key(&info.node_id) {
+            return false;
+        }
+        table.insert(info.node_id, info);
+        true
+    }
+
+    /// Number of nodes in the registry of the directory.
+    pub fn directory_node_count(&self) -> usize {
+        self.directory_nodes.lock().expect("nodes poisoned").len()
+    }
+
+    /// Statistics of this node.
+    pub fn stats(&self) -> NodeStats {
+        self.stats.lock().expect("stats poisoned").clone()
+    }
+
+    /// Our published private route.
+    pub fn private_route(&self) -> Option<PrivateRoute> {
+        self.private_route.lock().expect("route poisoned").clone()
+    }
+
+    fn pad_size(&self) -> Option<usize> {
+        match self.config.padding {
+            PaddingPolicy::None => None,
+            PaddingPolicy::Fixed(size) => Some(size),
+        }
+    }
+
+    fn allocate_request_id(&self) -> u64 {
+        let mut counter = self.next_request.lock().expect("counter poisoned");
+        let id = *counter;
+        *counter = counter.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Pick `count` random hops from the routing table.
+    fn random_hops(&self, count: usize, exclude: &[NodeId]) -> Vec<RouteHop> {
+        let routing = self.routing.lock().expect("routing poisoned").clone();
+        let mut candidates: Vec<NodeInfo> = routing
+            .into_iter()
+            .filter(|info| info.node_id != self.identity.node_id)
+            .filter(|info| !exclude.contains(&info.node_id))
+            .collect();
+        let mut rng = self.rng.lock().expect("rng poisoned");
+        rng.shuffle(&mut candidates);
+        candidates
+            .into_iter()
+            .take(count)
+            .map(|info| RouteHop::from(&info))
+            .collect()
+    }
+
+    /// Build a reply path: `count` random relays ending in this node.
+    ///
+    /// The relays of the reply path must not be part of the forward path:
+    /// a node that sees both directions would learn the address of the
+    /// sender *and* the address of the receiver.  The directory is a well
+    /// known server and never a relay, it would connect the two ends of a
+    /// transfer.
+    pub fn build_reply_path(&self, count: usize, exclude: &[NodeId]) -> Vec<NodeInfo> {
+        let mut excluded = exclude.to_vec();
+        if let Some(directory) = self.directory() {
+            excluded.push(directory.node_id);
+        }
+        let mut path: Vec<NodeInfo> = self
+            .random_hops(count, &excluded)
+            .into_iter()
+            .map(|hop| NodeInfo {
+                node_id: hop.node_id,
+                public_key: hop.public_key,
+                addr: hop.addr,
+            })
+            .collect();
+        path.push(self.identity.info.clone());
+        path
+    }
+
+    /// Publish a private route for this node in the directory.
+    pub fn publish_private_route(&self, hops: usize) -> Result<PrivateRoute> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        // The directory is a well known server, it is never used as an
+        // anonymous relay of a private route.
+        let excluded = match self.directory() {
+            Some(info) => vec![info.node_id],
+            None => Vec::new(),
+        };
+        let selected = self.random_hops(hops, &excluded);
+        let mut route_id = [0u8; 32];
+        fill_random(&mut route_id)?;
+        let exit = RouteHop {
+            node_id: self.identity.node_id,
+            public_key: self.identity.keys.public(),
+            addr: self.identity.info.addr.clone(),
+        };
+        let route = PrivateRoute {
+            hops: selected.clone(),
+            exit,
+            route_id,
+        };
+        // The blob is sealed to the directory, the directory can hand it out
+        // but cannot read the route itself.  The public key of the publisher
+        // is part of the blob so that the directory can derive the very same
+        // shared secret.
+        let shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
+        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let aead = Aead::new(key);
+        let plaintext = serde_json::to_vec(&route)?;
+        let sealed = aead.seal(&plaintext, b"route")?;
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&self.identity.keys.public());
+        blob.extend_from_slice(&sealed);
+
+        let request = RequestPayload::PublishRoute {
+            route_id,
+            blob: blob.clone(),
+        };
+        let hops = self.hops_to_node(&directory);
+        // The route is only published when the directory confirms it.  A
+        // directory that refuses the route (the registry is full, the blob
+        // is malformed, the route id belongs to somebody else) answers with
+        // an error, and the publisher has to know about it: otherwise it
+        // would hand out a route that nobody can fetch.
+        match self.request(&hops, request, self.config.request_timeout)? {
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            } => {}
+            Message::Error { message, .. } => {
+                return Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            _ => return Err(Error::Protocol("unexpected directory response".into())),
+        }
+        *self.private_route.lock().expect("route poisoned") = Some(route.clone());
+        Ok(route)
+    }
+
+    /// Fetch a published private route from the directory.
+    pub fn fetch_private_route(&self, route_id: [u8; 32]) -> Result<PrivateRoute> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        // The ephemeral key pair lets the directory re-seal the route blob
+        // exclusively for this requester.
+        let mut ephemeral_secret = [0u8; 32];
+        fill_random(&mut ephemeral_secret)?;
+        let ephemeral = KeyPair::from_secret(ephemeral_secret);
+        let request = RequestPayload::FetchRoute {
+            route_id,
+            ephemeral_pub: ephemeral.public(),
+        };
+        let hops = self.hops_to_node(&directory);
+        let response = self.request(&hops, request, self.config.request_timeout)?;
+        let blob = match response {
+            Message::Response {
+                payload: ResponsePayload::Route { blob },
+                ..
+            } => blob,
+            Message::Error { message, .. } => {
+                return Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            _ => return Err(Error::Protocol("unexpected directory response".into())),
+        };
+        // The directory re-sealed the blob to our ephemeral key.
+        let shared = ephemeral.diffie_hellman(&directory.public_key)?;
+        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let aead = Aead::new(key);
+        let plaintext = aead.open(&blob, b"route")?;
+        let route: PrivateRoute = serde_json::from_slice(&plaintext)?;
+        // The receiver chooses the relays and may accidentally pick the
+        // sender.  Such a hop is removed when the compiled route is built,
+        // the sender must never relay its own traffic.
+        if route.exit.node_id == self.identity.node_id {
+            return Err(Error::Protocol(
+                "the published private route points at the requester".into(),
+            ));
+        }
+        Ok(PrivateRoute { route_id, ..route })
+    }
+
+    /// Ask the directory for a list of known nodes.
+    pub fn refresh_routing_table(&self) -> Result<usize> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let hops = self.hops_to_node(&directory);
+        let response = self.request(
+            &hops,
+            RequestPayload::NodeList,
+            self.config.request_timeout,
+        )?;
+        let nodes = match response {
+            Message::Response {
+                payload: ResponsePayload::Nodes { nodes },
+                ..
+            } => nodes,
+            _ => return Err(Error::Protocol("unexpected node list response".into())),
+        };
+        let count = nodes.len();
+        for node in nodes {
+            self.add_node(node);
+        }
+        Ok(count)
+    }
+
+    fn hops_to_node(&self, info: &NodeInfo) -> Vec<RouteHop> {
+        vec![RouteHop::from(info)]
+    }
+
+    /// Build a compiled route towards a receiver.
+    ///
+    /// The safety route is chosen locally, the private route is the one the
+    /// receiver published.  Neither half knows the complete path.
+    pub fn build_compiled_route(&self, private_route: &PrivateRoute) -> CompiledRoute {
+        // The two halves of the compiled route are disjoint: a node of the
+        // private route must never learn the address of the sender.
+        let mut excluded = vec![self.identity.node_id, private_route.exit.node_id];
+        excluded.extend(private_route.hops.iter().map(|hop| hop.node_id));
+        // The directory is a well known server, it must never relay
+        // traffic: it knows the index and would learn the sender as well
+        // as the receiver of every transfer that passes through it.
+        if let Some(directory) = self.directory() {
+            excluded.push(directory.node_id);
+        }
+        let safety_hops = self.random_hops(self.config.safety_hops, &excluded);
+        self.build_compiled_route_with_safety(private_route, safety_hops)
+    }
+
+    /// Build a compiled route with an explicitly chosen safety route.
+    ///
+    /// The sender uses this variant to retry a request over a *different*
+    /// safety route when a relay of the previous attempt did not answer.
+    pub fn build_compiled_route_with_safety(
+        &self,
+        private_route: &PrivateRoute,
+        safety_hops: Vec<RouteHop>,
+    ) -> CompiledRoute {
+        // A safety hop must not be the receiver and must not be a relay of
+        // the private route.
+        let safety_hops: Vec<RouteHop> = safety_hops
+            .into_iter()
+            .filter(|hop| hop.node_id != private_route.exit.node_id)
+            .filter(|hop| {
+                !private_route
+                    .hops
+                    .iter()
+                    .any(|private| private.node_id == hop.node_id)
+            })
+            .filter(|hop| hop.node_id != self.identity.node_id)
+            // The directory is a well known server and never a relay.
+            .filter(|hop| self.directory().map(|info| info.node_id) != Some(hop.node_id))
+            .collect();
+        // A published private route may contain this node (the publisher
+        // picked it as a relay).  Using ourselves as a relay would expose the
+        // sender, so such hops are dropped.
+        let private_hops: Vec<RouteHop> = private_route
+            .hops
+            .iter()
+            .filter(|hop| hop.node_id != self.identity.node_id)
+            .cloned()
+            .collect();
+        let mut private = private_route.clone();
+        private.hops = private_hops;
+        CompiledRoute {
+            safety: SafetyRoute {
+                hops: safety_hops,
+            },
+            private,
+        }
+    }
+
+    /// Send a request and wait for the response.
+    pub fn request(
+        &self,
+        hops: &[RouteHop],
+        payload: RequestPayload,
+        timeout: Duration,
+    ) -> Result<Message> {
+        self.request_version(hops, payload, timeout, wire::WIRE_VERSION)
+    }
+
+    /// Send a request with a given wire version and wait for the response.
+    ///
+    /// The wire version decides the format of the answer: a peer that
+    /// announces the compact format gets the compact answer, a peer of the
+    /// first protocol version gets the JSON document that it understands.
+    fn request_version(
+        &self,
+        hops: &[RouteHop],
+        payload: RequestPayload,
+        timeout: Duration,
+        wire_version: u8,
+    ) -> Result<Message> {
+        if hops.is_empty() {
+            return Err(Error::InvalidArgument("a request needs at least one hop".into()));
+        }
+        let request_id = self.allocate_request_id();
+        let ephemeral = KeyPair::generate()?;
+        let destination_public = hops.last().expect("non empty").public_key;
+        let shared = ephemeral.diffie_hellman(&destination_public)?;
+        let session_key = derive_key(&shared, b"blackbox-session-v1");
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .insert(request_id, session_key);
+
+        let (tx, rx) = channel();
+        self.pending
+            .lock()
+            .expect("pending poisoned")
+            .insert(request_id, tx);
+        // The reply path is chosen blindly, a relay may be hostile or dead.
+        // Every attempt therefore uses a fresh reply path.
+        let attempts = 3u32;
+        let slice = timeout / attempts;
+        let mut last_error = Error::NotFound("the request timed out".into());
+        for attempt in 0..attempts {
+            // A relay of the forward path must never be used for the reply
+            // path, it would learn both endpoints of the connection.  The
+            // directory is left out as well, `build_reply_path` knows that
+            // it is never a relay.
+            let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
+            let reply_path = self.build_reply_path(self.config.private_hops, &forward);
+            let envelope = Message::Request {
+                session_pub: ephemeral.public(),
+                reply_path,
+                request_id,
+                payload: payload.clone(),
+                wire_version,
+            };
+            if let Err(error) = self.send_message(hops, &envelope) {
+                last_error = error;
+                continue;
+            }
+            match self.wait_for_response(&rx, slice) {
+                Ok(message) => {
+                    self.pending
+                        .lock()
+                        .expect("pending poisoned")
+                        .remove(&request_id);
+                    self.sessions
+                        .lock()
+                        .expect("sessions poisoned")
+                        .remove(&request_id);
+                    return Ok(message);
+                }
+                Err(error) => {
+                    last_error = error;
+                    let _ = attempt;
+                }
+            }
+        }
+        self.pending
+            .lock()
+            .expect("pending poisoned")
+            .remove(&request_id);
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .remove(&request_id);
+        Err(last_error)
+    }
+
+    fn wait_for_response(
+        &self,
+        rx: &Receiver<Message>,
+        timeout: Duration,
+    ) -> Result<Message> {
+        // The browser build (`wasm32-unknown-unknown`) has neither a clock nor
+        // a timed wait: `Instant::now` and `recv_timeout` panic there.  The
+        // number of polling rounds replaces the deadline instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(message) => return Ok(message),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Error::NotFound("the request channel was closed".into()))
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        self.pump_once();
+                        if std::time::Instant::now() >= deadline {
+                            return Err(Error::NotFound("the request timed out".into()));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let rounds = timeout.as_millis().max(1) as u64 + 1;
+            for _ in 0..rounds {
+                match rx.try_recv() {
+                    Ok(message) => return Ok(message),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err(Error::NotFound("the request channel was closed".into()))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.pump_once(),
+                }
+            }
+            Err(Error::NotFound("the request timed out".into()))
+        }
+    }
+
+    /// Let the overlay make progress while a request is pending.
+    fn pump_once(&self) {
+        let pump = self.pump.lock().expect("pump poisoned").clone();
+        if let Some(pump) = pump {
+            pump();
+        }
+    }
+
+    fn send_message(&self, hops: &[RouteHop], message: &Message) -> Result<()> {
+        let payload = serde_json::to_vec(message)?;
+        let frame = Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload,
+        };
+        // A message that does not fit into a single frame is split into
+        // fragments, every fragment is padded like every other frame.
+        let frames = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.encode_frames(frame.channel, frame.kind, &frame.payload, self.pad_size())?
+        };
+        // The latency policy delays the emission of the packet.
+        let delay = crate::transport::latency_delay(
+            &self.config.latency,
+            &mut self.rng.lock().expect("rng poisoned"),
+        );
+        if delay > 0 {
+            crate::net::sleep(Duration::from_millis(delay));
+        }
+        {
+            // The counter of the messages counts the messages, not the
+            // frames: a message that is split into fragments is still one
+            // message.
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.messages_sent += 1;
+        }
+        for padded in frames {
+            let onion = wrap_onion(hops, &padded)?;
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_sent += 1;
+                stats.bytes_sent += onion.len() as u64;
+                stats.onion_layers += hops.len() as u64;
+                stats.record_frame(padded.len());
+            }
+            self.net.send(&hops[0].addr, &onion);
+        }
+        Ok(())
+    }
+
+    /// Process one inbound packet.  Returns `true` when a packet was handled.
+    pub fn poll_once(&self) -> bool {
+        let packet = self.net.poll(Duration::from_millis(1));
+        match packet {
+            Some((from, data)) => {
+                {
+                    let mut stats = self.stats.lock().expect("stats poisoned");
+                    stats.packets_received += 1;
+                }
+                let _ = self.handle_packet(&from, &data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run the node event loop until [`Node::stop`] is called.
+    pub fn run(&self) {
+        while !self.stop.load(Ordering::Relaxed) {
+            self.poll_once();
+        }
+    }
+
+    /// Stop the event loop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn handle_packet(&self, from: &NodeAddr, data: &[u8]) -> Result<()> {
+        let (next_addr, inner, is_final) =
+            match unwrap_onion(&self.identity.keys.secret_bytes(), self.identity.node_id, data) {
+                Ok((addr, payload)) => {
+                    // A layer that still contains another onion means that we
+                    // are a relay.
+                    let is_final = payload.len() < 4 || &payload[0..4] != crate::transport::ONION_MAGIC;
+                    (addr, payload, is_final)
+                }
+                Err(_) => return Ok(()),
+            };
+        if !is_final {
+            // Relay: forward the inner layer unchanged to the next hop.
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_relayed += 1;
+                // The forwarded packet is traffic of this node as well: the
+                // measurement of the traffic of a transfer has to count it.
+                stats.bytes_sent += inner.len() as u64;
+            }
+            self.net.send(&next_addr, &inner);
+            return Ok(());
+        }
+        // We are the destination: the payload is a frame.
+        let (frame, _consumed) = crate::transport::decode_frame(&inner)?;
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.packets_delivered += 1;
+        }
+        let _ = from;
+        self.handle_frame(&frame)
+    }
+
+    fn handle_frame(&self, frame: &Frame) -> Result<()> {
+        // Fragments are reassembled before the message is parsed.
+        let payload = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.accept(frame)?
+        };
+        let payload = match payload {
+            Some(payload) => payload,
+            // The message is not complete yet, more fragments will follow.
+            None => return Ok(()),
+        };
+        if payload.len() > RESPONSE_HEADER_LEN && payload[0] == RESPONSE_TAG {
+            // Responses are prefixed with the cleartext request id so that the
+            // node can find the session key without decrypting first.
+            let mut id_bytes = [0u8; 8];
+            id_bytes.copy_from_slice(&payload[1..9]);
+            let request_id = u64::from_be_bytes(id_bytes);
+            let session = self
+                .sessions
+                .lock()
+                .expect("sessions poisoned")
+                .get(&request_id)
+                .copied();
+            if let Some(session_key) = session {
+                let aead = Aead::new(session_key);
+                let plaintext = aead.open(&payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes())?;
+                // The answer is either a compact document or the JSON
+                // document of the first protocol version.  The first byte
+                // decides which one it is.
+                let message = wire::decode(&plaintext, request_id)?;
+                let sender = self
+                    .pending
+                    .lock()
+                    .expect("pending poisoned")
+                    .remove(&request_id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(message);
+                    return Ok(());
+                }
+            }
+            // The response belongs to a request that was answered or that
+            // timed out long ago, it is dropped silently.
+            return Ok(());
+        }
+        let message: Message = serde_json::from_slice(&payload)?;
+        match message {
+            Message::Request {
+                session_pub,
+                reply_path,
+                request_id,
+                payload,
+                wire_version,
+            } => {
+                // The reply path is part of the message and therefore chosen
+                // by the peer on the other side.  It is checked before any
+                // work is done: the answer would have to be wrapped into one
+                // onion layer per hop, so an unbounded path is a way to
+                // burn the cpu of this node.  A request with such a path is
+                // malformed and is dropped without an answer.
+                if reply_path.len() > MAX_REPLY_PATH {
+                    return Err(Error::Protocol(format!(
+                        "the reply path has {} hops, at most {} are allowed",
+                        reply_path.len(),
+                        MAX_REPLY_PATH
+                    )));
+                }
+                // A peer that announces the compact format gets a compact
+                // answer, a peer of the first protocol version gets the
+                // JSON document it understands.
+                let compact = wire_version >= wire::WIRE_VERSION;
+                let shared = self.identity.keys.diffie_hellman(&session_pub)?;
+                let session_key = derive_key(&shared, b"blackbox-session-v1");
+                let response = self.handle_request(&session_key, payload);
+                let reply = match response {
+                    Ok(payload) => Message::Response {
+                        request_id,
+                        payload,
+                    },
+                    Err(error) => Message::Error {
+                        request_id,
+                        message: error.to_string(),
+                    },
+                };
+                self.send_response(&reply_path, &reply, &session_key, request_id, compact)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn handle_request(&self, session_key: &[u8; 32], payload: RequestPayload) -> Result<ResponsePayload> {
+        match &payload {
+            RequestPayload::PublishRoute { route_id, blob } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                if blob.len() < 32 + crate::crypto::TAG_LEN {
+                    return Err(Error::Protocol("the published route is truncated".into()));
+                }
+                if blob.len() > MAX_ROUTE_BLOB {
+                    return Err(Error::Protocol("the published route is too large".into()));
+                }
+                // The blob opens only with the shared secret of the publisher
+                // and the directory, so the directory learns that the sender
+                // of the blob holds the private key of the public key it
+                // carries.  A blob that does not open is not published.
+                let mut publisher = [0u8; 32];
+                publisher.copy_from_slice(&blob[0..32]);
+                let shared = self.identity.keys.diffie_hellman(&publisher)?;
+                let key = derive_key(&shared, b"blackbox-directory-v1");
+                let aead = Aead::new(key);
+                aead.open(&blob[32..], b"route")?;
+                let mut routes = self.directory_routes.lock().expect("routes poisoned");
+                // A route belongs to the publisher that sealed it.  Another
+                // publisher cannot take a route over: otherwise anybody who
+                // knows the route id could replace the route of a content
+                // with a route of their own and learn who downloads it.
+                let owned_by_another = routes
+                    .get(route_id)
+                    .map(|existing| existing.publisher != publisher)
+                    .unwrap_or(false);
+                if owned_by_another {
+                    return Err(Error::InvalidArgument(
+                        "the route id belongs to another publisher".into(),
+                    ));
+                }
+                // One pass over the registry: the bytes it keeps, the routes
+                // of this publisher and the blob that a new route replaces.
+                let mut stored = 0usize;
+                let mut published = 0usize;
+                let mut replaced = 0usize;
+                let mut known = false;
+                for (id, route) in routes.iter() {
+                    stored += route.blob.len();
+                    if route.publisher == publisher {
+                        published += 1;
+                    }
+                    if id == route_id {
+                        known = true;
+                        replaced = route.blob.len();
+                    }
+                }
+                if !known {
+                    // A new route has to fit into the registry.  The registry
+                    // is bounded three times: by the number of routes, by
+                    // the number of routes of a single publisher and by the
+                    // number of bytes.  Otherwise one publisher could fill
+                    // the directory and lock everybody else out.
+                    if published >= MAX_ROUTES_PER_PUBLISHER {
+                        return Err(Error::Protocol(
+                            "the publisher published too many routes".into(),
+                        ));
+                    }
+                    if routes.len() >= MAX_DIRECTORY_ROUTES {
+                        return Err(Error::Protocol(
+                            "the directory holds too many published routes".into(),
+                        ));
+                    }
+                }
+                // The memory of the directory is bounded by the bytes and
+                // not only by the number of routes.  A route that replaces
+                // another one frees the bytes of the old blob.
+                if stored - replaced + blob.len() > MAX_DIRECTORY_ROUTE_BYTES {
+                    return Err(Error::Protocol(
+                        "the directory holds too many route bytes".into(),
+                    ));
+                }
+                routes.insert(
+                    *route_id,
+                    PublishedRoute {
+                        publisher,
+                        blob: blob.clone(),
+                    },
+                );
+                Ok(ResponsePayload::Ok)
+            }
+            RequestPayload::FetchRoute {
+                route_id,
+                ephemeral_pub,
+            } => {
+                let blob = {
+                    let routes = self.directory_routes.lock().expect("routes poisoned");
+                    routes
+                        .get(route_id)
+                        .map(|route| route.blob.clone())
+                        .ok_or_else(|| Error::NotFound("unknown route id".into()))?
+                };
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                if blob.len() < 32 {
+                    return Err(Error::Protocol("the published route is truncated".into()));
+                }
+                // The blob was sealed to the directory with the shared secret
+                // of the publisher, afterwards it is re-sealed to the
+                // requester.
+                let mut publisher = [0u8; 32];
+                publisher.copy_from_slice(&blob[0..32]);
+                let shared = self.identity.keys.diffie_hellman(&publisher)?;
+                let key = derive_key(&shared, b"blackbox-directory-v1");
+                let aead = Aead::new(key);
+                let plaintext = aead.open(&blob[32..], b"route")?;
+
+                let requester_shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
+                let requester_key = derive_key(&requester_shared, b"blackbox-directory-v1");
+                let requester_aead = Aead::new(requester_key);
+                let sealed = requester_aead.seal(&plaintext, b"route")?;
+                Ok(ResponsePayload::Route { blob: sealed })
+            }
+            RequestPayload::NodeList => {
+                let nodes = {
+                    let table = self.directory_nodes.lock().expect("nodes poisoned");
+                    // The answer is bounded by the size of the routing table
+                    // of the client: a directory that answers with a huge
+                    // node list must not be able to exhaust the memory of
+                    // the client.
+                    table
+                        .values()
+                        .take(MAX_ROUTING_TABLE)
+                        .cloned()
+                        .collect::<Vec<NodeInfo>>()
+                };
+                Ok(ResponsePayload::Nodes { nodes })
+            }
+            RequestPayload::DirectoryPing => Ok(ResponsePayload::Ok),
+            other => {
+                let handler = self.handler.lock().expect("handler poisoned").clone();
+                match handler {
+                    Some(handler) => handler.handle(self, session_key, other),
+                    None => Err(Error::Unsupported("no handler installed".into())),
+                }
+            }
+        }
+    }
+
+    fn send_response(
+        &self,
+        reply_path: &[NodeInfo],
+        message: &Message,
+        session_key: &[u8; 32],
+        request_id: u64,
+        compact: bool,
+    ) -> Result<()> {
+        if reply_path.is_empty() {
+            return Err(Error::Protocol("reply path is empty".into()));
+        }
+        // The reply path was already checked when the request arrived, the
+        // check is repeated here so that no caller can build an unbounded
+        // onion.
+        if reply_path.len() > MAX_REPLY_PATH {
+            return Err(Error::Protocol(format!(
+                "the reply path has {} hops, at most {} are allowed",
+                reply_path.len(),
+                MAX_REPLY_PATH
+            )));
+        }
+        // The compact format carries the bulk data as raw bytes, the JSON
+        // document is the fallback for a peer of the first protocol
+        // version.  A message that the compact format does not know falls
+        // back to the JSON document as well: the peer detects the format by
+        // the first byte of the answer.
+        let (plaintext, legacy) = if compact {
+            match wire::encode(message) {
+                Ok(plaintext) => (plaintext, false),
+                // A message that the compact format does not know falls
+                // back to the JSON document: the peer detects the format by
+                // the first byte of the answer.
+                Err(_) => (serde_json::to_vec(message)?, true),
+            }
+        } else {
+            (serde_json::to_vec(message)?, true)
+        };
+        {
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            if legacy {
+                stats.answers_legacy += 1;
+            } else {
+                stats.answers_compact += 1;
+            }
+        }
+        let aead = Aead::new(*session_key);
+        let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
+        let mut payload = Vec::with_capacity(RESPONSE_HEADER_LEN + sealed.len());
+        payload.push(RESPONSE_TAG);
+        payload.extend_from_slice(&request_id.to_be_bytes());
+        payload.extend_from_slice(&sealed);
+        let frames = {
+            let mut mux = self.mux.lock().expect("mux poisoned");
+            mux.encode_frames(
+                CONTROL_CHANNEL,
+                FrameKind::Control,
+                &payload,
+                self.pad_size(),
+            )?
+        };
+        let hops: Vec<RouteHop> = reply_path
+            .iter()
+            .map(|info| RouteHop {
+                node_id: info.node_id,
+                public_key: info.public_key,
+                addr: info.addr.clone(),
+            })
+            .collect();
+        {
+            // The counter of the messages counts the messages, not the
+            // frames: a message that is split into fragments is still one
+            // message.
+            let mut stats = self.stats.lock().expect("stats poisoned");
+            stats.messages_sent += 1;
+        }
+        for padded in frames {
+            let onion = wrap_onion(&hops, &padded)?;
+            {
+                let mut stats = self.stats.lock().expect("stats poisoned");
+                stats.packets_sent += 1;
+                stats.bytes_sent += onion.len() as u64;
+                stats.onion_layers += hops.len() as u64;
+                stats.record_frame(padded.len());
+            }
+            self.net.send(&hops[0].addr, &onion);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::SimNetwork;
+
+    fn build_node(network: &SimNetwork, seed: u8) -> Arc<Node> {
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let mut node_seed = [0u8; 32];
+        node_seed[0] = seed;
+        Arc::new(
+            Node::new(
+                Arc::new(handle) as Arc<dyn Net>,
+                addr,
+                NodeConfig {
+                    padding: PaddingPolicy::None,
+                    latency: LatencyPolicy::Immediate,
+                    safety_hops: 0,
+                    private_hops: 1,
+                    request_timeout: Duration::from_secs(2),
+                },
+                node_seed,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Seal a route for the directory the way a publisher does.
+    fn seal_route(directory: &Node, publisher: &Node, route: &PrivateRoute) -> Vec<u8> {
+        seal_route_with_keys(directory, &publisher.identity.keys, route)
+    }
+
+    /// Seal a route with a bare key pair, so that a test can play the part of
+    /// many publishers without building a node for every one of them.
+    fn seal_route_with_keys(
+        directory: &Node,
+        publisher: &KeyPair,
+        route: &PrivateRoute,
+    ) -> Vec<u8> {
+        let shared = publisher
+            .diffie_hellman(&directory.identity.keys.public())
+            .unwrap();
+        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let aead = Aead::new(key);
+        let sealed = aead
+            .seal(&serde_json::to_vec(route).unwrap(), b"route")
+            .unwrap();
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&publisher.public());
+        blob.extend_from_slice(&sealed);
+        blob
+    }
+
+    /// A publisher that is not a node: only the key pair matters for the
+    /// directory, the blob is sealed to it.
+    fn publisher_key(seed: u8) -> KeyPair {
+        KeyPair::from_secret([seed.max(1); 32])
+    }
+
+    fn route_of(publisher: &KeyPair, route_id: [u8; 32]) -> PrivateRoute {
+        PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: NodeId::from_public_key(&publisher.public()),
+                public_key: publisher.public(),
+                addr: NodeAddr::new("127.0.0.1", 1),
+            },
+            route_id,
+        }
+    }
+
+    /// A route with many hops: the sealed blob is big, but the route is a
+    /// perfectly valid one.
+    fn large_route_blob(
+        directory: &Node,
+        publisher: &KeyPair,
+        route_id: [u8; 32],
+        hops: usize,
+    ) -> Vec<u8> {
+        let mut route = route_of(publisher, route_id);
+        route.hops = (0..hops)
+            .map(|index| {
+                let mut public = [0u8; 32];
+                public[0] = index as u8;
+                public[1] = (index >> 8) as u8;
+                RouteHop {
+                    node_id: NodeId::from_public_key(&public),
+                    public_key: public,
+                    addr: NodeAddr::new("127.0.0.1", (2000 + (index % 1000)) as u16),
+                }
+            })
+            .collect();
+        seal_route_with_keys(directory, publisher, &route)
+    }
+
+    fn sample_route(publisher: &Node, route_id: [u8; 32]) -> PrivateRoute {
+        PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: publisher.identity.node_id,
+                public_key: publisher.identity.keys.public(),
+                addr: publisher.identity.info.addr.clone(),
+            },
+            route_id,
+        }
+    }
+
+    #[test]
+    fn a_route_belongs_to_the_publisher_that_sealed_it() {
+        let network = SimNetwork::new([5u8; 32]);
+        let directory = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        let impostor = build_node(&network, 3);
+        // The directory needs to know itself to re-seal a route.
+        directory.set_directory(directory.identity.info.clone());
+
+        let route_id = [9u8; 32];
+        let route = sample_route(&publisher, route_id);
+        let blob = seal_route(&directory, &publisher, &route);
+        // The publisher deposits its route.
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: blob.clone(),
+        };
+        directory
+            .handle_request(&[0u8; 32], payload)
+            .expect("the publisher may publish its route");
+        assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+
+        // An impostor that knows the route id cannot take the route over.
+        let stolen = sample_route(&impostor, route_id);
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: seal_route(&directory, &impostor, &stolen),
+        };
+        assert!(directory.handle_request(&[0u8; 32], payload).is_err());
+        {
+            // The lock of the table must not be held while the directory
+            // handles a request, it is not a reentrant lock.
+            let routes = directory.directory_routes.lock().unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(
+                routes.get(&route_id).unwrap().publisher,
+                publisher.identity.keys.public()
+            );
+            assert_eq!(routes.get(&route_id).unwrap().blob, blob);
+        }
+
+        // A blob that does not open is not published at all.
+        let fresh = [11u8; 32];
+        let payload = RequestPayload::PublishRoute {
+            route_id: fresh,
+            blob: vec![0u8; 64],
+        };
+        assert!(directory.handle_request(&[0u8; 32], payload).is_err());
+        assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_directory_is_never_a_relay() {
+        // The directory knows the index.  If it also relays a transfer it
+        // learns the sender and the receiver of every transfer that passes
+        // through it, so it must never be picked as a hop.
+        let network = SimNetwork::new([7u8; 32]);
+        let directory = build_node(&network, 1);
+        let client = build_node(&network, 2);
+        let provider = build_node(&network, 3);
+        client.set_directory(directory.identity.info.clone());
+        provider.set_directory(directory.identity.info.clone());
+        // Everybody knows everybody.
+        for node in [&directory, &client, &provider] {
+            for other in [&directory, &client, &provider] {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+
+        let route = PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop {
+                node_id: provider.identity.node_id,
+                public_key: provider.identity.keys.public(),
+                addr: provider.identity.info.addr.clone(),
+            },
+            route_id: [3u8; 32],
+        };
+        let compiled = client.build_compiled_route(&route);
+        assert!(compiled
+            .safety
+            .hops
+            .iter()
+            .all(|hop| hop.node_id != directory.identity.node_id));
+
+        // The reply path must not use the directory either.
+        let forward: Vec<NodeId> = compiled
+            .hops()
+            .iter()
+            .map(|hop| hop.node_id)
+            .collect();
+        let reply = client.build_reply_path(1, &forward);
+        assert!(reply
+            .iter()
+            .all(|node| node.node_id != directory.identity.node_id));
+    }
+
+    #[test]
+    fn the_directory_does_not_store_unbounded_routes() {
+        let network = SimNetwork::new([6u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+
+        // Many publishers fill the registry.  A single publisher may not do
+        // it alone, that is the point of the per publisher limit.
+        let publishers = MAX_DIRECTORY_ROUTES / MAX_ROUTES_PER_PUBLISHER + 2;
+        let mut stored = 0usize;
+        for publisher_index in 0..publishers {
+            let publisher = publisher_key(publisher_index as u8 + 1);
+            for route_index in 0..(MAX_ROUTES_PER_PUBLISHER + 4) {
+                let mut route_id = [0u8; 32];
+                route_id[0] = publisher_index as u8;
+                route_id[1] = route_index as u8;
+                route_id[2] = (route_index >> 8) as u8;
+                let route = route_of(&publisher, route_id);
+                let payload = RequestPayload::PublishRoute {
+                    route_id,
+                    blob: seal_route_with_keys(&directory, &publisher, &route),
+                };
+                if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                    stored += 1;
+                }
+            }
+        }
+        assert_eq!(stored, MAX_DIRECTORY_ROUTES);
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_DIRECTORY_ROUTES
+        );
+    }
+
+    #[test]
+    fn a_publisher_cannot_fill_the_route_registry() {
+        // The directory accepts a route from anybody who can seal it, so a
+        // single publisher must not be able to lock every other publisher
+        // out of the registry.
+        let network = SimNetwork::new([8u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+
+        let flood = publisher_key(1);
+        let mut stored = 0usize;
+        for index in 0..(MAX_ROUTES_PER_PUBLISHER + 8) {
+            let mut route_id = [0u8; 32];
+            route_id[0] = index as u8;
+            route_id[1] = (index >> 8) as u8;
+            let route = route_of(&flood, route_id);
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                blob: seal_route_with_keys(&directory, &flood, &route),
+            };
+            if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, MAX_ROUTES_PER_PUBLISHER);
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_ROUTES_PER_PUBLISHER
+        );
+
+        // Another publisher is not affected by the flood.
+        let honest = publisher_key(2);
+        let route_id = [77u8; 32];
+        let route = route_of(&honest, route_id);
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            blob: seal_route_with_keys(&directory, &honest, &route),
+        };
+        assert!(directory.handle_request(&[0u8; 32], payload).is_ok());
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            MAX_ROUTES_PER_PUBLISHER + 1
+        );
+    }
+
+    #[test]
+    fn the_directory_bounds_the_memory_of_the_route_registry() {
+        // The number of routes alone does not bound the memory: a blob may
+        // be up to MAX_ROUTE_BLOB bytes large, so 4096 of them would be
+        // 256 MiB.  The directory keeps the bytes bounded as well.
+        let network = SimNetwork::new([12u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+
+        // A route with many hops is a big blob, and a valid one.
+        let publisher = publisher_key(3);
+        let mut hops = 0usize;
+        while hops < 1000
+            && large_route_blob(&directory, &publisher, [0u8; 32], hops).len() + 1024
+                <= MAX_ROUTE_BLOB
+        {
+            hops += 1;
+        }
+        let blob = large_route_blob(&directory, &publisher, [0u8; 32], hops);
+        assert!(blob.len() <= MAX_ROUTE_BLOB);
+        assert!(
+            blob.len() > MAX_ROUTE_BLOB / 2,
+            "the blob has to be big, it is {} bytes",
+            blob.len()
+        );
+
+        // Every publisher contributes one big blob.  The byte limit has to
+        // stop the flood long before the number of routes does.
+        let mut accepted = 0usize;
+        let mut bytes = 0usize;
+        for publisher_index in 0..200u8 {
+            let publisher = publisher_key(publisher_index + 32);
+            let route_id = [publisher_index; 32];
+            let blob = large_route_blob(&directory, &publisher, route_id, hops);
+            let size = blob.len();
+            let payload = RequestPayload::PublishRoute { route_id, blob };
+            if directory.handle_request(&[0u8; 32], payload).is_ok() {
+                accepted += 1;
+                bytes += size;
+            }
+        }
+        assert!(accepted > 0, "the flood has to be accepted at first");
+        assert!(
+            accepted < 200,
+            "the flood was not stopped, {accepted} routes were stored"
+        );
+        assert!(
+            bytes <= MAX_DIRECTORY_ROUTE_BYTES,
+            "the directory kept {bytes} bytes"
+        );
+        let routes = directory.directory_routes.lock().unwrap();
+        let stored: usize = routes.values().map(|route| route.blob.len()).sum();
+        assert!(stored <= MAX_DIRECTORY_ROUTE_BYTES);
+    }
+
+    #[test]
+    fn a_rejected_route_is_not_reported_as_published() {
+        // The publisher has to see the refusal of the directory, otherwise
+        // it hands out a route that nobody can fetch.
+        let network = SimNetwork::new([16u8; 32]);
+        let directory = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        publisher.set_directory(directory.identity.info.clone());
+        directory.set_directory(directory.identity.info.clone());
+        // The publisher has to poll the network while the request is
+        // pending, there is no background thread in a unit test.
+        let handles = vec![directory.clone(), publisher.clone()];
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        publisher.set_pump(pump);
+
+        // The publisher fills its quota in the registry.
+        for index in 0..MAX_ROUTES_PER_PUBLISHER {
+            let mut route_id = [0u8; 32];
+            route_id[0] = index as u8;
+            let route = route_of(&publisher.identity.keys, route_id);
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                blob: seal_route_with_keys(&directory, &publisher.identity.keys, &route),
+            };
+            directory.handle_request(&[0u8; 32], payload).unwrap();
+        }
+
+        // The next route of the publisher is refused by the directory, and
+        // the publisher has to report the refusal.
+        let error = publisher
+            .publish_private_route(0)
+            .expect_err("the directory refuses the route");
+        assert!(
+            error.to_string().contains("too many routes"),
+            "unexpected error: {error}"
+        );
+        // The route was not accepted, so it is not kept as the private
+        // route of the publisher either.
+        assert!(publisher.private_route().is_none());
+    }
+
+    #[test]
+    fn the_routing_table_of_a_node_is_bounded() {
+        // A directory that answers with a huge node list must not be able
+        // to exhaust the memory of the client.
+        let network = SimNetwork::new([14u8; 32]);
+        let node = build_node(&network, 1);
+        for index in 0..(MAX_ROUTING_TABLE + 32) {
+            let mut public = [0u8; 32];
+            public[0] = index as u8;
+            public[1] = (index >> 8) as u8;
+            node.add_node(NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", (1000 + (index % 1000)) as u16),
+            });
+        }
+        assert_eq!(node.routing_table().len(), MAX_ROUTING_TABLE);
+    }
+
+    /// A reply path with a given number of hops.
+    fn reply_path(hops: usize) -> Vec<NodeInfo> {
+        (0..hops)
+            .map(|index| {
+                let mut public = [0u8; 32];
+                public[0] = index as u8;
+                public[1] = (index >> 8) as u8;
+                NodeInfo {
+                    node_id: NodeId::from_public_key(&public),
+                    public_key: public,
+                    addr: NodeAddr::new("127.0.0.1", (3000 + (index % 1000)) as u16),
+                }
+            })
+            .collect()
+    }
+
+    /// A request of a peer with the given reply path.
+    fn request_frame(peer: &Node, reply_path: Vec<NodeInfo>) -> Frame {
+        let message = Message::Request {
+            session_pub: peer.identity.keys.public(),
+            reply_path,
+            request_id: 7,
+            payload: RequestPayload::NodeList,
+            wire_version: 0,
+        };
+        Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload: serde_json::to_vec(&message).expect("the message is serialisable"),
+        }
+    }
+
+    #[test]
+    fn a_request_with_an_oversized_reply_path_is_dropped() {
+        // The reply path is chosen by the peer on the other side.  The
+        // answer is wrapped into one onion layer per hop and every layer
+        // copies the whole onion, so an unbounded path is a way to burn the
+        // cpu of the node that answers.
+        let network = SimNetwork::new([21u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        node.set_directory(node.identity.info.clone());
+
+        let before = node.stats().packets_sent;
+        let frame = request_frame(&peer, reply_path(MAX_REPLY_PATH + 1));
+        let error = node
+            .handle_frame(&frame)
+            .expect_err("the request is malformed");
+        assert!(
+            error.to_string().contains("reply path"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            node.stats().packets_sent,
+            before,
+            "the node must not answer a request with an oversized reply path"
+        );
+
+        // A reply path that is still inside the bounds is answered as
+        // usual.
+        let frame = request_frame(&peer, reply_path(MAX_REPLY_PATH));
+        node.handle_frame(&frame)
+            .expect("a reply path inside the bounds is answered");
+        assert!(
+            node.stats().packets_sent > before,
+            "the node has to answer a request with a valid reply path"
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_reply_path_is_not_answered() {
+        // An empty reply path cannot carry an answer, so the node must not
+        // build an onion for it.
+        let network = SimNetwork::new([22u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        let before = node.stats().packets_sent;
+        let frame = request_frame(&peer, Vec::new());
+        assert!(node.handle_frame(&frame).is_err());
+        assert_eq!(node.stats().packets_sent, before);
+    }
+
+    #[test]
+    fn the_diagnostics_of_a_node_stay_bounded() {
+        // A node that relays a lot of traffic must not collect one entry
+        // per packet for the whole lifetime of the process.  The counter
+        // stays exact, the list of the sizes is a sample.
+        let network = SimNetwork::new([23u8; 32]);
+        let node = build_node(&network, 1);
+        let total = MAX_EMITTED_FRAME_SIZES + 64;
+        {
+            let mut stats = node.stats.lock().expect("stats poisoned");
+            for size in 0..total {
+                stats.record_frame(size);
+            }
+            assert_eq!(stats.emitted_frame_sizes.len(), MAX_EMITTED_FRAME_SIZES);
+            assert_eq!(stats.emitted_frames, total as u64);
+            // The most recent frames are the ones that are kept.
+            assert_eq!(
+                *stats.emitted_frame_sizes.back().expect("the sample is not empty"),
+                total - 1
+            );
+        }
+    }
+
+    #[test]
+    fn the_registry_of_the_directory_is_bounded() {
+        // The registry of the directory grows with every node that joins the
+        // network.  Without a bound a directory would empty the memory of
+        // the process, and the answer of a node list would grow with it.
+        let network = SimNetwork::new([46u8; 32]);
+        let node = build_node(&network, 1);
+        for index in 0..MAX_DIRECTORY_NODES + 8 {
+            let mut public = [0u8; 32];
+            public[0] = (index % 251) as u8;
+            public[1] = (index / 251) as u8;
+            let info = NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", (4000 + (index % 1000)) as u16),
+            };
+            let accepted = node.register_node(info);
+            assert_eq!(
+                accepted,
+                index < MAX_DIRECTORY_NODES,
+                "the node {index} must not be accepted"
+            );
+        }
+        assert_eq!(node.directory_node_count(), MAX_DIRECTORY_NODES);
+        // The answer of a node list is bounded by the size of the routing
+        // table of the client.
+        let response = node
+            .handle_request(&[0u8; 32], RequestPayload::NodeList)
+            .expect("the node list is answered");
+        match response {
+            ResponsePayload::Nodes { nodes } => {
+                assert_eq!(nodes.len(), MAX_ROUTING_TABLE);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    /// The secret of the content that the test server serves.
+    const TEST_SECRET: [u8; crate::torrent::SECRET_LEN] = [5u8; 20];
+    /// The content id of the content that the test server serves.
+    const TEST_INFO_HASH: [u8; crate::torrent::CONTENT_ID_LEN] = [6u8; 64];
+    /// The size of a chunk of the test content.
+    const TEST_CHUNK_SIZE: u32 = 32 * 1024;
+
+    /// A server that hands out the chunks of a fixed payload.
+    struct ChunkServer {
+        data: Vec<u8>,
+    }
+
+    impl RequestHandler for ChunkServer {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            match payload {
+                RequestPayload::Chunk {
+                    index,
+                    proof,
+                    extra,
+                } => serve_chunk_batch(
+                    &TEST_SECRET,
+                    &TEST_INFO_HASH,
+                    TEST_CHUNK_SIZE,
+                    &self.data,
+                    *index,
+                    proof,
+                    extra,
+                ),
+                other => Err(Error::Unsupported(format!("{other:?}"))),
+            }
+        }
+    }
+
+    /// The proof of a chunk of the test content.
+    fn test_proof(index: u64) -> [u8; 32] {
+        crate::torrent::chunk_proof(&TEST_SECRET, &TEST_INFO_HASH, index)
+    }
+
+    /// Two nodes that can talk to each other.
+    ///
+    /// The pump drives the network of both nodes while a request is
+    /// pending, exactly like the background worker of a real client.
+    fn build_pair(network: &SimNetwork) -> (Arc<Node>, Arc<Node>) {
+        let client = build_node(network, 41);
+        let server = build_node(network, 42);
+        let handles = vec![client.clone(), server.clone()];
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        client.set_pump(pump.clone());
+        server.set_pump(pump);
+        (client, server)
+    }
+
+    #[test]
+    fn a_batch_of_chunks_is_answered_in_one_message() {
+        // The chunks of a batch travel in a single answer: the number of
+        // messages - and with it the number of delays of the mid latency
+        // shaping - does not grow with the number of chunks.
+        let network = SimNetwork::new([43u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..96 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data: data.clone() }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request(
+                &hops,
+                RequestPayload::Chunk {
+                    index: 0,
+                    proof: test_proof(0),
+                    extra: vec![
+                        ChunkRequest {
+                            index: 1,
+                            proof: test_proof(1),
+                        },
+                        ChunkRequest {
+                            index: 2,
+                            proof: test_proof(2),
+                        },
+                    ],
+                },
+                Duration::from_secs(2),
+            )
+            .expect("the batch is answered");
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Chunks { chunks },
+                ..
+            } => {
+                assert_eq!(chunks.len(), 3, "the whole batch has to be answered");
+                assert_eq!(chunks[0].index, 0);
+                assert_eq!(chunks[1].index, 1);
+                assert_eq!(chunks[2].index, 2);
+                assert_eq!(chunks[0].data, data[0..32 * 1024].to_vec());
+                assert_eq!(chunks[2].data, data[64 * 1024..96 * 1024].to_vec());
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_with_a_wrong_proof_is_refused() {
+        // Every chunk of a batch carries its own proof.  A peer that does
+        // not know the secret must not get any chunk of the batch.
+        let network = SimNetwork::new([44u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..96 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request(
+                &hops,
+                RequestPayload::Chunk {
+                    index: 0,
+                    proof: test_proof(0),
+                    extra: vec![ChunkRequest {
+                        index: 1,
+                        proof: [0u8; 32],
+                    }],
+                },
+                Duration::from_secs(2),
+            )
+            .expect("the request is answered");
+        match response {
+            Message::Error { message, .. } => assert!(
+                message.contains("does not prove"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("the batch must be refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_that_is_too_large_is_refused() {
+        // The batch is bounded, so a request cannot make the provider build
+        // an endless answer.
+        let data: Vec<u8> = vec![0u8; 1024];
+        let extra: Vec<ChunkRequest> = (0..MAX_CHUNK_BATCH)
+            .map(|offset| ChunkRequest {
+                index: offset as u64 + 1,
+                proof: test_proof(offset as u64 + 1),
+            })
+            .collect();
+        let error = serve_chunk_batch(
+            &TEST_SECRET,
+            &TEST_INFO_HASH,
+            TEST_CHUNK_SIZE,
+            &data,
+            0,
+            &test_proof(0),
+            &extra,
+        )
+        .expect_err("the batch is too large");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Send a raw request to a peer and measure the traffic it caused.
+    fn measure(
+        network: &SimNetwork,
+        client: &Node,
+        server: &Node,
+        wire_version: u8,
+        payload: RequestPayload,
+    ) -> usize {
+        let message = Message::Request {
+            session_pub: client.identity.keys.public(),
+            reply_path: vec![client.identity.info.clone()],
+            request_id: 0x1234,
+            payload,
+            wire_version,
+        };
+        let bytes = serde_json::to_vec(&message).expect("the message is serialisable");
+        let mut mux = Mux::new();
+        let frames = mux
+            .encode_frames(CONTROL_CHANNEL, FrameKind::Control, &bytes, None)
+            .expect("the frames are built");
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        network.clear_log();
+        for frame in &frames {
+            let onion = wrap_onion(&hops, frame).expect("the onion is built");
+            client.net.send(&hops[0].addr, &onion);
+        }
+        for _ in 0..64 {
+            client.poll_once();
+            server.poll_once();
+        }
+        network.log().iter().map(|record| record.size).sum()
+    }
+
+    #[test]
+    fn the_two_generations_of_the_protocol_talk_to_each_other() {
+        // A client of the first protocol version announces the wire version
+        // zero and has to receive the JSON document that it understands.
+        // A client of the second version announces the compact format and
+        // has to receive the compact answer.  Both have to receive the
+        // chunk itself.
+        let network = SimNetwork::new([47u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data: data.clone() }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        let request = || RequestPayload::Chunk {
+            index: 0,
+            proof: test_proof(0),
+            extra: Vec::new(),
+        };
+
+        let legacy = client
+            .request_version(&hops, request(), Duration::from_secs(2), 0)
+            .expect("the request of the first version is answered");
+        assert_eq!(server.stats().answers_legacy, 1);
+        assert_eq!(server.stats().answers_compact, 0);
+        match legacy {
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data: decoded },
+                ..
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(decoded, data);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        let compact = client
+            .request_version(
+                &hops,
+                request(),
+                Duration::from_secs(2),
+                wire::WIRE_VERSION,
+            )
+            .expect("the request of the second version is answered");
+        assert_eq!(server.stats().answers_compact, 1);
+        assert_eq!(server.stats().answers_legacy, 1);
+        match compact {
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data: decoded },
+                ..
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(decoded, data);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_that_the_compact_format_does_not_know_falls_back_to_json() {
+        // The compact format carries the bulk data.  An answer that it does
+        // not know - the list of the nodes of the directory, for example -
+        // is written as the JSON document of the first protocol version.
+        // The receiver detects the format by the first byte of the answer,
+        // so the peer that asked for it still gets its answer.
+        let network = SimNetwork::new([48u8; 32]);
+        let (client, server) = build_pair(&network);
+        server.set_directory(server.identity.info.clone());
+        server.register_node(server.identity.info.clone());
+        let hops = vec![RouteHop::from(&server.identity.info)];
+
+        let response = client
+            .request_version(
+                &hops,
+                RequestPayload::NodeList,
+                Duration::from_secs(2),
+                wire::WIRE_VERSION,
+            )
+            .expect("the node list is answered");
+        assert_eq!(server.stats().answers_legacy, 1);
+        assert_eq!(server.stats().answers_compact, 0);
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Nodes { nodes },
+                ..
+            } => {
+                assert!(
+                    !nodes.is_empty(),
+                    "the directory has to answer with its nodes"
+                );
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_compact_format_is_negotiated() {
+        // The answer of the first protocol version is a JSON document: a
+        // chunk of 32 KiB becomes 181 KiB of text.  The compact format
+        // carries the bytes as they are, and a peer that announces it gets
+        // the cheap answer.
+        let network = SimNetwork::new([45u8; 32]);
+        let (client, server) = build_pair(&network);
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        server.set_handler(Arc::new(ChunkServer { data }));
+
+        let request = || RequestPayload::Chunk {
+            index: 0,
+            proof: test_proof(0),
+            extra: Vec::new(),
+        };
+        let legacy = measure(&network, &client, &server, 0, request());
+        let compact = measure(&network, &client, &server, wire::WIRE_VERSION, request());
+        assert!(
+            compact * 2 < legacy,
+            "the compact answer ({compact} bytes) has to be much cheaper than the JSON answer ({legacy} bytes)"
+        );
+        assert!(
+            compact < 64 * 1024,
+            "the answer of a chunk of 32 KiB must not cost {compact} bytes"
+        );
+    }
+}

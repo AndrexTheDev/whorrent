@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Whorrent"
+rootProject.name = "BlackBox"
 include(":app")

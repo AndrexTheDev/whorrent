@@ -1,0 +1,142 @@
+//! WebAssembly binding of the BlackBox core.
+//!
+//! The binding is used by the browser QA console (`web/`), which mirrors the
+//! screens of the Android client.  The browser has no threads, therefore the
+//! engine is created with `background_threads = false` and the caller drives
+//! the overlay with [`BlackBoxEngine::tick`].
+//!
+//! Every method answers with a JSON document, exactly like the JNI bridge of
+//! the Android client, so both front ends share the same data model.
+
+use std::sync::Arc;
+
+use wasm_bindgen::prelude::*;
+
+use blackbox_core::engine::{Engine, EngineConfig};
+
+/// The engine of the browser console.
+#[wasm_bindgen]
+pub struct BlackBoxEngine {
+    engine: Arc<Engine>,
+}
+
+fn failure(message: String) -> JsValue {
+    JsValue::from_str(&message)
+}
+
+fn ok_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::json!({ "ok": true, "value": value }).to_string()
+}
+
+fn error_json(error: &blackbox_core::error::Error) -> String {
+    serde_json::json!({
+        "ok": false,
+        "code": error.code(),
+        "message": error.to_string(),
+    })
+    .to_string()
+}
+
+#[wasm_bindgen]
+impl BlackBoxEngine {
+    /// Start an engine.  `config_json` is the serialised [`EngineConfig`].
+    #[wasm_bindgen(js_name = start)]
+    pub fn start(config_json: &str) -> Result<BlackBoxEngine, JsValue> {
+        console_error_panic_hook::set_once();
+        let mut config: EngineConfig = serde_json::from_str(config_json)
+            .map_err(|error| failure(format!("invalid configuration: {error}")))?;
+        // The browser cannot spawn threads, the caller pumps the engine.
+        config.background_threads = false;
+        let engine = Engine::new(config).map_err(|error| failure(error.to_string()))?;
+        Ok(BlackBoxEngine { engine })
+    }
+
+    /// The default configuration of the engine as a JSON document.
+    #[wasm_bindgen(js_name = defaultConfig)]
+    pub fn default_config() -> String {
+        // The seed of the console is random: it drives the blind queries and
+        // the reply paths, a fixed seed would let an operator link them.
+        let mut config = EngineConfig::randomised();
+        config.background_threads = false;
+        serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Drive the overlay by one round.
+    pub fn tick(&self) -> bool {
+        self.engine.tick()
+    }
+
+    /// Run `rounds` rounds of the overlay.
+    #[wasm_bindgen(js_name = tickMany)]
+    pub fn tick_many(&self, rounds: u32) -> bool {
+        let mut progressed = false;
+        for _ in 0..rounds {
+            progressed |= self.engine.tick();
+        }
+        progressed
+    }
+
+    /// Blind search in the split PIR index.
+    pub fn search(&self, query: &str) -> String {
+        match self.engine.search(query) {
+            Ok(hits) => ok_json(&hits),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// Add a torrent by magnet link.
+    #[wasm_bindgen(js_name = addTorrent)]
+    pub fn add_torrent(&self, magnet: &str) -> String {
+        match self.engine.add_torrent(magnet) {
+            Ok(status) => ok_json(&status),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// List the known transfers.
+    #[wasm_bindgen(js_name = listTorrents)]
+    pub fn list_torrents(&self) -> String {
+        ok_json(&self.engine.list_torrents())
+    }
+
+    /// Diagnostics of the running engine.
+    pub fn diagnostics(&self) -> String {
+        ok_json(&self.engine.diagnostics())
+    }
+
+    /// Pause a transfer.
+    pub fn pause(&self, id: &str) -> String {
+        match self.engine.pause(id) {
+            Ok(status) => ok_json(&status),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// Resume a transfer.
+    pub fn resume(&self, id: &str) -> String {
+        match self.engine.resume(id) {
+            Ok(status) => ok_json(&status),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// Cancel a transfer and wipe the blinded data.
+    pub fn cancel(&self, id: &str) -> String {
+        match self.engine.cancel(id) {
+            Ok(status) => ok_json(&status),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// Run the adversarial self test.
+    #[wasm_bindgen(js_name = selfTest)]
+    pub fn self_test() -> String {
+        let report = blackbox_core::sim::run_self_test();
+        ok_json(&report)
+    }
+
+    /// The version of the core.
+    pub fn version() -> String {
+        blackbox_core::VERSION.to_string()
+    }
+}

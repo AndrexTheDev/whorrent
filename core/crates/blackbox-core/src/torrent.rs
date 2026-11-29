@@ -1,0 +1,749 @@
+//! Content model: magnet links, descriptors and chunk plans.
+//!
+//! BlackBox does **not** implement the BitTorrent wire protocol.  The
+//! architecture deliberately replaces it with private routed channels, so the
+//! container format is private as well:
+//!
+//! * a *magnet* carries the content id (64 byte SHA3-512 of the descriptor)
+//!   and a 20 byte secret that unlocks the encrypted descriptor,
+//! * the *descriptor* carries the name, the size and the SHA3-512 hash of
+//!   every chunk,
+//! * the content id is the hash of the **whole chunk plan**, so a provider
+//!   cannot change the plan of a content without invalidating it,
+//! * the descriptor is only ever transferred inside the encrypted tunnel and
+//!   is stored XOR blinded on disk.
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::sha3_512;
+use crate::error::{Error, Result};
+
+/// Prefix of the private magnet scheme.
+pub const MAGNET_SCHEME: &str = "magnet:?xt=urn:whr";
+/// Length of a content id in bytes (SHA3-512).
+pub const CONTENT_ID_LEN: usize = 64;
+/// Length of the secret that unlocks the descriptor in bytes.
+pub const SECRET_LEN: usize = 20;
+/// Number of bytes that follow the scheme token of a magnet link.
+pub const MAGNET_BODY_LEN: usize = CONTENT_ID_LEN + SECRET_LEN;
+/// Number of digits of the length field of the magnet scheme.
+///
+/// The body is hexadecimal and may start with a digit, so the length is
+/// written with a fixed width.
+pub const MAGNET_LENGTH_DIGITS: usize = 4;
+/// Default chunk size (256 KiB).
+pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+/// Version of the descriptor format.
+///
+/// Version 3 binds the whole chunk plan — the index and the length of every
+/// chunk — into the content id.  Version 2 carried the SHA3-512 digests but
+/// hashed only the digests into the content id, so a provider could change
+/// the lengths of the chunks without invalidating the content id.  Version 1
+/// carried the SHA3-256 digests and is not compatible with it.
+pub const DESCRIPTOR_VERSION: u32 = 3;
+
+/// The scheme token of a magnet link, including the length of its body.
+pub fn magnet_scheme() -> String {
+    format!(
+        "{MAGNET_SCHEME}:{:0width$}",
+        MAGNET_BODY_LEN,
+        width = MAGNET_LENGTH_DIGITS
+    )
+}
+
+/// A parsed magnet link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Magnet {
+    /// Content id (64 bytes).
+    pub info_hash: [u8; CONTENT_ID_LEN],
+    /// Secret that unlocks the encrypted descriptor (20 bytes).
+    pub secret: [u8; SECRET_LEN],
+    /// Optional display name.
+    pub name: Option<String>,
+    /// Optional seed hints (`ws=host:port`).
+    pub seeds: Vec<String>,
+    /// Node id of the peer that serves the content.
+    pub provider_node: Option<crate::transport::NodeId>,
+    /// Route id of the private route published by the provider.
+    pub provider_route: Option<[u8; 32]>,
+    /// Identifier of the encrypted descriptor.
+    pub descriptor_id: Option<[u8; 16]>,
+}
+
+impl Magnet {
+    /// Build a magnet link for a content id and secret.
+    pub fn new(
+        info_hash: [u8; CONTENT_ID_LEN],
+        secret: [u8; SECRET_LEN],
+        name: Option<String>,
+    ) -> Self {
+        Magnet {
+            info_hash,
+            secret,
+            name,
+            seeds: Vec::new(),
+            provider_node: None,
+            provider_route: None,
+            descriptor_id: None,
+        }
+    }
+
+    /// Derive the descriptor key from the magnet secret.
+    ///
+    /// Only a holder of the magnet link can decrypt the descriptor, so the
+    /// title and the file list stay private.
+    pub fn descriptor_key(&self) -> [u8; 32] {
+        descriptor_key_from_secret(&self.secret)
+    }
+
+    /// Serialise into the magnet URI format.
+    pub fn to_uri(&self) -> String {
+        // The scheme token states how many bytes follow, so that the format
+        // stays readable when the length of the content id changes.
+        let mut uri = magnet_scheme();
+        uri.push_str(&hex::encode(self.info_hash));
+        uri.push_str(&hex::encode(self.secret));
+        if let Some(name) = &self.name {
+            uri.push_str("&dn=");
+            uri.push_str(&url_encode(name));
+        }
+        for seed in &self.seeds {
+            uri.push_str("&ws=");
+            uri.push_str(&url_encode(seed));
+        }
+        if let Some(provider) = &self.provider_node {
+            uri.push_str("&pv=");
+            uri.push_str(&provider.to_hex());
+        }
+        if let Some(route) = &self.provider_route {
+            uri.push_str("&pr=");
+            uri.push_str(&hex::encode(route));
+        }
+        if let Some(descriptor) = &self.descriptor_id {
+            uri.push_str("&di=");
+            uri.push_str(&hex::encode(descriptor));
+        }
+        uri
+    }
+
+    /// Parse a magnet URI.
+    pub fn parse(uri: &str) -> Result<Self> {
+        let trimmed = uri.trim();
+        if !trimmed.starts_with("magnet:") {
+            return Err(Error::InvalidArgument("not a magnet link".into()));
+        }
+        let mut info_hash: Option<[u8; CONTENT_ID_LEN]> = None;
+        let mut secret: Option<[u8; SECRET_LEN]> = None;
+        let mut name = None;
+        let mut seeds = Vec::new();
+        let mut provider_node = None;
+        let mut provider_route = None;
+        let mut descriptor_id = None;
+        let query = trimmed
+            .strip_prefix("magnet:?")
+            .unwrap_or_else(|| trimmed.strip_prefix("magnet:").unwrap_or(trimmed));
+        for part in query.split('&') {
+            let (key, value) = match part.split_once('=') {
+                Some(kv) => kv,
+                None => continue,
+            };
+            match key {
+                "xt" => {
+                    let raw = value.trim_start_matches("urn:");
+                    if let Some(rest) = raw.strip_prefix("whr:") {
+                        // The token states the number of bytes that follow:
+                        // the content id and the secret.  The field has a
+                        // fixed width, because the hexadecimal body may start
+                        // with a digit.  The body is read as bytes, a magnet
+                        // link is untrusted input.
+                        let raw_bytes = rest.as_bytes();
+                        if raw_bytes.len() < MAGNET_LENGTH_DIGITS {
+                            return Err(Error::InvalidArgument("truncated whr magnet".into()));
+                        }
+                        let digits = &raw_bytes[..MAGNET_LENGTH_DIGITS];
+                        if !digits.iter().all(u8::is_ascii_digit) {
+                            return Err(Error::InvalidArgument(
+                                "invalid magnet length".into(),
+                            ));
+                        }
+                        let length: usize = std::str::from_utf8(digits)
+                            .ok()
+                            .and_then(|text| text.parse::<usize>().ok())
+                            .ok_or_else(|| {
+                                Error::InvalidArgument("invalid magnet length".into())
+                            })?;
+                        if length != MAGNET_BODY_LEN {
+                            return Err(Error::InvalidArgument(format!(
+                                "unsupported magnet length {length}, expected {MAGNET_BODY_LEN}"
+                            )));
+                        }
+                        let body = &raw_bytes[MAGNET_LENGTH_DIGITS..];
+                        if body.len() < length * 2 {
+                            return Err(Error::InvalidArgument("truncated whr magnet".into()));
+                        }
+                        let bytes = hex::decode(&body[..length * 2])
+                            .map_err(|_| Error::InvalidArgument("invalid magnet body".into()))?;
+                        let mut hash = [0u8; CONTENT_ID_LEN];
+                        hash.copy_from_slice(&bytes[..CONTENT_ID_LEN]);
+                        let mut sec = [0u8; SECRET_LEN];
+                        sec.copy_from_slice(&bytes[CONTENT_ID_LEN..]);
+                        info_hash = Some(hash);
+                        secret = Some(sec);
+                    } else if let Some(rest) = raw.strip_prefix("btih:") {
+                        // Legacy BitTorrent magnets are accepted but mapped to
+                        // our own content id; the payload itself is not
+                        // BitTorrent compatible.
+                        let bytes = hex::decode(rest)
+                            .map_err(|_| Error::InvalidArgument("invalid btih hash".into()))?;
+                        info_hash = Some(sha3_512(&bytes));
+                    }
+                }
+                "dn" => name = Some(url_decode(value)),
+                "ws" => seeds.push(url_decode(value)),
+                "pv" => {
+                    let bytes = hex::decode(value)
+                        .map_err(|_| Error::InvalidArgument("invalid provider node".into()))?;
+                    if bytes.len() == 32 {
+                        let mut id = [0u8; 32];
+                        id.copy_from_slice(&bytes);
+                        provider_node = Some(crate::transport::NodeId(id));
+                    }
+                }
+                "pr" => {
+                    let bytes = hex::decode(value)
+                        .map_err(|_| Error::InvalidArgument("invalid provider route".into()))?;
+                    if bytes.len() == 32 {
+                        let mut id = [0u8; 32];
+                        id.copy_from_slice(&bytes);
+                        provider_route = Some(id);
+                    }
+                }
+                "di" => {
+                    let bytes = hex::decode(value)
+                        .map_err(|_| Error::InvalidArgument("invalid descriptor id".into()))?;
+                    if bytes.len() == 16 {
+                        let mut id = [0u8; 16];
+                        id.copy_from_slice(&bytes);
+                        descriptor_id = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let info_hash =
+            info_hash.ok_or_else(|| Error::InvalidArgument("magnet has no content id".into()))?;
+        let secret = secret.unwrap_or([0u8; 20]);
+        Ok(Magnet {
+            info_hash,
+            secret,
+            name,
+            seeds,
+            provider_node,
+            provider_route,
+            descriptor_id,
+        })
+    }
+}
+
+/// Derive the descriptor key from a 20 byte magnet secret.
+///
+/// The secret travels inside the encrypted tunnel (or inside a shared magnet
+/// link), the blind index never learns it.
+pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
+    crate::crypto::derive_key(secret, b"blackbox-descriptor-v1")
+}
+
+/// Prove that a peer knows the secret of a content.
+///
+/// The route of a content is **not** a secret: the directory stores it and
+/// the index knows its identifier.  A peer that wants to download the
+/// chunks therefore has to prove that it holds the magnet secret, otherwise
+/// everybody who learns the route id could download the content of a
+/// torrent that was never shared with them.
+///
+/// The proof is bound to the content id and to the index of the chunk, so
+/// a proof for one chunk does not open another one.
+pub fn chunk_proof(
+    secret: &[u8; SECRET_LEN],
+    info_hash: &[u8; CONTENT_ID_LEN],
+    index: u64,
+) -> [u8; 32] {
+    let key = crate::crypto::derive_key(secret, b"blackbox-chunk-proof-v1");
+    let mut material = Vec::with_capacity(8 + CONTENT_ID_LEN);
+    material.extend_from_slice(&index.to_be_bytes());
+    material.extend_from_slice(info_hash);
+    let digest = crate::crypto::hmac_sha3_512(&key, &material);
+    let mut proof = [0u8; 32];
+    proof.copy_from_slice(&digest[..32]);
+    proof
+}
+
+/// Check a proof of the knowledge of the secret.
+///
+/// The comparison is constant time, the proof is a secret itself.
+pub fn verify_chunk_proof(
+    secret: &[u8; SECRET_LEN],
+    info_hash: &[u8; CONTENT_ID_LEN],
+    index: u64,
+    proof: &[u8; 32],
+) -> bool {
+    let expected = chunk_proof(secret, info_hash, index);
+    crate::crypto::ct_eq(&expected, proof)
+}
+
+/// The range of a chunk inside the content.
+///
+/// The index of a chunk travels through the network, so the multiplication
+/// with the chunk size must not overflow: an index that does not address a
+/// chunk of the content is refused instead of wrapping around.  A peer that
+/// holds the magnet secret would otherwise be able to make the provider
+/// answer with the wrong bytes.
+pub fn chunk_range(index: u64, chunk_size: u32, content_len: usize) -> Option<(usize, usize)> {
+    if chunk_size == 0 {
+        return None;
+    }
+    let start = index.checked_mul(chunk_size as u64)?;
+    let start = usize::try_from(start).ok()?;
+    if start >= content_len {
+        return None;
+    }
+    let end = start.saturating_add(chunk_size as usize).min(content_len);
+    Some((start, end))
+}
+
+/// Minimal percent encoding for magnet parameters.
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            b' ' => out.push_str("%20"),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Minimal percent decoding for magnet parameters.
+pub fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Description of a single chunk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkDescriptor {
+    /// Index of the chunk inside the content.
+    pub index: u64,
+    /// SHA3-512 hash of the plaintext chunk.
+    #[serde(with = "crate::crypto::digest")]
+    pub hash: [u8; CONTENT_ID_LEN],
+    /// Size of the chunk in bytes.
+    pub len: u32,
+}
+
+/// The encrypted description of a content.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TorrentDescriptor {
+    /// Format version.
+    pub version: u32,
+    /// Display name (only known to holders of the magnet secret).
+    pub name: String,
+    /// Total size in bytes.
+    pub size: u64,
+    /// Size of a full chunk in bytes.
+    pub chunk_size: u32,
+    /// Content id.
+    #[serde(with = "crate::crypto::digest")]
+    pub info_hash: [u8; CONTENT_ID_LEN],
+    /// Chunk list.
+    pub chunks: Vec<ChunkDescriptor>,
+}
+
+impl TorrentDescriptor {
+    /// Number of chunks.
+    pub fn chunk_count(&self) -> u64 {
+        self.chunks.len() as u64
+    }
+
+    /// Check that the descriptor belongs to the content with the given id.
+    ///
+    /// The content id is the hash of the whole chunk plan, so a descriptor
+    /// that does not match it does not describe the content that was asked
+    /// for.  A provider knows the secret of its content and could seal the
+    /// descriptor of another content: without this check the client would
+    /// store the chunks of the wrong content under the name of the content
+    /// it wanted.
+    pub fn verify_content_id(&self, expected: &[u8; CONTENT_ID_LEN]) -> Result<()> {
+        if self.compute_info_hash() != self.info_hash {
+            return Err(Error::Protocol(
+                "the descriptor does not match its own content id".into(),
+            ));
+        }
+        if &self.info_hash != expected {
+            return Err(Error::Protocol(
+                "the descriptor belongs to another content".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compute the content id from the chunk plan.
+    ///
+    /// The content id is the commitment of the client to the whole plan of
+    /// the content: the index and the length of every chunk together with
+    /// its hash, the size of the content and its name.  A provider that
+    /// serves a descriptor therefore cannot change any part of the plan
+    /// without invalidating the content id of the magnet link.
+    pub fn compute_info_hash(&self) -> [u8; CONTENT_ID_LEN] {
+        // The capacity is not reserved: the number of chunks comes from the
+        // network, a reservation would be an allocation the peer could ask
+        // for.
+        let mut material: Vec<u8> = Vec::new();
+        for chunk in &self.chunks {
+            material.extend_from_slice(&chunk.index.to_be_bytes());
+            material.extend_from_slice(&chunk.len.to_be_bytes());
+            material.extend_from_slice(&chunk.hash);
+        }
+        material.extend_from_slice(&self.chunk_size.to_be_bytes());
+        material.extend_from_slice(&self.size.to_be_bytes());
+        material.extend_from_slice(self.name.as_bytes());
+        sha3_512(&material)
+    }
+
+    /// Check that the descriptor describes a content at all.
+    ///
+    /// The descriptor comes from the provider, so every field of it is under
+    /// the control of a remote peer.  A descriptor whose plan does not fit
+    /// together — a size that does not match the chunk list, chunk indices
+    /// that skip a chunk, a chunk that does not fit into the chunk size — is
+    /// refused here, before the client acts on it.
+    pub fn validate(&self) -> Result<()> {
+        if self.chunk_size == 0 {
+            return Err(Error::Protocol("the descriptor has no chunk size".into()));
+        }
+        if self.chunks.is_empty() {
+            // A content without a chunk is empty, that is the only plan that
+            // may have no chunk at all.
+            if self.size != 0 {
+                return Err(Error::Protocol(
+                    "the descriptor describes no chunk but a content".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let mut total: u64 = 0;
+        for (position, chunk) in self.chunks.iter().enumerate() {
+            // The indices have to be consecutive: the client asks for the
+            // chunks by their position in the plan.
+            if chunk.index != position as u64 {
+                return Err(Error::Protocol(
+                    "the chunk indices of the descriptor are not consecutive".into(),
+                ));
+            }
+            if chunk.len == 0 || chunk.len > self.chunk_size {
+                return Err(Error::Protocol(
+                    "a chunk of the descriptor does not fit into the chunk size".into(),
+                ));
+            }
+            // Every chunk but the last one is a full chunk.
+            if position + 1 < self.chunks.len() && chunk.len != self.chunk_size {
+                return Err(Error::Protocol(
+                    "a chunk of the descriptor is shorter than the chunk size".into(),
+                ));
+            }
+            total = total.saturating_add(chunk.len as u64);
+        }
+        if total != self.size {
+            return Err(Error::Protocol(
+                "the size of the descriptor does not match its chunk list".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Split a payload into chunk descriptors.
+    pub fn from_bytes(name: &str, payload: &[u8], chunk_size: u32) -> Self {
+        let chunk_size = chunk_size.max(1);
+        let mut chunks = Vec::new();
+        let mut index = 0u64;
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + chunk_size as usize).min(payload.len());
+            let piece = &payload[offset..end];
+            chunks.push(ChunkDescriptor {
+                index,
+                hash: sha3_512(piece),
+                len: piece.len() as u32,
+            });
+            offset = end;
+            index += 1;
+        }
+        let mut descriptor = TorrentDescriptor {
+            version: DESCRIPTOR_VERSION,
+            name: name.to_string(),
+            size: payload.len() as u64,
+            chunk_size,
+            info_hash: [0u8; CONTENT_ID_LEN],
+            chunks,
+        };
+        descriptor.info_hash = descriptor.compute_info_hash();
+        descriptor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnet_round_trip() {
+        let magnet = Magnet::new([7u8; CONTENT_ID_LEN], [3u8; SECRET_LEN], Some("My Film".into()));
+        let uri = magnet.to_uri();
+        let parsed = Magnet::parse(&uri).unwrap();
+        assert_eq!(parsed.info_hash, magnet.info_hash);
+        assert_eq!(parsed.secret, magnet.secret);
+        assert_eq!(parsed.name.as_deref(), Some("My Film"));
+        // The scheme token states the length of the body.
+        assert!(uri.starts_with(&magnet_scheme()));
+    }
+
+    #[test]
+    fn magnets_that_start_with_digits_are_parsed() {
+        // The hexadecimal body may start with a digit, the length field must
+        // not swallow it.
+        let mut hash = [0u8; CONTENT_ID_LEN];
+        hash[0] = 0x12;
+        hash[1] = 0x34;
+        let magnet = Magnet::new(hash, [0u8; SECRET_LEN], None);
+        let parsed = Magnet::parse(&magnet.to_uri()).unwrap();
+        assert_eq!(parsed.info_hash, hash);
+    }
+
+    #[test]
+    fn magnets_of_an_unknown_length_are_rejected() {
+        let uri = format!("magnet:?xt=urn:whr:0052{}", "00".repeat(52));
+        assert!(Magnet::parse(&uri).is_err());
+    }
+
+    #[test]
+    fn legacy_btih_magnets_are_accepted() {
+        let parsed = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_ne!(parsed.info_hash, [0u8; CONTENT_ID_LEN]);
+    }
+
+    #[test]
+    fn descriptor_chunking_is_deterministic() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        assert_eq!(descriptor.chunk_count(), 4);
+        assert_eq!(descriptor.size, 1000);
+        assert_eq!(descriptor.compute_info_hash(), descriptor.info_hash);
+    }
+
+    #[test]
+    fn a_descriptor_must_belong_to_the_content_it_is_asked_for() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        // The descriptor of the content that was asked for is accepted.
+        assert!(descriptor.verify_content_id(&descriptor.info_hash).is_ok());
+
+        // The descriptor of another content is rejected: a provider knows
+        // the secret of its content and could seal the descriptor of a
+        // different one.
+        let other = TorrentDescriptor::from_bytes("other", &payload, 256);
+        assert!(descriptor.verify_content_id(&other.info_hash).is_err());
+
+        // A descriptor that does not match its own content id is rejected
+        // as well.
+        let mut forged = descriptor.clone();
+        forged.chunks[0].hash = sha3_512(b"a different chunk");
+        assert!(forged.verify_content_id(&descriptor.info_hash).is_err());
+        assert!(forged.verify_content_id(&forged.info_hash).is_err());
+    }
+
+    #[test]
+    fn a_chunk_proof_needs_the_secret() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        let secret = [5u8; SECRET_LEN];
+
+        // The proof is deterministic, the same secret gives the same proof.
+        let proof = chunk_proof(&secret, &descriptor.info_hash, 0);
+        assert_eq!(proof, chunk_proof(&secret, &descriptor.info_hash, 0));
+        assert!(verify_chunk_proof(
+            &secret,
+            &descriptor.info_hash,
+            0,
+            &proof
+        ));
+
+        // A peer that does not know the secret cannot forge the proof.
+        let other = [6u8; SECRET_LEN];
+        assert!(!verify_chunk_proof(
+            &other,
+            &descriptor.info_hash,
+            0,
+            &proof
+        ));
+
+        // The proof is bound to the chunk, a proof for another index does
+        // not open this one.
+        assert_ne!(proof, chunk_proof(&secret, &descriptor.info_hash, 1));
+        assert!(!verify_chunk_proof(
+            &secret,
+            &descriptor.info_hash,
+            1,
+            &proof
+        ));
+
+        // And it is bound to the content, a proof of another content does
+        // not open this one.
+        let other_descriptor = TorrentDescriptor::from_bytes("other", &payload, 256);
+        assert_ne!(
+            proof,
+            chunk_proof(&secret, &other_descriptor.info_hash, 0)
+        );
+        assert!(!verify_chunk_proof(
+            &secret,
+            &other_descriptor.info_hash,
+            0,
+            &proof
+        ));
+    }
+
+    #[test]
+    fn the_content_id_binds_the_whole_chunk_plan() {
+        // The content id is the commitment of the client to the plan of the
+        // content.  A provider that changes the length of a chunk, the size
+        // of the content or the name would produce a file that does not
+        // match the content id, so the client has to notice the change.
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+
+        // The length of a chunk belongs to the plan.
+        let mut resized = descriptor.clone();
+        resized.chunks[0].len = 1;
+        assert_ne!(resized.compute_info_hash(), descriptor.info_hash);
+        assert!(resized.verify_content_id(&descriptor.info_hash).is_err());
+
+        // The size of the content belongs to the plan.
+        let mut inflated = descriptor.clone();
+        inflated.size = u64::MAX;
+        assert_ne!(inflated.compute_info_hash(), descriptor.info_hash);
+        assert!(inflated.verify_content_id(&descriptor.info_hash).is_err());
+
+        // And so does the name.
+        let mut renamed = descriptor.clone();
+        renamed.name = "another name".into();
+        assert_ne!(renamed.compute_info_hash(), descriptor.info_hash);
+        assert!(renamed.verify_content_id(&descriptor.info_hash).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_that_does_not_fit_together_is_refused() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        // The honest descriptor fits together.
+        assert!(descriptor.validate().is_ok());
+
+        // A size that does not match the chunk list.
+        let mut wrong_size = descriptor.clone();
+        wrong_size.size = 4096;
+        assert!(wrong_size.validate().is_err());
+
+        // Chunk indices that skip a chunk.
+        let mut skipped = descriptor.clone();
+        skipped.chunks[1].index = 7;
+        assert!(skipped.validate().is_err());
+
+        // A chunk that is larger than the chunk size.
+        let mut oversized = descriptor.clone();
+        oversized.chunks[0].len = 4096;
+        assert!(oversized.validate().is_err());
+
+        // A chunk without a length.
+        let mut empty = descriptor.clone();
+        empty.chunks[0].len = 0;
+        assert!(empty.validate().is_err());
+
+        // A content without a chunk size.
+        let mut without_chunk_size = descriptor.clone();
+        without_chunk_size.chunk_size = 0;
+        assert!(without_chunk_size.validate().is_err());
+    }
+
+    #[test]
+    fn a_plan_without_a_chunk_describes_an_empty_content() {
+        // A content of zero bytes has no chunk.  That is the only plan that
+        // may have no chunk at all: a descriptor without a chunk that
+        // claims a content would let a provider announce a size that no
+        // chunk ever fills.
+        let empty = TorrentDescriptor::from_bytes("empty", &[], 256);
+        assert_eq!(empty.chunk_count(), 0);
+        assert_eq!(empty.size, 0);
+        assert!(empty.validate().is_ok());
+
+        // The same plan with a content that is not empty is refused.
+        let mut lying = empty.clone();
+        lying.size = 4096;
+        assert!(lying.validate().is_err());
+
+        // A plan without a chunk and without a chunk size is refused as
+        // well, even when the content is empty.
+        let mut without_chunk_size = empty.clone();
+        without_chunk_size.chunk_size = 0;
+        assert!(without_chunk_size.validate().is_err());
+    }
+
+    #[test]
+    fn a_descriptor_survives_a_json_round_trip() {
+        // The digests are 64 bytes long, they are carried through a format
+        // that has no native type for them.
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 256);
+        let encoded = serde_json::to_string(&descriptor).unwrap();
+        let decoded: TorrentDescriptor = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.info_hash, descriptor.info_hash);
+        assert_eq!(decoded.chunks.len(), descriptor.chunks.len());
+        for (left, right) in decoded.chunks.iter().zip(descriptor.chunks.iter()) {
+            assert_eq!(left.hash, right.hash);
+            assert_eq!(left.index, right.index);
+        }
+    }
+
+    #[test]
+    fn a_chunk_index_that_does_not_address_a_chunk_is_refused() {
+        // The index of a chunk travels through the network: the range of the
+        // chunk is computed with a checked multiplication, a huge index must
+        // not wrap around into a range of the content.
+        assert_eq!(chunk_range(0, 4, 10), Some((0, 4)));
+        assert_eq!(chunk_range(1, 4, 10), Some((4, 8)));
+        // The last chunk is shorter than the others.
+        assert_eq!(chunk_range(2, 4, 10), Some((8, 10)));
+        // An index behind the content does not address a chunk.
+        assert_eq!(chunk_range(3, 4, 10), None);
+        assert_eq!(chunk_range(1, 4, 0), None);
+        // A chunk size of zero would not divide the content.
+        assert_eq!(chunk_range(0, 0, 10), None);
+        // The multiplication must not overflow.
+        assert_eq!(chunk_range(u64::MAX, 4, 10), None);
+        assert_eq!(chunk_range(1 << 40, 1 << 20, 10), None);
+    }
+}

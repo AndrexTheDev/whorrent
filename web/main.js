@@ -1,11 +1,11 @@
-// Browser QA console of the Whorrent core.
+// Browser QA console of the BlackBox core.
 //
 // The console drives exactly the same Rust core that the Android client uses,
 // but through the WebAssembly binding instead of JNI.  It mirrors the five
 // screens of the Android application so that the behaviour of the core can be
 // validated with Chromium.
 
-import init, { WhorrentEngine } from './pkg/whorrent_wasm.js';
+import init, { BlackBoxEngine } from './pkg/blackbox_wasm.js';
 
 const state = {
     engine: null,
@@ -64,7 +64,7 @@ function renderSearch(hits) {
     const box = $('search-results');
     box.replaceChildren();
     if (!hits || hits.length === 0) {
-        box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "whorrent".</p>';
+        box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "blackbox".</p>';
         return;
     }
     for (const hit of hits) {
@@ -177,7 +177,7 @@ async function refreshTransfers() {
     const payload = parse(state.engine.listTorrents());
     if (payload.ok) {
         renderTransfers(payload.value);
-        window.__whorrentTorrents = payload.value;
+        window.__blackboxTorrents = payload.value;
     }
 }
 
@@ -260,10 +260,10 @@ function renderAudit(report) {
 
 async function applySettings() {
     state.privacy = $('privacy-level').value;
-    const config = JSON.parse(WhorrentEngine.defaultConfig());
+    const config = JSON.parse(BlackBoxEngine.defaultConfig());
     config.privacy = state.privacy;
     config.background_threads = false;
-    state.engine = WhorrentEngine.start(JSON.stringify(config));
+    state.engine = BlackBoxEngine.start(JSON.stringify(config));
     setEngineState('ready', 'ok');
     await refreshAll();
 }
@@ -272,7 +272,7 @@ async function refreshDiagnostics() {
     const payload = parse(state.engine.diagnostics());
     if (payload.ok) {
         renderPrivacy(payload.value);
-        window.__whorrentDiagnostics = payload.value;
+        window.__blackboxDiagnostics = payload.value;
     }
 }
 
@@ -305,7 +305,7 @@ function connectActions() {
     });
 
     $('audit-button').addEventListener('click', () => {
-        renderAudit(parse(WhorrentEngine.selfTest()).value);
+        renderAudit(parse(BlackBoxEngine.selfTest()).value);
     });
 
     $('apply-settings').addEventListener('click', () => {
@@ -346,48 +346,48 @@ function connectActions() {
 async function boot() {
     try {
         await init();
-        const config = JSON.parse(WhorrentEngine.defaultConfig());
+        const config = JSON.parse(BlackBoxEngine.defaultConfig());
         config.background_threads = false;
         state.config = config;
-        state.engine = WhorrentEngine.start(JSON.stringify(config));
-        $('core-version').textContent = `core ${WhorrentEngine.version()}`;
+        state.engine = BlackBoxEngine.start(JSON.stringify(config));
+        $('core-version').textContent = `core ${BlackBoxEngine.version()}`;
         $('settings-about').textContent =
-            'Whorrent does not implement the BitTorrent wire protocol. Content is exchanged over ' +
-            'private routed channels; the metadata index is queried with information theoretically ' +
-            'blind queries. Absolute anonymity, low overhead and low latency cannot be guaranteed at ' +
-            'the same time.';
+            'BlackBox - anonymous torrents does not implement the BitTorrent wire protocol. Content is ' +
+            'exchanged over private routed channels; the metadata index is queried with information ' +
+            'theoretically blind queries. Absolute anonymity, low overhead and low latency cannot be ' +
+            'guaranteed at the same time.';
         connectTabs();
         connectActions();
         // The rendering of a transfer is exposed for the test suite: the
         // reason of a failure is written by a peer and has to reach the
         // page as text.
-        window.__whorrentRenderTransfers = renderTransfers;
+        window.__blackboxRenderTransfers = renderTransfers;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
-        window.__whorrentTicks = 0;
-        window.__whorrentError = undefined;
+        window.__blackboxTicks = 0;
+        window.__blackboxError = undefined;
         setInterval(() => {
             try {
                 state.engine.tickMany(1);
-                window.__whorrentTicks += 1;
+                window.__blackboxTicks += 1;
                 // The transfer worker of the engine runs inside the browser,
                 // the list is refreshed regularly so that the progress of a
                 // transfer becomes visible.
-                if (window.__whorrentTicks % 25 === 0) {
+                if (window.__blackboxTicks % 25 === 0) {
                     refreshTransfers();
                     refreshDiagnostics();
                 }
             } catch (error) {
-                window.__whorrentError = String(error);
+                window.__blackboxError = String(error);
                 setEngineState(String(error), 'error');
             }
         }, 20);
         setEngineState('ready', 'ok');
         await refreshAll();
-        window.__whorrentReady = true;
+        window.__blackboxReady = true;
     } catch (error) {
         setEngineState(String(error), 'error');
-        window.__whorrentError = String(error);
+        window.__blackboxError = String(error);
     }
 }
 

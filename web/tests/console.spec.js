@@ -1,4 +1,4 @@
-// End to end validation of the Whorrent core inside Chromium.
+// End to end validation of the BlackBox core inside Chromium.
 //
 // The test drives the browser QA console, which runs the very same Rust core
 // as the Android client (only the binding differs: WebAssembly instead of
@@ -10,7 +10,7 @@ const { test, expect } = require('@playwright/test');
 // message because a silent exception in the engine is the usual cause.
 let pageFailures = [];
 
-test.describe('Whorrent core in the browser', () => {
+test.describe('BlackBox core in the browser', () => {
     test.beforeEach(async ({ page }) => {
         const failures = [];
         page.on('pageerror', (error) => failures.push(String(error)));
@@ -21,19 +21,19 @@ test.describe('Whorrent core in the browser', () => {
         await page.goto('/index.html');
         try {
             await page.waitForFunction(
-                () => window.__whorrentReady === true || window.__whorrentError !== undefined,
+                () => window.__blackboxReady === true || window.__blackboxError !== undefined,
                 null,
                 { timeout: 45000 }
             );
         } catch (error) {
-            const bootError = await page.evaluate(() => window.__whorrentError);
+            const bootError = await page.evaluate(() => window.__blackboxError);
             throw new Error(
                 `the console did not boot: ${error.message} | ` +
                 `boot error: ${bootError} | ` +
                 `console: ${failures.join(' | ')}`
             );
         }
-        const bootError = await page.evaluate(() => window.__whorrentError);
+        const bootError = await page.evaluate(() => window.__blackboxError);
         expect(bootError, `the console reported: ${failures.join(' | ')}`).toBeUndefined();
         expect(failures).toEqual([]);
     });
@@ -53,7 +53,7 @@ test.describe('Whorrent core in the browser', () => {
     });
 
     test('a blind search resolves a content without leaking the keyword', async ({ page }) => {
-        await page.locator('#search-input').fill('whorrent');
+        await page.locator('#search-input').fill('blackbox');
         await page.locator('#search-button').click();
 
         const results = page.locator('#search-results .result');
@@ -63,7 +63,7 @@ test.describe('Whorrent core in the browser', () => {
     });
 
     test('a transfer runs over the private route and is blinded on disk', async ({ page }) => {
-        await page.locator('#search-input').fill('whorrent');
+        await page.locator('#search-input').fill('blackbox');
         await page.locator('#search-button').click();
         await page.locator('#search-results button[data-action="download"]').click();
 
@@ -87,8 +87,8 @@ test.describe('Whorrent core in the browser', () => {
                 .toBe(true);
         } catch (error) {
             const snapshot = await page.evaluate(() => ({
-                torrents: window.__whorrentTorrents,
-                diagnostics: window.__whorrentDiagnostics,
+                torrents: window.__blackboxTorrents,
+                diagnostics: window.__blackboxDiagnostics,
             }));
             const inner = String(error.message).replace(/\s+/g, ' ');
             throw new Error(
@@ -138,10 +138,10 @@ test.describe('Whorrent core in the browser', () => {
     test('the reason of a failure of a peer is shown as text', async ({ page }) => {
         // The reason of a failure is written by the peer that answered, it
         // must never be interpreted as markup by the page.
-        const payload = '<img src=x onerror="window.__whorrentXss = true">';
+        const payload = '<img src=x onerror="window.__blackboxXss = true">';
         await page.evaluate((message) => {
-            window.__whorrentXss = false;
-            window.__whorrentRenderTransfers([
+            window.__blackboxXss = false;
+            window.__blackboxRenderTransfers([
                 {
                     id: 'transfer-1',
                     name: 'a content',
@@ -158,6 +158,6 @@ test.describe('Whorrent core in the browser', () => {
         // The markup was not parsed: there is no element and no script ran.
         expect(await page.locator('#transfer-list img').count()).toBe(0);
         await page.waitForTimeout(250);
-        expect(await page.evaluate(() => window.__whorrentXss)).toBe(false);
+        expect(await page.evaluate(() => window.__blackboxXss)).toBe(false);
     });
 });

@@ -1,0 +1,1499 @@
+//! Layer 3 - plausible deniability storage plane.
+//!
+//! Every byte that reaches the disk is *blinded*: the plaintext chunk `s` is
+//! XOR combined with `t - 1` random blocks taken from a local pool
+//!
+//! ```text
+//! o = s XOR r1 XOR r2
+//! ```
+//!
+//! and stored under a random file name.  The reconstruction information
+//! (which pool blocks belong to which chunk) lives in a descriptor that is
+//! itself encrypted *and* blinded, so a forensic analysis of the file system
+//! finds nothing but indistinguishable noise:
+//!
+//! * no file name contains the torrent name,
+//! * no file contains a plaintext chunk,
+//! * no file hash matches the hash of a known chunk,
+//! * pool blocks are shared between different contents, which makes the
+//!   storage indistinguishable from a cache of random data.
+//!
+//! The only place where cleartext appears is the final file that the user
+//! explicitly exports - that is the single documented exception of the
+//! security model.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{derive_key, fill_random, sha3_512, Aead, NONCE_LEN};
+use crate::error::{Error, Result};
+use crate::torrent::{TorrentDescriptor, CONTENT_ID_LEN};
+
+/// Size of a pool block in bytes.
+pub const POOL_BLOCK_SIZE: usize = 64 * 1024;
+/// Number of blocks in the shared pool of random masks.
+pub const POOL_BLOCKS: usize = 16;
+/// Number of chunk indices that are scanned when a content is forgotten and
+/// its descriptor cannot be read.
+pub const FORGET_SCAN_LIMIT: u64 = 4096;
+/// Version of the metadata file of a content.
+///
+/// Version 1 keeps the descriptor in the file and the entries of the chunks
+/// in a journal of their own.  Version 0 kept both in the same file, so
+/// the file had to be rewritten after every chunk.
+const METADATA_VERSION: u32 = 1;
+/// Size of a block of the keystream that hides the metadata of a content.
+const METADATA_BLOCK: usize = 64;
+
+/// Reference to a file inside the store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileRef {
+    /// Path relative to the store root.
+    pub path: String,
+    /// Length of the meaningful content.
+    pub len: u32,
+}
+
+/// The persisted state of a content: its descriptor and the location of every
+/// blinded chunk inside the store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredTorrent {
+    /// The (decrypted) descriptor.
+    pub descriptor: TorrentDescriptor,
+    /// The blinded chunks that are already stored.
+    pub chunks: Vec<ChunkEntry>,
+}
+
+/// The file that holds the metadata of a content.
+///
+/// Version 1 keeps the descriptor in the file and the entries of the chunks
+/// in a journal of their own.  Version 0 is the first version of the file:
+/// it kept the descriptor and the entries of the chunks in the same file,
+/// so the whole file had to be rewritten after every chunk and the cost of
+/// a transfer was quadratic in the number of chunks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MetadataFile {
+    /// Version of the file.
+    #[serde(default)]
+    version: u32,
+    /// The descriptor of the content.
+    descriptor: TorrentDescriptor,
+    /// The entries of the chunks (only the first version of the file).
+    #[serde(default)]
+    chunks: Vec<ChunkEntry>,
+}
+
+/// Reference to a chunk inside the store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkEntry {
+    /// Index of the chunk.
+    pub index: u64,
+    /// The blinded chunk file.
+    pub block: FileRef,
+    /// First mask block.
+    pub mask_a: FileRef,
+    /// Second mask block.
+    pub mask_b: FileRef,
+    /// Nonce that makes the mask of this chunk unique.
+    ///
+    /// The blocks of the pool are shared between all the chunks, so two
+    /// chunks can pick the same pair of blocks.  Without a perturbation a
+    /// known plaintext would reveal the mask of every other chunk that uses
+    /// the same pair.  The nonce is only known to the holder of the secret,
+    /// it lives in the encrypted descriptor, and the keystream of the chunk
+    /// is derived from it and from the secret.
+    pub nonce: [u8; NONCE_LEN],
+    /// Plaintext length.
+    pub len: u32,
+    /// SHA3-512 hash of the plaintext chunk.
+    #[serde(with = "crate::crypto::digest")]
+    pub hash: [u8; CONTENT_ID_LEN],
+}
+
+/// Aggregated numbers about the store.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoreStats {
+    /// Number of blinded chunk files.
+    pub blocks: usize,
+    /// Number of pool blocks.
+    pub pool_blocks: usize,
+    /// Number of descriptors.
+    pub descriptors: usize,
+    /// Number of journals that hold the entries of the chunks.
+    pub journals: usize,
+    /// Total bytes on disk.
+    pub total_bytes: u64,
+    /// Bytes occupied by pool blocks.
+    pub pool_bytes: u64,
+}
+
+/// Result of the forensic audit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForensicsReport {
+    /// Whether the store passed every check.
+    pub clean: bool,
+    /// Number of files that were inspected.
+    pub files_scanned: usize,
+    /// Number of plaintext leaks that were found (must be zero).
+    pub plaintext_leaks: usize,
+    /// Names of the files that leaked (empty when clean).
+    pub leaking_files: Vec<String>,
+    /// Lowest Shannon entropy over all files (random data is close to 8.0).
+    pub min_entropy: f64,
+    /// Whether any file name contained a human readable torrent name.
+    pub name_leaks: usize,
+    /// Human readable summary.
+    pub summary: String,
+}
+
+/// A file system abstraction of the blinded store.
+///
+/// The Android client and the command line use the file system backend, the
+/// browser build (which has no file system at all) uses the in memory
+/// backend.  Both backends hold exactly the same bytes, so the forensic
+/// audit produces the same result in every environment.
+pub trait StoreBackend: Send + Sync {
+    /// Write a file (path relative to the store root).
+    fn write(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Append bytes to a file (the file is created when it is missing).
+    ///
+    /// The journal of the chunks of a content grows with every chunk, so
+    /// the metadata of a content is not rewritten again and again.
+    fn append(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Read a file (path relative to the store root).
+    fn read(&self, path: &str) -> Result<Vec<u8>>;
+    /// Whether the file exists.
+    fn exists(&self, path: &str) -> bool;
+    /// Length of a file in bytes.
+    fn len(&self, path: &str) -> Result<u64>;
+    /// The file names inside a directory (relative to the store root).
+    fn list(&self, directory: &str) -> Result<Vec<String>>;
+    /// Remove a single file.
+    fn remove(&self, path: &str) -> Result<()>;
+    /// Remove every file of a directory.
+    fn clear(&self, directory: &str) -> Result<()>;
+}
+
+/// The file system backend of the store.
+pub struct FsBackend {
+    root: PathBuf,
+}
+
+impl FsBackend {
+    /// Create the backend and its three directories.
+    pub fn new(root: PathBuf) -> Result<Self> {
+        for directory in ["blocks", "pool", "meta"] {
+            std::fs::create_dir_all(root.join(directory))?;
+        }
+        Ok(FsBackend { root })
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+}
+
+impl StoreBackend for FsBackend {
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        std::fs::write(self.path(path), data)?;
+        Ok(())
+    }
+
+    fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(path))?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(std::fs::read(self.path(path))?)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.path(path).exists()
+    }
+
+    fn len(&self, path: &str) -> Result<u64> {
+        Ok(std::fs::metadata(self.path(path))?.len())
+    }
+
+    fn list(&self, directory: &str) -> Result<Vec<String>> {
+        let root = self.path(directory);
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                names.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let file = self.path(path);
+        if file.exists() {
+            std::fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self, directory: &str) -> Result<()> {
+        let root = self.path(directory);
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::create_dir_all(&root)?;
+        Ok(())
+    }
+}
+
+/// The in memory backend of the store (used by the browser build).
+#[derive(Default)]
+pub struct MemBackend {
+    files: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl MemBackend {
+    /// Create an empty backend.
+    pub fn new() -> Self {
+        MemBackend {
+            files: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl StoreBackend for MemBackend {
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.insert(path.to_string(), data.to_vec());
+        Ok(())
+    }
+
+    fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.entry(path.to_string()).or_default().extend_from_slice(data);
+        Ok(())
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let files = self.files.lock().expect("store poisoned");
+        files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let files = self.files.lock().expect("store poisoned");
+        files.contains_key(path)
+    }
+
+    fn len(&self, path: &str) -> Result<u64> {
+        let files = self.files.lock().expect("store poisoned");
+        let data = files
+            .get(path)
+            .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))?;
+        Ok(data.len() as u64)
+    }
+
+    fn list(&self, directory: &str) -> Result<Vec<String>> {
+        let prefix = format!("{directory}/");
+        let files = self.files.lock().expect("store poisoned");
+        let mut names: Vec<String> = files
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix).map(|name| name.to_string()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let mut files = self.files.lock().expect("store poisoned");
+        files.remove(path);
+        Ok(())
+    }
+
+    fn clear(&self, directory: &str) -> Result<()> {
+        let prefix = format!("{directory}/");
+        let mut files = self.files.lock().expect("store poisoned");
+        files.retain(|key, _| !key.starts_with(&prefix));
+        Ok(())
+    }
+}
+
+/// The blinded store.
+pub struct BlindedStore {
+    backend: Arc<dyn StoreBackend>,
+    root: PathBuf,
+}
+
+/// The keystream that hides the mask of a chunk.
+///
+/// The pool of the masks is in the clear on the disk, so the
+/// perturbation that makes the effective mask of a chunk unique has to
+/// be secret.  A short nonce that repeats would not be: an attacker who
+/// owns the pool could try every pair of blocks and recognise the
+/// nonce in the remainder, which would let them confirm a suspected
+/// plaintext — and read the file.  The keystream is therefore derived
+/// from the key of the content (the magnet secret) and from the nonce
+/// of the chunk, so it is different for every chunk and unknown to
+/// everybody who does not hold the secret.
+pub fn chunk_keystream(
+    torrent_key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    index: u64,
+    len: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut material = Vec::with_capacity(NONCE_LEN + 8 + 4);
+        material.extend_from_slice(nonce);
+        material.extend_from_slice(&index.to_be_bytes());
+        material.extend_from_slice(&counter.to_be_bytes());
+        let block = crate::crypto::hmac_sha3_512(torrent_key, &material);
+        out.extend_from_slice(&block);
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// The keystream that hides the metadata of a content.
+///
+/// The entries of the chunks live in a journal that grows with every chunk.
+/// The journal is masked with a stream that is derived from the key of the
+/// content, so that the file looks like the random data of the pool.  The
+/// stream depends on the position of the byte and not on the length of the
+/// file, so a record can be appended to the journal without rewriting it
+/// and without breaking the mask of the records that are already there.
+pub fn metadata_keystream(torrent_key: &[u8; 32], offset: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut position = offset;
+    while out.len() < len {
+        let block = position / METADATA_BLOCK as u64;
+        let inside = (position % METADATA_BLOCK as u64) as usize;
+        let mut material = Vec::with_capacity(20 + 8);
+        material.extend_from_slice(b"blackbox-metadata-v1");
+        material.extend_from_slice(&block.to_be_bytes());
+        let digest = crate::crypto::hmac_sha3_512(torrent_key, &material);
+        let take = (METADATA_BLOCK - inside).min(len - out.len());
+        out.extend_from_slice(&digest[inside..inside + take]);
+        position += take as u64;
+    }
+    out
+}
+
+/// Whether a byte stream repeats with a short period.
+///
+/// The keystream that hides the mask of a chunk is a pseudo random stream:
+/// it does not repeat with a short period.  A nonce that repeats would be
+/// recognisable, and an attacker who owns the pool could use it to confirm
+/// a suspected plaintext.
+pub fn has_short_period(data: &[u8], period: usize) -> bool {
+    if period == 0 || data.len() <= period {
+        return false;
+    }
+    for index in period..data.len() {
+        if data[index] != data[index % period] {
+            return false;
+        }
+    }
+    true
+}
+
+impl BlindedStore {
+    /// Open (or create) a store at the given root directory.
+    pub fn open(root: impl Into<PathBuf>, seed: [u8; 32]) -> Result<Self> {
+        let root = root.into();
+        let backend = FsBackend::new(root.clone())?;
+        let _ = seed;
+        Ok(BlindedStore {
+            backend: Arc::new(backend),
+            root,
+        })
+    }
+
+    /// Open a store that keeps everything in memory.
+    ///
+    /// The browser build has no file system, the in memory store keeps the
+    /// blinded bytes nevertheless and the forensic audit stays meaningful.
+    pub fn in_memory(seed: [u8; 32]) -> Result<Self> {
+        let _ = seed;
+        Ok(BlindedStore {
+            backend: Arc::new(MemBackend::new()),
+            root: PathBuf::from("/memory"),
+        })
+    }
+
+    /// Root directory of the store.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Read a raw file of the store (used by the forensic audit).
+    pub fn read_raw(&self, path: &str) -> Result<Vec<u8>> {
+        self.backend.read(path)
+    }
+
+    /// Write a raw file into the store (used by the forensic audit).
+    pub fn write_raw(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.backend.write(path, data)
+    }
+
+    /// Whether the store holds a file.
+    pub fn exists(&self, path: &str) -> bool {
+        self.backend.exists(path)
+    }
+
+    fn pool_path(&self, name: &str) -> String {
+        format!("pool/{name}.blk")
+    }
+
+    fn block_path(&self, name: &str) -> String {
+        format!("blocks/{name}.blk")
+    }
+
+    fn meta_path(&self, name: &str) -> String {
+        format!("meta/{name}.meta")
+    }
+
+    /// The path of the journal that holds the entries of the chunks.
+    ///
+    /// The journal is a file of its own so that the metadata of a content
+    /// does not have to be rewritten after every chunk.
+    fn journal_path(&self, name: &str) -> String {
+        format!("meta/{name}.chunks")
+    }
+
+    /// Deterministic, non guessable name for a chunk file.
+    fn chunk_name(torrent_key: &[u8; 32], index: u64) -> String {
+        let mut material = torrent_key.to_vec();
+        material.extend_from_slice(&index.to_be_bytes());
+        hex::encode(&sha3_512(&material)[..16])
+    }
+
+    /// Deterministic, non guessable name of a descriptor file.
+    fn descriptor_name(torrent_key: &[u8; 32]) -> String {
+        let mut material = torrent_key.to_vec();
+        material.extend_from_slice(b"descriptor");
+        hex::encode(&sha3_512(&material)[..16])
+    }
+
+    /// Return a block of the shared pool of random masks.
+    ///
+    /// The pool is **shared between all contents**: the block is picked at
+    /// random, so the size of the pool does not reveal how many chunks a
+    /// content has.  The mapping from a chunk to its masks lives in the
+    /// descriptor, which is encrypted *and* blinded, so an observer of the
+    /// file system cannot follow it.
+    ///
+    /// `exclude` names a block that must not be picked, the two masks of a
+    /// chunk have to be different blocks.  Otherwise they would cancel each
+    /// other out and the plaintext would end up on the disk.
+    fn pool_block(&self, exclude: Option<&str>) -> Result<FileRef> {
+        // The listing returns the names of the files, the extension is
+        // stripped so that the blocks are named like the other files of the
+        // store.
+        let mut names: Vec<String> = Vec::new();
+        for entry in self.backend.list("pool")? {
+            let trimmed = entry.strip_suffix(".blk").unwrap_or(entry.as_str());
+            names.push(trimmed.to_string());
+        }
+        // The pool grows to its target size and never beyond it, the size of
+        // the pool does not depend on the number of chunks.
+        while names.len() < POOL_BLOCKS {
+            let mut name_bytes = [0u8; 16];
+            fill_random(&mut name_bytes)?;
+            let name = hex::encode(name_bytes);
+            let mut data = vec![0u8; POOL_BLOCK_SIZE];
+            fill_random(&mut data)?;
+            self.backend.write(&self.pool_path(&name), &data)?;
+            names.push(name);
+        }
+        // The excluded block is not a candidate, the two masks of a chunk
+        // have to be different blocks.
+        let candidates: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                let path = self.pool_path(name.as_str());
+                Some(path.as_str()) != exclude
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Err(Error::Protocol("the pool has no block left".into()));
+        }
+        let mut choice_bytes = [0u8; 8];
+        fill_random(&mut choice_bytes)?;
+        let choice = u64::from_le_bytes(choice_bytes) as usize % candidates.len();
+        let path = self.pool_path(&candidates[choice]);
+        let len = self.backend.len(&path)? as u32;
+        Ok(FileRef { path, len })
+    }
+
+    /// The effective mask of a chunk.
+    ///
+    /// The two blocks of the pool are combined with the keystream of the
+    /// chunk.  The blocks are shared between all the chunks, so two chunks
+    /// can pick the same pair of blocks: the keystream makes the effective
+    /// mask of every chunk different.  Without it a known plaintext would
+    /// reveal the mask of every other chunk that uses the same pair of
+    /// blocks.
+    fn effective_mask(mask_a: &[u8], mask_b: &[u8], keystream: &[u8], len: usize) -> Vec<u8> {
+        let mut mask = vec![0u8; len];
+        for (index, byte) in mask.iter_mut().enumerate() {
+            let a = mask_a.get(index).copied().unwrap_or(0);
+            let b = mask_b.get(index).copied().unwrap_or(0);
+            *byte = a ^ b ^ keystream.get(index).copied().unwrap_or(0);
+        }
+        mask
+    }
+
+    /// Store a chunk in blinded form and return its descriptor entry.
+    pub fn put_chunk(
+        &self,
+        torrent_key: &[u8; 32],
+        index: u64,
+        data: &[u8],
+    ) -> Result<ChunkEntry> {
+        if data.len() > POOL_BLOCK_SIZE {
+            return Err(Error::InvalidArgument(
+                "chunk is larger than the pool block size".into(),
+            ));
+        }
+        let mask_a = self.pool_block(None)?;
+        let mask_b = self.pool_block(Some(mask_a.path.as_str()))?;
+        let mut nonce = [0u8; NONCE_LEN];
+        fill_random(&mut nonce)?;
+        let block_a = self.backend.read(&mask_a.path)?;
+        let block_b = self.backend.read(&mask_b.path)?;
+        let keystream = chunk_keystream(torrent_key, &nonce, index, data.len());
+        let mask = Self::effective_mask(&block_a, &block_b, &keystream, data.len());
+        let mut blinded = data.to_vec();
+        for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        let name = Self::chunk_name(torrent_key, index);
+        self.backend.write(&self.block_path(&name), &blinded)?;
+        Ok(ChunkEntry {
+            index,
+            block: FileRef {
+                path: format!("blocks/{name}.blk"),
+                len: blinded.len() as u32,
+            },
+            mask_a,
+            mask_b,
+            nonce,
+            len: data.len() as u32,
+            hash: sha3_512(data),
+        })
+    }
+
+    /// Reconstruct a chunk from its blinded representation.
+    ///
+    /// The key of the content is needed: the keystream of the mask is
+    /// derived from it, so a chunk cannot be read without the secret of the
+    /// content.
+    pub fn get_chunk(&self, torrent_key: &[u8; 32], entry: &ChunkEntry) -> Result<Vec<u8>> {
+        let mut blinded = self.backend.read(&entry.block.path)?;
+        let block_a = self.backend.read(&entry.mask_a.path)?;
+        let block_b = self.backend.read(&entry.mask_b.path)?;
+        // A mask block that is shorter than the chunk would leave the
+        // plaintext of the missing bytes in the clear: the store refuses to
+        // serve the chunk instead of handing out a partly readable file.
+        if block_a.len() < blinded.len() || block_b.len() < blinded.len() {
+            return Err(Error::Protocol(
+                "the mask of the chunk is shorter than the chunk".into(),
+            ));
+        }
+        // A block that was cut on the disk is shorter than the plan of the
+        // chunk: the chunk cannot be rebuilt from it.
+        if (entry.len as usize) > blinded.len() {
+            return Err(Error::Protocol(
+                "the block of the chunk is shorter than the chunk".into(),
+            ));
+        }
+        let keystream = chunk_keystream(torrent_key, &entry.nonce, entry.index, blinded.len());
+        let mask = Self::effective_mask(&block_a, &block_b, &keystream, blinded.len());
+        for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        blinded.truncate(entry.len as usize);
+        Ok(blinded)
+    }
+
+    /// Encrypt and blind the descriptor of a content.
+    ///
+    /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
+    /// the file looks exactly like the blinded chunk files.
+    ///
+    /// The file holds the descriptor and nothing else: the entries of the
+    /// chunks live in the journal of the content (see
+    /// [`BlindedStore::append_chunk_entry`]), so the file is written once
+    /// and not again after every chunk.
+    pub fn store_descriptor(
+        &self,
+        torrent_key: &[u8; 32],
+        descriptor: &TorrentDescriptor,
+    ) -> Result<FileRef> {
+        // A file of the first version kept the entries of the chunks in the
+        // file itself.  They are moved to the journal, so that a store that
+        // was written by an older client keeps its chunks.
+        let legacy = self.legacy_chunk_entries(torrent_key)?;
+        let file = MetadataFile {
+            version: METADATA_VERSION,
+            descriptor: descriptor.clone(),
+            chunks: Vec::new(),
+        };
+        let plaintext = serde_json::to_vec(&file)?;
+        let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
+        let sealed = aead.seal(&plaintext, b"descriptor")?;
+        let mut padding = vec![0u8; 32];
+        fill_random(&mut padding)?;
+        let name = Self::descriptor_name(torrent_key);
+        let mut blinded = sealed.clone();
+        for (index, byte) in blinded.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let mut file_bytes = Vec::with_capacity(padding.len() + blinded.len());
+        file_bytes.extend_from_slice(&padding);
+        file_bytes.extend_from_slice(&blinded);
+        self.backend.write(&self.meta_path(&name), &file_bytes)?;
+        // The entries of the old file are appended to the journal, so that
+        // they are not lost.  A journal that is already there holds newer
+        // entries, they win.
+        let journal = self.journal_path(&name);
+        if !legacy.is_empty() && !self.backend.exists(&journal) {
+            for entry in legacy {
+                self.append_chunk_entry(torrent_key, &entry)?;
+            }
+        }
+        Ok(FileRef {
+            path: format!("meta/{name}.meta"),
+            len: file_bytes.len() as u32,
+        })
+    }
+
+    /// The entries of the chunks of a file of the first version.
+    ///
+    /// The first version of the metadata file kept the entries of the
+    /// chunks in the file itself.  They are read once, when the file is
+    /// replaced, and are moved to the journal.
+    fn legacy_chunk_entries(&self, torrent_key: &[u8; 32]) -> Result<Vec<ChunkEntry>> {
+        let name = Self::descriptor_name(torrent_key);
+        let path = self.meta_path(&name);
+        if !self.backend.exists(&path) {
+            return Ok(Vec::new());
+        }
+        let file = self.backend.read(&path)?;
+        if file.len() < 32 {
+            return Ok(Vec::new());
+        }
+        let (padding, blinded) = file.split_at(32);
+        let mut sealed = blinded.to_vec();
+        for (index, byte) in sealed.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
+        let plaintext = match aead.open(&sealed, b"descriptor") {
+            Ok(plaintext) => plaintext,
+            // A file that cannot be opened is not a file of this content.
+            Err(_) => return Ok(Vec::new()),
+        };
+        let metadata: MetadataFile = match serde_json::from_slice(&plaintext) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if metadata.version >= METADATA_VERSION {
+            return Ok(Vec::new());
+        }
+        Ok(metadata.chunks)
+    }
+
+    /// Append the entry of a chunk to the journal of a content.
+    ///
+    /// The journal grows with every chunk: the metadata of a content is not
+    /// rewritten after every chunk, so the cost of a transfer stays linear
+    /// in the number of chunks.
+    ///
+    /// Every entry is encrypted on its own and bound to the index of its
+    /// chunk, so an entry cannot be moved to another chunk.
+    pub fn append_chunk_entry(
+        &self,
+        torrent_key: &[u8; 32],
+        entry: &ChunkEntry,
+    ) -> Result<()> {
+        let aead = Aead::derive(torrent_key, b"blackbox-chunk-entry-v1");
+        let plaintext = serde_json::to_vec(entry)?;
+        let sealed = aead.seal(&plaintext, &entry.index.to_be_bytes())?;
+        let mut record = Vec::with_capacity(12 + sealed.len());
+        record.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        record.extend_from_slice(&entry.index.to_be_bytes());
+        record.extend_from_slice(&sealed);
+        let path = self.journal_path(&Self::descriptor_name(torrent_key));
+        // The journal is masked with a stream that is derived from the key
+        // of the content, so that it looks like the random data of the
+        // pool.  The stream depends on the position of the byte and not on
+        // the length of the file, so a record can be appended without
+        // rewriting the file.
+        let offset = if self.backend.exists(&path) {
+            self.backend.len(&path)?
+        } else {
+            0
+        };
+        let mask = metadata_keystream(torrent_key, offset, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        self.backend.append(&path, &record)?;
+        Ok(())
+    }
+
+    /// Read the entries of the chunks from the journal of a content.
+    fn load_chunk_entries(&self, torrent_key: &[u8; 32]) -> Result<Vec<ChunkEntry>> {
+        let path = self.journal_path(&Self::descriptor_name(torrent_key));
+        if !self.backend.exists(&path) {
+            return Ok(Vec::new());
+        }
+        let raw = self.backend.read(&path)?;
+        let mask = metadata_keystream(torrent_key, 0, raw.len());
+        let mut plain = raw;
+        for (byte, mask_byte) in plain.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        let aead = Aead::derive(torrent_key, b"blackbox-chunk-entry-v1");
+        let mut entries: Vec<ChunkEntry> = Vec::new();
+        let mut offset = 0usize;
+        while offset < plain.len() {
+            if plain.len() < offset + 12 {
+                return Err(Error::Protocol(
+                    "the journal of the chunks is truncated".into(),
+                ));
+            }
+            let len =
+                u32::from_be_bytes(plain[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+            let index =
+                u64::from_be_bytes(plain[offset + 4..offset + 12].try_into().expect("8 bytes"));
+            offset += 12;
+            if plain.len() < offset + len {
+                return Err(Error::Protocol(
+                    "the journal of the chunks is truncated".into(),
+                ));
+            }
+            let sealed = &plain[offset..offset + len];
+            offset += len;
+            let entry: ChunkEntry =
+                serde_json::from_slice(&aead.open(sealed, &index.to_be_bytes())?)?;
+            // A chunk that is stored again replaces its entry: the masks
+            // are picked at random, so the entry has to describe the file
+            // that is on the disk now.
+            entries.retain(|item| item.index != entry.index);
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Load and decrypt a descriptor.
+    pub fn load_descriptor(&self, torrent_key: &[u8; 32]) -> Result<StoredTorrent> {
+        let name = Self::descriptor_name(torrent_key);
+        let path = self.meta_path(&name);
+        if !self.backend.exists(&path) {
+            return Err(Error::NotFound("no descriptor stored for this content".into()));
+        }
+        let file = self.backend.read(&path)?;
+        if file.len() < 32 {
+            return Err(Error::Protocol("descriptor file is truncated".into()));
+        }
+        let (padding, blinded) = file.split_at(32);
+        let mut sealed = blinded.to_vec();
+        for (index, byte) in sealed.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
+        let plaintext = aead.open(&sealed, b"descriptor")?;
+        let metadata: MetadataFile = serde_json::from_slice(&plaintext)?;
+        // The entries of the chunks live in the journal of the content.  A
+        // file of the first version kept them in the file itself.
+        let chunks = if metadata.version >= METADATA_VERSION {
+            self.load_chunk_entries(torrent_key)?
+        } else {
+            metadata.chunks
+        };
+        Ok(StoredTorrent {
+            descriptor: metadata.descriptor,
+            chunks,
+        })
+    }
+
+    /// List all files of the store (relative paths).
+    pub fn list_files(&self) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        for directory in ["blocks", "pool", "meta"] {
+            for name in self.backend.list(directory)? {
+                files.push(format!("{directory}/{name}"));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Aggregate statistics about the store.
+    pub fn stats(&self) -> Result<StoreStats> {
+        let mut stats = StoreStats::default();
+        for directory in ["blocks", "pool", "meta"] {
+            for name in self.backend.list(directory)? {
+                let size = self.backend.len(&format!("{directory}/{name}"))?;
+                stats.total_bytes += size;
+                match directory {
+                    "blocks" => stats.blocks += 1,
+                    "pool" => {
+                        stats.pool_blocks += 1;
+                        stats.pool_bytes += size;
+                    }
+                    // The journal of the chunks is a file of its own, it is
+                    // counted apart from the descriptor of the content.
+                    "meta" => {
+                        if name.ends_with(".chunks") {
+                            stats.journals += 1;
+                        } else {
+                            stats.descriptors += 1;
+                        }
+                    }
+                    _ => stats.descriptors += 1,
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Forensic audit of the store.
+    ///
+    /// `known_hashes` are the SHA3-512 hashes of the plaintext chunks that the
+    /// user knows about, `forbidden_strings` are strings that must not appear
+    /// in any file (for example the torrent name).
+    pub fn audit(
+        &self,
+        known_hashes: &[[u8; CONTENT_ID_LEN]],
+        forbidden_strings: &[String],
+    ) -> Result<ForensicsReport> {
+        let files = self.list_files()?;
+        let mut report = ForensicsReport {
+            clean: true,
+            files_scanned: files.len(),
+            plaintext_leaks: 0,
+            leaking_files: Vec::new(),
+            min_entropy: 8.0,
+            name_leaks: 0,
+            summary: String::new(),
+        };
+        for relative in &files {
+            let data = self.backend.read(relative)?;
+            let digest = sha3_512(&data);
+            if known_hashes.contains(&digest) {
+                report.plaintext_leaks += 1;
+                report.leaking_files.push(relative.clone());
+            }
+            for forbidden in forbidden_strings {
+                if forbidden.is_empty() {
+                    continue;
+                }
+                if find_bytes(&data, forbidden.as_bytes()).is_some() {
+                    report.name_leaks += 1;
+                    report.leaking_files.push(relative.clone());
+                }
+            }
+            let entropy = shannon_entropy(&data);
+            if entropy < report.min_entropy {
+                report.min_entropy = entropy;
+            }
+        }
+        if report.plaintext_leaks > 0 || report.name_leaks > 0 {
+            report.clean = false;
+        }
+        report.summary = if report.clean {
+            format!(
+                "{} files scanned, no plaintext content and no readable names found (min entropy {:.2} bit/byte)",
+                report.files_scanned, report.min_entropy
+            )
+        } else {
+            format!(
+                "{} leaks detected in {} files",
+                report.plaintext_leaks + report.name_leaks,
+                report.leaking_files.len()
+            )
+        };
+        Ok(report)
+    }
+
+    /// Remove every file of the store.
+    pub fn wipe(&self) -> Result<()> {
+        for directory in ["blocks", "pool", "meta"] {
+            self.backend.clear(directory)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the blinded data of a single content (the pool blocks stay
+    /// because they are shared with other contents).
+    pub fn forget(&self, torrent_key: &[u8; 32]) -> Result<()> {
+        // The stored descriptor knows which chunks exist.  Scanning the
+        // indices one by one would stop at the first gap and leave the rest
+        // of the blinded data of a cancelled content on the disk.
+        let mut indices: Vec<u64> = Vec::new();
+        match self.load_descriptor(torrent_key) {
+            Ok(stored) => {
+                for chunk in &stored.chunks {
+                    indices.push(chunk.index);
+                }
+                for index in 0..stored.descriptor.chunk_count() {
+                    indices.push(index);
+                }
+            }
+            Err(_) => {
+                // The descriptor is gone (or was never written), the indices
+                // are searched within a bound.
+                for index in 0..FORGET_SCAN_LIMIT {
+                    indices.push(index);
+                }
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            let chunk = self.block_path(&Self::chunk_name(torrent_key, index));
+            if self.backend.exists(&chunk) {
+                self.backend.remove(&chunk)?;
+            }
+        }
+        // The descriptor is removed last: it is the only file that links a
+        // chunk to its masks, and a cancellation that is interrupted can be
+        // finished with another call.
+        let name = Self::descriptor_name(torrent_key);
+        let meta = self.meta_path(&name);
+        if self.backend.exists(&meta) {
+            self.backend.remove(&meta)?;
+        }
+        // The journal of the chunks is removed as well: it links a chunk to
+        // its masks too.
+        let journal = self.journal_path(&name);
+        if self.backend.exists(&journal) {
+            self.backend.remove(&journal)?;
+        }
+        Ok(())
+    }
+}
+
+/// Locate a byte pattern inside a buffer.
+pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Shannon entropy of a buffer in bits per byte.
+pub fn shannon_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for byte in data {
+        counts[*byte as usize] += 1;
+    }
+    let total = data.len() as f64;
+    let mut entropy = 0.0;
+    for count in counts.iter() {
+        if *count == 0 {
+            continue;
+        }
+        let probability = *count as f64 / total;
+        entropy -= probability * probability.log2();
+    }
+    entropy
+}
+
+/// Derive the storage key of a content from its magnet secret.
+///
+/// The key is derived from the **secret** and not from the content id: the
+/// content id is public (it is the hash of the descriptor and travels in the
+/// magnet link and in the blind index).  A key that is derived from a public
+/// value would let anybody who knows the content id compute the names of the
+/// blinded files, which would link the directory to the content and would
+/// reveal which pool blocks belong to which chunk.
+///
+/// The secret arrives with the encrypted descriptor, that is before the first
+/// chunk is transferred, so every chunk can be blinded under the same key.
+pub fn storage_key(secret: &[u8; 20]) -> [u8; 32] {
+    derive_key(secret, b"blackbox-storage-v1")
+}
+
+/// Convenience helper used by the engine to keep a per content index of the
+/// stored chunks.
+#[derive(Default)]
+pub struct ChunkIndex {
+    entries: HashMap<u64, ChunkEntry>,
+}
+
+impl ChunkIndex {
+    /// Insert an entry.
+    pub fn insert(&mut self, entry: ChunkEntry) {
+        self.entries.insert(entry.index, entry);
+    }
+
+    /// Look up an entry.
+    pub fn get(&self, index: u64) -> Option<&ChunkEntry> {
+        self.entries.get(&index)
+    }
+
+    /// Number of stored chunks.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing is stored yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All entries in index order.
+    pub fn entries(&self) -> Vec<ChunkEntry> {
+        let mut items: Vec<ChunkEntry> = self.entries.values().cloned().collect();
+        items.sort_by_key(|entry| entry.index);
+        items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::TorrentDescriptor;
+
+    fn temp_store(name: &str) -> BlindedStore {
+        let dir = std::env::temp_dir().join(format!("blackbox-test-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        BlindedStore::open(dir, [1u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn chunks_are_stored_blinded_and_restored() {
+        let store = temp_store("chunks");
+        let key = [5u8; 32];
+        let payload: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let restored = store.get_chunk(&key, &entry).unwrap();
+        assert_eq!(restored, payload);
+
+        // The stored file must not contain the plaintext.
+        let raw = store.read_raw(&entry.block.path).unwrap();
+        assert!(find_bytes(&raw, &payload).is_none());
+        assert_eq!(entry.hash, sha3_512(&payload));
+    }
+
+    #[test]
+    fn a_chunk_with_a_short_mask_is_not_served() {
+        // A mask block that is shorter than the chunk would leave the
+        // plaintext of the missing bytes in the clear.  The store refuses to
+        // serve the chunk instead of handing out a partly readable file.
+        let store = temp_store("shortmask");
+        let key = [3u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        // The block of the pool is longer than the chunk, it is cut so that
+        // it is shorter than the chunk.
+        let block = store.read_raw(&entry.mask_a.path).unwrap();
+        assert!(block.len() > payload.len());
+        store
+            .write_raw(&entry.mask_a.path, &block[..payload.len() / 2])
+            .unwrap();
+        let error = store
+            .get_chunk(&key, &entry)
+            .expect_err("the mask of the chunk is too short");
+        assert!(
+            error.to_string().contains("mask"),
+            "unexpected error: {error}"
+        );
+        // The block of the pool is shared between the chunks: it is put
+        // back, otherwise the next chunk could pick the broken block and the
+        // test would depend on the order of the blocks.
+        store.write_raw(&entry.mask_a.path, &block).unwrap();
+        // The intact chunk is still served.
+        let entry = store.put_chunk(&key, 1, &payload).unwrap();
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+    }
+
+    #[test]
+    fn a_truncated_chunk_is_not_served() {
+        // A block that was cut on the disk is shorter than the plan of the
+        // chunk: the chunk cannot be rebuilt from it and the store must not
+        // hand out a short piece.
+        let store = temp_store("truncated");
+        let key = [23u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 239) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let raw = store.read_raw(&entry.block.path).unwrap();
+        store
+            .write_raw(&entry.block.path, &raw[..raw.len() / 2])
+            .unwrap();
+        let error = store
+            .get_chunk(&key, &entry)
+            .expect_err("the truncated chunk must not be served");
+        assert!(
+            error.to_string().contains("chunk"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_pool_does_not_confirm_a_suspected_plaintext() {
+        // An attacker who owns the pool of the masks — it is in the clear on
+        // the disk — must not be able to confirm that the store holds a file
+        // they suspect.  They can try every pair of blocks; the remainder of
+        // such a try is the keystream of the chunk, which is derived from
+        // the secret of the content.  A short repeating nonce would be
+        // recognisable here, and the attacker would be able to read the
+        // file.
+        let store = temp_store("suspect");
+        let key = [17u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let blinded = store.read_raw(&entry.block.path).unwrap();
+        let pool: Vec<String> = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .filter(|path| path.starts_with("pool/"))
+            .collect();
+        assert!(pool.len() >= 2, "the pool holds more than one block");
+        let mut confirmed = false;
+        for first in &pool {
+            for second in &pool {
+                if first == second {
+                    continue;
+                }
+                let block_a = store.read_raw(first).unwrap();
+                let block_b = store.read_raw(second).unwrap();
+                let remainder: Vec<u8> = (0..payload.len())
+                    .map(|index| {
+                        blinded[index] ^ block_a[index] ^ block_b[index] ^ payload[index]
+                    })
+                    .collect();
+                if has_short_period(&remainder, NONCE_LEN) {
+                    confirmed = true;
+                }
+            }
+        }
+        assert!(!confirmed, "the pool confirmed the suspected plaintext");
+    }
+
+    #[test]
+    fn a_chunk_cannot_be_read_without_the_secret_of_the_content() {
+        // The keystream of the mask is derived from the key of the content:
+        // a chunk that is read with another key does not come back.
+        let store = temp_store("wrongkey");
+        let key = [19u8; 32];
+        let other = [20u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 241) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+        let wrong = store.get_chunk(&other, &entry).unwrap();
+        assert_ne!(wrong, payload, "the wrong key must not read the chunk");
+        assert_ne!(wrong, vec![0u8; payload.len()]);
+    }
+
+    #[test]
+    fn descriptors_are_encrypted_at_rest() {
+        let store = temp_store("descriptor");
+        let key = [9u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Secret Documentary", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let raw = store.read_raw(&reference.path).unwrap();
+        assert!(!raw.is_empty());
+        assert!(find_bytes(&raw, b"Secret Documentary").is_none());
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.descriptor.name, "Secret Documentary");
+    }
+
+    #[test]
+    fn the_metadata_of_a_content_is_not_rewritten_for_every_chunk() {
+        // The metadata of a content used to be rewritten after every chunk:
+        // the file grew with every chunk and was written again and again, so
+        // the cost of a transfer was quadratic in the number of chunks.  The
+        // entries of the chunks live in a journal now, the file of the
+        // descriptor keeps the size it has.
+        let store = temp_store("journal");
+        let key = [7u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Journal Demo", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let before = store.read_raw(&reference.path).unwrap().len();
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..64u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            store.append_chunk_entry(&key, &entry).unwrap();
+        }
+        let after = store.read_raw(&reference.path).unwrap().len();
+        assert_eq!(
+            before, after,
+            "the file of the descriptor must not grow with the chunks"
+        );
+        // The journal holds the entries of the chunks.
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 64);
+        assert_eq!(loaded.descriptor.name, "Journal Demo");
+        // The journal is masked: it does not contain the plaintext of a
+        // chunk and it does not look like a list of records.
+        let journal = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .find(|path| path.ends_with(".chunks"))
+            .expect("the journal of the chunks");
+        let raw = store.read_raw(&journal).unwrap();
+        assert!(find_bytes(&raw, &payload).is_none());
+        assert!(find_bytes(&raw, b"Journal Demo").is_none());
+    }
+
+    #[test]
+    fn an_entry_cannot_be_moved_to_another_chunk() {
+        // Every entry of the journal is bound to the index of its chunk, so
+        // an attacker who can write to the disk cannot move an entry to a
+        // chunk that it does not describe.
+        let store = temp_store("bound");
+        let key = [27u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Bound Demo", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        store.append_chunk_entry(&key, &entry).unwrap();
+        let journal = store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .find(|path| path.ends_with(".chunks"))
+            .expect("the journal of the chunks");
+        let raw = store.read_raw(&journal).unwrap();
+        let mask = metadata_keystream(&key, 0, raw.len());
+        let plain: Vec<u8> = raw
+            .iter()
+            .zip(mask.iter())
+            .map(|(byte, mask_byte)| byte ^ mask_byte)
+            .collect();
+        // The index of the first record is the fourth byte of the header.
+        let mut moved = plain.clone();
+        moved[4..12].copy_from_slice(&7u64.to_be_bytes());
+        let mask = metadata_keystream(&key, 0, moved.len());
+        let masked: Vec<u8> = moved
+            .iter()
+            .zip(mask.iter())
+            .map(|(byte, mask_byte)| byte ^ mask_byte)
+            .collect();
+        store.write_raw(&journal, &masked).unwrap();
+        let error = store
+            .load_descriptor(&key)
+            .expect_err("the entry must not open with another index");
+        assert!(
+            error.to_string().contains("crypto"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_store_of_the_first_version_is_still_readable() {
+        // The first version of the metadata file kept the entries of the
+        // chunks in the file itself.  A store that was written by an older
+        // client must still be readable, and its entries must not be lost
+        // when the file is replaced.
+        let store = temp_store("legacy");
+        let key = [31u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Legacy Demo", b"payload", 64);
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+
+        // The file of the first version: the descriptor and the entries of
+        // the chunks in the same document.
+        let legacy = StoredTorrent {
+            descriptor: descriptor.clone(),
+            chunks: vec![entry],
+        };
+        let plaintext = serde_json::to_vec(&legacy).unwrap();
+        let aead = Aead::derive(&key, b"blackbox-descriptor-store");
+        let sealed = aead.seal(&plaintext, b"descriptor").unwrap();
+        let mut padding = vec![0u8; 32];
+        fill_random(&mut padding).unwrap();
+        let mut blinded = sealed.clone();
+        for (index, byte) in blinded.iter_mut().enumerate() {
+            *byte ^= padding[index % padding.len()];
+        }
+        let mut file = Vec::new();
+        file.extend_from_slice(&padding);
+        file.extend_from_slice(&blinded);
+        store.write_raw(&reference.path, &file).unwrap();
+
+        // The file of the first version is still readable.
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.descriptor.name, "Legacy Demo");
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), payload);
+
+        // The entries are moved to the journal when the file is replaced.
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), payload);
+    }
+
+    #[test]
+    fn audit_detects_plaintext_leaks() {
+        let store = temp_store("audit");
+        let key = [3u8; 32];
+        let payload = vec![42u8; 128];
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let clean = store.audit(&[entry.hash], &["Secret".to_string()]).unwrap();
+        assert!(clean.clean);
+
+        // Plant a plaintext file and make sure the audit notices.
+        store.write_raw("blocks/planted.blk", &payload).unwrap();
+        let dirty = store.audit(&[entry.hash], &[]).unwrap();
+        assert!(!dirty.clean);
+        assert_eq!(dirty.plaintext_leaks, 1);
+    }
+
+    #[test]
+    fn entropy_of_random_blocks_is_high() {
+        let mut data = vec![0u8; 4096];
+        fill_random(&mut data).unwrap();
+        assert!(shannon_entropy(&data) > 7.5);
+    }
+
+    #[test]
+    fn the_pool_is_shared_between_contents() {
+        // The pool is shared, so its size does not reveal how many chunks a
+        // content has.
+        let store = temp_store("shared-pool");
+        let first = [11u8; 32];
+        let second = [12u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..8u64 {
+            store.put_chunk(&first, index, &payload).unwrap();
+        }
+        let after_first = store.stats().unwrap();
+        store.put_chunk(&second, 0, &payload).unwrap();
+        let after_second = store.stats().unwrap();
+        assert_eq!(after_first.pool_blocks, after_second.pool_blocks);
+        assert!(after_first.pool_blocks <= POOL_BLOCKS);
+        // The chunks of the second content live in the same pool.
+        assert!(after_second.blocks > after_first.blocks);
+    }
+
+    #[test]
+    fn the_two_masks_of_a_chunk_are_different() {
+        // Two masks that are the same block would cancel each other out and
+        // the plaintext would reach the disk.
+        let store = temp_store("masks");
+        let key = [13u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..16u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            assert_ne!(entry.mask_a.path, entry.mask_b.path);
+            let raw = store.read_raw(&entry.block.path).unwrap();
+            assert!(find_bytes(&raw, &payload).is_none());
+            assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn the_mask_of_a_chunk_is_unique() {
+        // The blocks of the pool are shared, so two chunks can pick the same
+        // pair of blocks.  The keystream has to make the effective mask of
+        // every chunk different, otherwise a known plaintext would reveal
+        // the mask of every other chunk that uses the same pair.
+        let store = temp_store("unique-mask");
+        let key = [21u8; 32];
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut masks = Vec::new();
+        for index in 0..24u64 {
+            let entry = store.put_chunk(&key, index, &payload).unwrap();
+            let block_a = store.read_raw(&entry.mask_a.path).unwrap();
+            let block_b = store.read_raw(&entry.mask_b.path).unwrap();
+            let keystream = chunk_keystream(&key, &entry.nonce, entry.index, payload.len());
+            let mask = BlindedStore::effective_mask(&block_a, &block_b, &keystream, payload.len());
+            assert_eq!(mask.len(), payload.len());
+            // The mask is not the plaintext and it is not the same twice.
+            assert_ne!(mask, payload);
+            assert!(!masks.contains(&mask));
+            masks.push(mask);
+        }
+    }
+
+    #[test]
+    fn the_pool_never_grows_beyond_its_size() {
+        // The number of blocks of the pool must not depend on the number of
+        // chunks that are stored, otherwise the size of the store would
+        // reveal how big a content is.
+        let store = temp_store("pool-bound");
+        let key = [19u8; 32];
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..40u64 {
+            store.put_chunk(&key, index, &payload).unwrap();
+        }
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.pool_blocks, POOL_BLOCKS);
+    }
+
+    #[test]
+    fn the_storage_key_depends_on_the_secret() {
+        // The content id is public, the key of the store must not be derived
+        // from it: anybody who knows the content id could otherwise compute
+        // the names of the blinded files and read the store.
+        let first = storage_key(&[1u8; 20]);
+        let second = storage_key(&[2u8; 20]);
+        assert_ne!(first, second);
+        assert_ne!(first, [0u8; 32]);
+
+        // Two contents with the same secret share the key, the files of one
+        // content cannot be mistaken for the files of another one.
+        let store = temp_store("key-privacy");
+        let payload: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let one = store.put_chunk(&first, 0, &payload).unwrap();
+        let two = store.put_chunk(&second, 0, &payload).unwrap();
+        assert_ne!(one.block.path, two.block.path);
+    }
+
+    #[test]
+    fn forgetting_a_content_removes_every_chunk() {
+        // A gap in the chunk indices must not leave blinded files behind.
+        let store = temp_store("forget");
+        let key = [17u8; 32];
+        let payload: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+        let first = store.put_chunk(&key, 0, &payload).unwrap();
+        let third = store.put_chunk(&key, 2, &payload).unwrap();
+        let descriptor = TorrentDescriptor::from_bytes("demo", &payload, 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        store.append_chunk_entry(&key, &first).unwrap();
+        store.append_chunk_entry(&key, &third).unwrap();
+        assert!(store
+            .list_files()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("blocks/")));
+
+        store.forget(&key).unwrap();
+        // Nothing of the content is left, only the shared pool.
+        for path in store.list_files().unwrap() {
+            assert!(path.starts_with("pool/"), "{path} was not removed");
+        }
+    }
+}

@@ -1,4 +1,4 @@
-// The landing site of Whorrent.
+// The landing site of BlackBox.
 //
 // The page shows the mark of the brand and plays the intro of the brand.
 // The intro is the very same Lottie document that the Android client
@@ -16,7 +16,7 @@ const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 // The same limit as the application: the intro never blocks the client.
 const INTRO_TIMEOUT_MILLIS = 8000;
 
-const ANIMATION_URL = './brand/whorrent-logo-intro.json';
+const ANIMATION_URL = './brand/blackbox-logo-intro.json';
 
 /** Draws the mark of the brand into a container of the page. */
 function renderMark(container) {

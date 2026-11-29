@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/whorrent-core",
-    "crates/whorrent-ffi",
-    "crates/whorrent-node",
-    "crates/whorrent-wasm",
+    "crates/blackbox-core",
+    "crates/blackbox-ffi",
+    "crates/blackbox-node",
+    "crates/blackbox-wasm",
 ]
 
 [workspace.package]
@@ -12,7 +12,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/AndrexTheDev/whorrent"
+repository = "https://github.com/AndrexTheDev/blackbox"
 
 [profile.release]
 opt-level = 3
