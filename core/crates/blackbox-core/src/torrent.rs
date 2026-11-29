@@ -139,6 +139,11 @@ impl Magnet {
         let mut provider_node = None;
         let mut provider_route = None;
         let mut descriptor_id = None;
+        // A magnet link names one content.  A link that names two of them
+        // is ambiguous: the secret of one content would be paired with the
+        // content id of the other, and the client would look for a
+        // descriptor that does not exist.  Such a link is refused.
+        let mut named_content = false;
         let query = trimmed
             .strip_prefix("magnet:?")
             .unwrap_or_else(|| trimmed.strip_prefix("magnet:").unwrap_or(trimmed));
@@ -150,6 +155,14 @@ impl Magnet {
             match key {
                 "xt" => {
                     let raw = value.trim_start_matches("urn:");
+                    if raw.starts_with("whr:") || raw.starts_with("btih:") {
+                        if named_content {
+                            return Err(Error::InvalidArgument(
+                                "the magnet link names two contents".into(),
+                            ));
+                        }
+                        named_content = true;
+                    }
                     if let Some(rest) = raw.strip_prefix("whr:") {
                         // The token states the number of bytes that follow:
                         // the content id and the secret.  The field has a
@@ -546,6 +559,29 @@ mod tests {
     fn legacy_btih_magnets_are_accepted() {
         let parsed = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
         assert_ne!(parsed.info_hash, [0u8; CONTENT_ID_LEN]);
+    }
+
+    #[test]
+    fn a_magnet_that_names_two_contents_is_refused() {
+        // A magnet link names one content.  A link that names two of them
+        // would pair the secret of one content with the content id of the
+        // other, and the client would look for a descriptor that does not
+        // exist.  The link is refused with a reason instead.
+        let whr = format!("urn:whr:0052{}", "00".repeat(52));
+        let uri = format!("magnet:?xt={whr}&xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
+        let error = Magnet::parse(&uri).expect_err("two contents are ambiguous");
+        assert!(
+            error.to_string().contains("two contents"),
+            "unexpected error: {error}"
+        );
+
+        // The order of the two tokens does not matter.
+        let uri = format!("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt={whr}");
+        assert!(Magnet::parse(&uri).is_err());
+
+        // A link that names one content is still fine.
+        let uri = format!("magnet:?xt={whr}");
+        assert!(Magnet::parse(&uri).is_ok());
     }
 
     #[test]
