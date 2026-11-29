@@ -219,6 +219,18 @@ impl EngineConfig {
                 self.index_shards
             )));
         }
+        // The split PIR is only private with two independent operators: one
+        // operator sees the whole query.  A configuration that asks for
+        // fewer shards is refused with a reason instead of being raised
+        // in silence, so that a client does not believe it has the
+        // privacy it configured.
+        if self.index_shards < 2 {
+            return Err(Error::InvalidArgument(format!(
+                "the configuration asks for {} index shards, the split PIR needs two independent \
+                 operators",
+                self.index_shards
+            )));
+        }
         if !self.jitter_rate.is_finite() || self.jitter_rate < 0.0 {
             return Err(Error::InvalidArgument(
                 "the number of messages per second has to be a finite number".into(),
@@ -560,10 +572,12 @@ impl Engine {
         // The client refreshes its routing table from the directory.
         client.refresh_routing_table()?;
 
-        // Index shards: two independent in process operators.
+        // Index shards: two independent in process operators.  The
+        // configuration was checked already, so the number of shards is at
+        // least two.
         let (shards, catalogue) = build_demo_catalogue(
             &seed_bytes,
-            config.index_shards.max(2),
+            config.index_shards,
             provider.identity.node_id,
             provider_route.route_id,
         );
@@ -1865,6 +1879,27 @@ mod tests {
         // The default configuration is accepted.
         let engine = Engine::new(temp_config("default")).unwrap();
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_configuration_with_one_index_shard_is_refused() {
+        // The split PIR is only private with two independent operators: a
+        // single operator sees the whole query and therefore the keyword.
+        // A configuration that asks for one shard was raised to two in
+        // silence, so a client believed it had the privacy it configured.
+        // It is refused with a reason now.
+        let error = match Engine::new(EngineConfig {
+            index_shards: 1,
+            ..temp_config("one-shard")
+        }) {
+            Ok(_) => panic!("one shard cannot be private"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("shards"), "unexpected error: {error}");
+        assert!(
+            error.contains("two"),
+            "the reason has to name the number of operators: {error}"
+        );
     }
 
     #[test]

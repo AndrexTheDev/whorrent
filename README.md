@@ -554,6 +554,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::a_store_that_cannot_be_read_is_reported_as_an_error` | a store that cannot be read is not an empty store: the reason reaches the user instead of "zero bytes on the disk" |
 | `engine::tests::an_audit_that_failed_is_tried_again` | a forensic audit that failed is tried again: a failure that is over is not reported for the whole lifetime of the client |
 | `engine::tests::an_export_that_cannot_be_moved_leaves_no_cleartext_behind` | the export is the one place where cleartext reaches the disk: a file that cannot be moved into place leaves no cleartext behind |
+| `engine::tests::a_configuration_with_one_index_shard_is_refused` | a single operator sees the whole query: a configuration that asks for one shard is refused instead of being raised to two in silence |
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
@@ -629,7 +630,10 @@ These are not footnotes, they are the most important part of this document.
 3. **The discovery plane is a split PIR, not a single server PIR.**  Two
    independent operators are required.  If they collude, the keyword is
    exposed.  The single operator fallback hashes the keyword, which protects
-   the keyword but not the query pattern.
+   the keyword but not the query pattern.  A configuration that asks for
+   fewer than two shards is refused with a reason: a single operator sees
+   the whole query, and a client that was raised to two shards in silence
+   would believe in a privacy it does not have.
 4. **The network operator still sees the addresses of the first hop.**  A
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
