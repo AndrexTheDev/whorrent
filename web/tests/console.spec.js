@@ -203,6 +203,40 @@ test.describe('BlackBox core in the browser', () => {
         await expect(results).not.toContainText('No result');
     });
 
+    test('a refused restart shows its reason', async ({ page }) => {
+        // A start that the core refuses has to name the reason: the user
+        // has to know what to change.  The console that ignored the
+        // refusal would keep the old engine and say nothing about it.
+        const outcome = await page.evaluate(async () => {
+            const previous = window.__blackboxState.engine;
+            window.__blackboxState.startEngine = () => {
+                throw new Error('the configuration asks for 1 index shards');
+            };
+            document.getElementById('apply-settings').click();
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            let working = 'the engine does not work';
+            try {
+                previous.listTorrents();
+                working = 'the engine still works';
+            } catch (error) {
+                working = 'the engine was released';
+            }
+            return {
+                state: document.getElementById('engine-state').textContent,
+                notice: document.getElementById('settings-notice').textContent,
+                working,
+            };
+        });
+
+        expect(outcome.state).toContain('1 index shards');
+        expect(outcome.notice).toContain('1 index shards');
+        // The engine that ran before is still the one that runs: a
+        // refused restart does not take the console down.
+        expect(outcome.working).toBe('the engine still works');
+        // The refusal did not escape as an exception of the page.
+        expect(pageFailures.join(' | ')).toBe('');
+    });
+
     test('the engine that is replaced is released', async ({ page }) => {
         // The engine of the console lives in the memory of the module of
         // the browser.  An engine that is replaced but not released stays

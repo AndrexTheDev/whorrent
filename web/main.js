@@ -20,6 +20,11 @@ const state = {
     torrents: null,
     // The results of the last search, for the same reason.
     hits: null,
+    // The start of the engine is a function of the state, and not a call
+    // that is written where it is used: the test suite has to be able to
+    // make a start fail, because a refused start has to show its reason
+    // and the core does not refuse the settings of the console.
+    startEngine: (config) => BlackBoxEngine.start(JSON.stringify(config)),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -365,19 +370,33 @@ function releaseEngine(engine) {
 
 async function applySettings() {
     state.privacy = $('privacy-level').value;
-    const config = engineConfig();
-    config.privacy = state.privacy;
-    config.background_threads = false;
-    // The new engine is built first: a start that fails leaves the console
-    // with the engine that runs, and the reason of the failure is shown.
+    const notice = $('settings-notice');
+    let engine;
+    try {
+        const config = engineConfig();
+        config.privacy = state.privacy;
+        config.background_threads = false;
+        // The new engine is built first: a start that fails leaves the
+        // console with the engine that runs, and the reason of the failure
+        // is shown.
+        engine = state.startEngine(config);
+    } catch (error) {
+        // The core refused the configuration.  The reason is shown, and the
+        // engine that runs stays the one that ran before: the user has to
+        // know that the console still works and what to change.
+        const reason = String(error);
+        setEngineState(reason, 'error');
+        if (notice) {
+            notice.textContent = `The engine was not restarted: ${reason}`;
+        }
+        return;
+    }
     const previous = state.engine;
-    const engine = BlackBoxEngine.start(JSON.stringify(config));
     state.engine = engine;
     releaseEngine(previous);
     // The engine that is replaced knows nothing about the transfers of its
     // predecessor.  The screen must not show them any more and the user
     // has to know that the transfers were stopped.
-    const notice = $('settings-notice');
     if (notice) {
         notice.textContent =
             'The engine was restarted. The transfers were stopped and their blinded data ' +
@@ -508,7 +527,7 @@ async function boot() {
         const config = engineConfig();
         config.background_threads = false;
         state.config = config;
-        state.engine = BlackBoxEngine.start(JSON.stringify(config));
+        state.engine = state.startEngine(config);
         $('core-version').textContent = `core ${BlackBoxEngine.version()}`;
         $('settings-about').textContent =
             'BlackBox - anonymous torrents does not implement the BitTorrent wire protocol. Content is ' +
