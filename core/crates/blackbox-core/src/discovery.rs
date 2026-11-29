@@ -534,7 +534,7 @@ impl DiscoveryClient {
         // queries of the shards are round trips over the network, and a
         // lock that is held across them would serialise every query of the
         // client behind the slowest one.
-        let (first, second, mut scalars_a) = {
+        let (first, second, scalars_a) = {
             let mut rng = crate::guard::lock(&self.rng);
             let first = rng.below(self.shards.len());
             let mut second = rng.below(self.shards.len());
