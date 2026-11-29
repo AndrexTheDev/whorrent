@@ -578,6 +578,7 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind |
+| `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port |
 | `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
 
 ### The measurement of a transfer

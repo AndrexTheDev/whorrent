@@ -380,24 +380,42 @@ fn search(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Run an index shard that speaks the shard protocol over TCP.
-fn index_server(args: &[String]) -> Result<(), String> {
+/// Read the arguments of the index command.
+///
+/// The shard listens on a port of the loopback interface.  A port that is
+/// not a number is a mistake of the caller, and it is named instead of
+/// being turned into the default port.
+fn parse_index_args(args: &[String]) -> Result<u16, String> {
     let mut port = 9000u16;
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--port" {
             index += 1;
-            port = args
+            let value = args
                 .get(index)
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| "invalid port".to_string())?;
+                .ok_or_else(|| "--port needs a port number".to_string())?;
+            port = value
+                .parse()
+                .map_err(|_| format!("--port needs a port number, not '{value}'"))?;
         }
         index += 1;
     }
+    Ok(port)
+}
+
+/// Run an index shard that speaks the shard protocol over TCP.
+fn index_server(args: &[String]) -> Result<(), String> {
+    let port = parse_index_args(args)?;
     let db = demo_shard_db();
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    // The port that is announced is the port that is really open: a client
+    // that asked for the port zero got a free one from the system, and
+    // the address of the shard is what it needs to know.
+    let address = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?;
     println!(
-        "index shard listening on 127.0.0.1:{port} with {} slots",
+        "index shard listening on {address} with {} slots",
         db.slot_count()
     );
     // The number of the connections that are served at the same time is
@@ -573,5 +591,29 @@ mod tests {
             !directory.exists(),
             "the wipe must not create the store it erases"
         );
+    }
+
+    #[test]
+    fn the_port_of_the_index_shard_is_read() {
+        // The port that the shard listens on is the port that the caller
+        // asked for, and a port that is not a number is named instead of
+        // being turned into the default port.
+        assert_eq!(
+            parse_index_args(&args(&["--port", "9100"])).expect("the port is read"),
+            9100
+        );
+        assert_eq!(
+            parse_index_args(&args(&[])).expect("the default port is used"),
+            9000
+        );
+        let error = parse_index_args(&args(&["--port", "not-a-port"]))
+            .expect_err("the port is not a number");
+        assert!(error.contains("--port"), "unexpected error: {error}");
+        let error = parse_index_args(&args(&["--port"])).expect_err("the port is missing");
+        assert!(error.contains("--port"), "unexpected error: {error}");
+        // A port that does not fit into the port of a socket is refused as
+        // well, and not silently turned into the default port.
+        let error = parse_index_args(&args(&["--port", "70000"])).expect_err("the port is too big");
+        assert!(error.contains("--port"), "unexpected error: {error}");
     }
 }
