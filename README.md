@@ -352,7 +352,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 |---|---|
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
-| `cargo clippy --workspace --all-targets` | the linter runs over the whole workspace; the step is advisory, so a finding does not fail the pipeline |
+| `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `whorrent-node selftest` | the eight adversarial scenarios hold |
 | `whorrent-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `whorrent-node bench` | the traffic of a transfer is measured and published as a notice of the run |
@@ -429,9 +429,9 @@ protocol and not the machine:
   packets relayed   : 10
   packets on the wire: 21
   onion layers      : 21
-  bytes on the wire : 225474
-  wire overhead     : 2.294 of the payload
-  wall clock        : 0.592 s
+  bytes on the wire : 225400
+  wire overhead     : 2.293 of the payload
+  wall clock        : 0.585 s
 ```
 
 The overhead is above two because the answer of a batch travels twice: once
@@ -443,7 +443,9 @@ as much.
 
 The measurement is part of the pipeline, and the numbers are published as a
 notice of the run, so the traffic of a transfer can be read without the log
-of the runner.
+of the runner.  The numbers of the run above are the numbers of the last
+green pipeline; the wall clock is the only one of them that depends on the
+machine.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
