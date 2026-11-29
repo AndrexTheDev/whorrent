@@ -11,6 +11,11 @@ const state = {
     engine: null,
     config: null,
     privacy: 'balanced',
+    // The diagnostics of the last read.  They stay on the screen when a
+    // later read fails, and the reason of the failure is shown next to
+    // them: the numbers are the ones of the last read, not the ones of
+    // the engine now.
+    diagnostics: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -195,16 +200,26 @@ async function refreshTransfers() {
 
 // --------------------------------------------------------------- privacy ---
 
-function renderPrivacy(diagnostics) {
-    if (!diagnostics) return;
-    facts('privacy-transport', [
+function renderPrivacy(diagnostics, reason) {
+    if (!diagnostics) {
+        // Nothing was ever read: only the reason is shown.
+        facts('privacy-transport', reason ? [['Read error', reason]] : []);
+        return;
+    }
+    const transport = [
         ['Engine status', 'running'],
         ['Privacy level', diagnostics.privacy],
         ['Hops per compiled route', diagnostics.hops],
         ['Padded frame size', diagnostics.frame_size > 0 ? `${diagnostics.frame_size} B` : 'off'],
         ['Mid latency shaping', diagnostics.mid_latency ? 'active' : 'off'],
         ['Routing table', `${diagnostics.routing_table} nodes`],
-    ]);
+    ];
+    // The numbers above are the ones of the last read: a read that failed
+    // says so, so that they are not read as the state of the engine now.
+    if (reason) {
+        transport.unshift(['Read error', reason]);
+    }
+    facts('privacy-transport', transport);
     facts('privacy-discovery', [
         ['Mode', diagnostics.discovery_mode],
         ['Index shards', diagnostics.index_shards],
@@ -321,9 +336,14 @@ async function applySettings() {
 async function refreshDiagnostics() {
     const payload = parse(state.engine.diagnostics());
     if (payload.ok) {
-        renderPrivacy(payload.value);
+        state.diagnostics = payload.value;
         window.__blackboxDiagnostics = payload.value;
+        renderPrivacy(state.diagnostics, null);
+        return;
     }
+    // The read failed: the numbers that are on the screen are the ones of
+    // the last read, and the reason is shown next to them.
+    renderPrivacy(state.diagnostics, describeError(payload));
 }
 
 async function refreshAll() {
@@ -453,6 +473,9 @@ async function boot() {
         // The rendering of the self test is exposed too: a self test that
         // the core refused has to show its reason.
         window.__blackboxRenderAudit = renderAudit;
+        // The rendering of the diagnostics is exposed as well: a read that
+        // the core refused has to show its reason.
+        window.__blackboxRenderPrivacy = renderPrivacy;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

@@ -165,6 +165,18 @@ test.describe('BlackBox core in the browser', () => {
         await expect(results).not.toContainText('did not run yet');
     });
 
+    test('a refused read of the diagnostics shows its reason', async ({ page }) => {
+        // The numbers of the privacy screen are the ones of the last read.
+        // A read that failed has to say so, otherwise the user reads stale
+        // numbers as the state of the engine now.
+        await page.evaluate(() => {
+            window.__blackboxRenderPrivacy(null, 'the engine did not answer');
+        });
+
+        const transport = page.locator('#privacy-transport');
+        await expect(transport).toContainText('the engine did not answer');
+    });
+
     test('the blinded store can be erased', async ({ page }) => {
         // The store of the engine outlives the engine: the files that a
         // restart leaves behind cannot be removed with a cancellation.
