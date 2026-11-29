@@ -42,7 +42,13 @@ fun TransfersScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier)
         ) {
             if (torrents.isEmpty()) {
                 Text(
-                    text = "No transfers yet - start with a blind search.",
+                    // A read that failed did not answer: the screen must
+                    // not claim that there is nothing on the disk.
+                    text = if (error != null) {
+                        "The last read of the transfers did not answer, the reason is below."
+                    } else {
+                        "No transfers yet - start with a blind search."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

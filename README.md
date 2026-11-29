@@ -421,7 +421,10 @@ is refused by the core, and its reason is shown.
 
 The numbers of the privacy screen are the ones of the last read.  A read
 that failed says so on that screen, otherwise the user reads stale numbers
-as the state of the engine now.
+as the state of the engine now.  The screens of the search and of the
+transfers say the same about a read that did not answer: they do not claim
+that the index found nothing and that the disk is empty, because nobody
+knows that after a failed read.
 
 ### The site and the browser QA console
 

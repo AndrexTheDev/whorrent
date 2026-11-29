@@ -87,7 +87,16 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
         }
 
         if (hits.isEmpty()) {
-            SectionCard(title = "Results", subtitle = "No content matched the query yet.") {}
+            SectionCard(
+                title = "Results",
+                // A search that failed did not answer: the screen must
+                // not claim that the index found nothing.
+                subtitle = if (error != null) {
+                    "The last search did not answer, the reason is above."
+                } else {
+                    "No content matched the query yet."
+                }
+            ) {}
         } else {
             SectionCard(
                 title = "Results",
