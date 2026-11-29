@@ -47,12 +47,22 @@ test.describe('the landing site', () => {
         // The animation is drawn: one group per piece of the mark.
         await expect(page.locator('#intro-mark svg g')).toHaveCount(10);
 
-        // The arrow moves while the intro is on the screen.
-        const arrow = page.locator('#intro-mark svg g').last();
-        const before = await arrow.getAttribute('transform');
-        await page.waitForTimeout(400);
-        const after = await arrow.getAttribute('transform');
-        expect(after, 'the animation does not move').not.toBe(before);
+        // The first piece of the box turns into its place while the intro is
+        // on the screen.  It starts turned by fourteen degrees and ends
+        // straight, so the end of its movement proves that the animation
+        // runs.
+        const piece = page.locator('#intro-mark svg g[data-layer="back-left"]');
+        await expect(piece).toHaveCount(1);
+        await expect
+            .poll(async () => piece.getAttribute('transform'), { timeout: 15000 })
+            .toContain('rotate(0)');
+
+        // The arrow drops into the opening and becomes visible.
+        const arrow = page.locator('#intro-mark svg g[data-layer="arrow"]');
+        await expect(arrow).toHaveCount(1);
+        await expect
+            .poll(async () => Number(await arrow.getAttribute('opacity')), { timeout: 15000 })
+            .toBeGreaterThan(90);
 
         // The intro gives the page back on its own.
         await expect(intro).toBeHidden({ timeout: 20000 });

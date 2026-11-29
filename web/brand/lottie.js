@@ -167,6 +167,9 @@ export class LottiePlayer {
                 continue;
             }
             const group = document.createElementNS(SVG_NAMESPACE, 'g');
+            // The name of the layer is kept in the page, so that the
+            // animation can be inspected and tested.
+            group.setAttribute('data-layer', layer.nm);
             const path = document.createElementNS(SVG_NAMESPACE, 'path');
             path.setAttribute('d', shapePath(shape.path));
             path.setAttribute('fill', fillColour(shape.fill));
