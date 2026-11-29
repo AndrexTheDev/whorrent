@@ -1430,9 +1430,22 @@ impl Engine {
             }
             Err(error) => {
                 // The cleartext of a half written file must not stay on the
-                // disk.
-                let _ = std::fs::remove_file(&temporary);
-                Err(error)
+                // disk.  A file that could not be removed is named, so
+                // that the user knows that cleartext is left where it
+                // should not be.
+                match std::fs::remove_file(&temporary) {
+                    Ok(()) => Err(error),
+                    // The file was never written: there is nothing to
+                    // remove and nothing to report.
+                    Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(error),
+                    Err(cleanup) => Err(Error::Io(std::io::Error::new(
+                        cleanup.kind(),
+                        format!(
+                            "{error} - the half written file at {} could not be removed: {cleanup}",
+                            temporary.display()
+                        ),
+                    ))),
+                }
             }
         }
     }
@@ -1483,8 +1496,25 @@ fn move_into_place(temporary: &std::path::Path, target: &std::path::Path) -> Res
     match std::fs::rename(temporary, target) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let _ = std::fs::remove_file(temporary);
-            Err(Error::Io(error))
+            // The file that could not be moved holds the cleartext of the
+            // content.  A file that could not be removed is named, so that
+            // the user knows that cleartext is left where it should not
+            // be.
+            match std::fs::remove_file(temporary) {
+                Ok(()) => Err(Error::Io(error)),
+                // The file is already gone: there is nothing to remove and
+                // nothing to report.
+                Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {
+                    Err(Error::Io(error))
+                }
+                Err(cleanup) => Err(Error::Io(std::io::Error::new(
+                    cleanup.kind(),
+                    format!(
+                        "{error} - the cleartext at {} could not be removed: {cleanup}",
+                        temporary.display()
+                    ),
+                ))),
+            }
         }
     }
 }
@@ -2323,6 +2353,59 @@ mod tests {
         })
         .count();
         assert_eq!(leftovers, 0, "no temporary file may stay behind");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn an_export_that_cannot_be_moved_leaves_no_cleartext_behind() {
+        // The cleartext of a finished export waits in the temporary file
+        // until it is moved into place.  A move that fails must not leave
+        // the cleartext of the content on the disk.
+        let engine = Engine::new(temp_config("export-move")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The transfer runs until every chunk is stored.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+
+        // The target is a directory: the file cannot be moved into its
+        // place.
+        let target = std::env::temp_dir().join("blackbox-engine-export-move");
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&target).expect("the directory is created");
+        let error = engine
+            .export(&status.id, &target)
+            .expect_err("a directory cannot be replaced by a file");
+        assert!(!error.to_string().is_empty(), "the reason has to be named");
+
+        // The cleartext of the content is not left behind.
+        let leftovers = std::fs::read_dir(
+            target
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("blackbox-engine-export-move.blackbox-part")
+        })
+        .count();
+        assert_eq!(leftovers, 0, "no temporary file may stay behind");
+        let _ = std::fs::remove_dir_all(&target);
         engine.shutdown();
     }
 
