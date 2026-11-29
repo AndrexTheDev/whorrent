@@ -1577,4 +1577,41 @@ mod tests {
             "unexpected error: {error}"
         );
     }
+
+    #[test]
+    fn a_damaged_journal_never_panics() {
+        // Every byte of the journal can be anything: the reader has to
+        // refuse it with an ordinary error, it must never slice out of it
+        // and it must never read the same record twice.  The bytes come
+        // from a fixed generator, so a failure is reproducible.
+        fn next(state: &mut u32) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state
+        }
+        let store = temp_store("damaged-journal-fuzz");
+        let key = [29u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Damaged", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let name = BlindedStore::descriptor_name(&key);
+        let path = store.journal_path(&name);
+        let mut state = 0x0bad_c0deu32;
+        for round in 0..256usize {
+            let mut record = Vec::with_capacity(round % 40);
+            for _ in 0..(round % 40) {
+                record.push((next(&mut state) >> 16) as u8);
+            }
+            // The journal is masked, the reader unmasks it before it
+            // reads the lengths: the bytes on the disk are the ones of the
+            // test.
+            let mask = metadata_keystream(&key, 0, record.len());
+            for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+                *byte ^= *mask_byte;
+            }
+            store.write_raw(&path, &record).unwrap();
+            // The journal may be refused, it must never panic.
+            let _ = store.load_descriptor(&key);
+        }
+    }
 }

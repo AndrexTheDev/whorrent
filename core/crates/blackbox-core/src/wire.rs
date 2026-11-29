@@ -650,4 +650,35 @@ mod tests {
         error.extend_from_slice(&largest);
         assert!(decode(&error, 1).is_err());
     }
+
+    #[test]
+    fn a_malformed_message_never_panics() {
+        // Every byte of a message is chosen by the peer that sends it.
+        // The decoder has to refuse all of them with an ordinary error
+        // and must never slice out of the message.  The bytes are drawn
+        // from a fixed generator, so a failure is reproducible.
+        fn next(state: &mut u32) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state
+        }
+        let mut state = 0x1234_5678u32;
+        for round in 0..4096usize {
+            let mut raw = Vec::with_capacity(round % 48);
+            for _ in 0..(round % 48) {
+                raw.push((next(&mut state) >> 16) as u8);
+            }
+            if raw.len() < 2 {
+                continue;
+            }
+            // The tag of the compact format, so that the decoder does not
+            // take the bytes for a JSON document.
+            raw[0] = COMPACT_TAG;
+            // The decoder may accept the message or refuse it, but it must
+            // not panic: a peer that sends nonsense must not be able to
+            // stop the receiver.
+            let _ = decode(&raw, 1);
+        }
+    }
 }
