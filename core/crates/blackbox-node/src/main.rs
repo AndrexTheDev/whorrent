@@ -206,10 +206,15 @@ fn demo() -> Result<(), String> {
 /// Measure the throughput of a transfer.
 ///
 /// The measurement runs inside the simulator of the engine: no socket is
-/// opened and the numbers are reproducible.  The privacy level is
-/// `standard`, so the numbers describe the protocol and not the traffic
-/// analysis defence: the frames are not padded and the sender does not
-/// wait.
+/// opened, so the numbers describe the protocol and not the machine.  The
+/// privacy level is `standard`, so the numbers describe the protocol and
+/// not the traffic analysis defence: the frames are not padded and the
+/// sender does not wait.
+///
+/// The traffic moves a little from run to run: the seed of the run draws
+/// the private route, and a route with more hops costs more onion layers
+/// and more bytes on the wire.  The overhead stays far below the bound of
+/// eight that the regression of the engine checks.
 fn bench() -> Result<(), String> {
     let data_dir = std::env::temp_dir().join("blackbox-bench");
     let _ = std::fs::remove_dir_all(&data_dir);
