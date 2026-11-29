@@ -155,7 +155,7 @@ pub struct SimNetwork {
 impl SimNetwork {
     /// Create a network with the given seed.
     pub fn new(seed: [u8; 32]) -> Self {
-            SimNetwork {
+        SimNetwork {
             inner: Arc::new(Mutex::new(SimState {
                 clock: 0,
                 rng: SeededRng::from_seed(seed),

@@ -392,8 +392,10 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     if len > MAX_SHARD_REQUEST {
         return Ok(());
     }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    // The body is read in pieces instead of being reserved: a client that
+    // announces sixteen megabytes and sends nine bytes must not make the
+    // shard hold sixteen megabytes of memory.
+    let payload = blackbox_core::discovery::read_framed_body(&mut stream, len)?;
     let body = match opcode {
         0x01 => (db.slot_count() as u32).to_le_bytes().to_vec(),
         0x02 => db.answer(&payload).unwrap_or_default(),

@@ -62,6 +62,31 @@ pub const SHARD_MAGIC: &[u8; 4] = b"WPIR";
 pub const MAX_INDEX_SLOTS: usize = 1 << 20;
 /// Largest keyword directory the client accepts (16 MiB).
 pub const MAX_KEYWORD_DIRECTORY: usize = 16 * 1024 * 1024;
+/// Size of the piece that a framed body is read in.
+pub const FRAME_PIECE: usize = 64 * 1024;
+
+/// Read a framed body of a known length without trusting the length.
+///
+/// The length of a body is announced by the peer, so it must never be
+/// turned into a reservation: a peer that announces sixteen megabytes
+/// and sends nine bytes would otherwise make the reader hold sixteen
+/// megabytes of memory for a body that never arrives.  The body is read
+/// in pieces of at most [`FRAME_PIECE`] bytes instead, so the memory it
+/// uses grows with the bytes that really arrive.
+///
+/// The caller bounds the length before it calls this function.
+pub fn read_framed_body<R: Read>(reader: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(len.min(FRAME_PIECE));
+    let mut piece = vec![0u8; FRAME_PIECE.min(len.max(1))];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(piece.len());
+        reader.read_exact(&mut piece[..take])?;
+        body.extend_from_slice(&piece[..take]);
+        remaining -= take;
+    }
+    Ok(body)
+}
 
 /// One entry of the replicated index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,8 +363,10 @@ impl TcpShard {
         if len > 16 * 1024 * 1024 {
             return Err(Error::Protocol("shard response too large".into()));
         }
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body)?;
+        // The body is read in pieces: the length comes from the shard, a
+        // shard that announces a huge body and sends nothing must not
+        // make the client hold that memory.
+        let body = read_framed_body(&mut stream, len)?;
         Ok(body)
     }
 }
@@ -800,5 +827,82 @@ mod tests {
             error.to_string().contains("directory"),
             "unexpected error: {error}"
         );
+    }
+
+    /// A reader that hands out a fixed number of bytes and then stops.
+    ///
+    /// It remembers the largest buffer it was asked to fill, so a test can
+    /// see how much memory the reader of a body is willing to reserve.
+    struct ShortReader {
+        data: Vec<u8>,
+        largest_read: usize,
+    }
+
+    impl Read for ShortReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.largest_read = self.largest_read.max(buffer.len());
+            if self.data.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the peer stopped talking",
+                ));
+            }
+            let take = buffer.len().min(self.data.len());
+            buffer[..take].copy_from_slice(&self.data[..take]);
+            self.data.drain(..take);
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn a_body_is_read_in_pieces_and_is_not_reserved() {
+        // The length of a body comes from the peer.  A peer that announces
+        // sixteen megabytes and sends nine bytes must not make the reader
+        // reserve sixteen megabytes of memory: the body is read in pieces,
+        // and the memory grows with the bytes that really arrive.
+        let mut reader = ShortReader {
+            data: vec![7u8; 9],
+            largest_read: 0,
+        };
+        let outcome = read_framed_body(&mut reader, 16 * 1024 * 1024);
+        assert!(
+            outcome.is_err(),
+            "a body that does not arrive is an error"
+        );
+        assert!(
+            reader.largest_read <= FRAME_PIECE,
+            "the reader asked for {} bytes at once",
+            reader.largest_read
+        );
+    }
+
+    #[test]
+    fn a_body_that_arrives_is_read_completely() {
+        // The reader does not lose a byte of a body that really arrives.
+        let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+        let mut reader = ShortReader {
+            data: payload.clone(),
+            largest_read: 0,
+        };
+        let body = read_framed_body(&mut reader, payload.len()).expect("the body arrives");
+        assert_eq!(body, payload);
+        assert!(
+            reader.largest_read <= FRAME_PIECE,
+            "the reader asked for {} bytes at once",
+            reader.largest_read
+        );
+    }
+
+    #[test]
+    fn an_empty_body_is_read_without_a_piece() {
+        // A body of zero bytes is legitimate, it must not make the reader
+        // ask for anything at all.
+        let mut reader = ShortReader {
+            data: Vec::new(),
+            largest_read: 0,
+        };
+        let body = read_framed_body(&mut reader, 0).expect("an empty body is not an error");
+        assert!(body.is_empty());
+        assert_eq!(reader.largest_read, 0);
     }
 }

@@ -551,6 +551,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
 | `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
+| `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 
 ### The measurement of a transfer
 
@@ -567,9 +568,9 @@ protocol and not the machine:
   packets relayed   : 10
   packets on the wire: 21
   onion layers      : 21
-  bytes on the wire : 225400
-  wire overhead     : 2.293 of the payload
-  wall clock        : 0.585 s
+  bytes on the wire : 225505
+  wire overhead     : 2.294 of the payload
+  wall clock        : 0.630 s
 ```
 
 The overhead is above two because the answer of a batch travels twice: once
@@ -582,19 +583,24 @@ as much.
 The measurement is part of the pipeline, and the numbers are published as a
 notice of the run, so the traffic of a transfer can be read without the log
 of the runner.  The numbers of the run above are the numbers of the last
-green pipeline; the wall clock is the only one of them that depends on the
-machine.
+green pipeline.
+
+Two of the numbers of the list are **not** a property of the protocol alone.
+The wall clock depends on the machine: the simulator has a virtual clock, so
+the wall clock of the runner says more about the runner than about the
+protocol.  The bytes on the wire move by a handful of bytes from run to run,
+because the private route is drawn from the random seed of the run — the last
+three green pipelines measured 225480, 225484 and 225505 bytes.  The
+overhead of 2.294 is the number that the protocol fixes, and it is the number
+the regression below bounds.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
 `engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.
 
-The wall clock is the one number of the list that is **not** a property of
-the protocol: the simulator has a virtual clock, so the wall clock of the
-runner says more about the runner than about the protocol.  The delay of the
-mid latency shaping is not part of the measurement either — the measurement
-runs with the privacy level `standard`, so the frames are not padded and
-the sender does not wait.
+The delay of the mid latency shaping is not part of the measurement — the
+measurement runs with the privacy level `standard`, so the frames are not
+padded and the sender does not wait.
 
 ---
 
