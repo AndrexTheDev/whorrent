@@ -92,6 +92,9 @@ struct Torrent {
     /// The number of the ticks that have to pass before the client tries
     /// a peer again.
     next_connect: u32,
+    /// The number of the ticks that have to pass before the client asks
+    /// the table of the distributed hash table again.
+    next_table: u32,
     /// The reason of the last failure.
     error: Option<String>,
 }
@@ -109,6 +112,9 @@ pub struct SessionConfig {
     pub announce_interval: u32,
     /// The number of the ticks between two attempts to a peer.
     pub connect_interval: u32,
+    /// The number of the ticks between two questions of the distributed
+    /// hash table.
+    pub table_interval: u32,
 }
 
 impl Default for SessionConfig {
@@ -119,6 +125,7 @@ impl Default for SessionConfig {
             data_dir: PathBuf::from("torrents"),
             announce_interval: 1800,
             connect_interval: 5,
+            table_interval: 60,
         }
     }
 }
@@ -127,15 +134,34 @@ impl Default for SessionConfig {
 pub struct Session {
     config: SessionConfig,
     torrents: BTreeMap<[u8; 20], Torrent>,
+    /// The client of the distributed hash table.
+    ///
+    /// The table is the second way to find the peers of a content.  It
+    /// is **not** anonymous: a node of the table sees the address of the
+    /// client and the identifier of the content that it asks for.  A
+    /// client whose socket could not be opened works without the table.
+    dht: Option<crate::bt::dht::DhtClient>,
 }
 
 impl Session {
     /// A session with the given configuration.
     pub fn new(config: SessionConfig) -> Session {
+        // The table is opened on the port that the client listens on:
+        // a node that is asked for the peers of a content wants to reach
+        // the client afterwards.  A socket that could not be opened is
+        // not a reason to refuse the session: the client works with the
+        // trackers alone.
+        let dht = crate::bt::dht::DhtClient::new(config.port).ok();
         Session {
             config,
             torrents: BTreeMap::new(),
+            dht,
         }
+    }
+
+    /// Whether the client uses the distributed hash table.
+    pub fn has_dht(&self) -> bool {
+        self.dht.is_some()
     }
 
     /// The identifier of the client.
@@ -193,6 +219,7 @@ impl Session {
                 metadata_extension: BTreeMap::new(),
                 next_announce: 0,
                 next_connect: 0,
+                next_table: 0,
                 error: None,
             },
         );
@@ -226,6 +253,7 @@ impl Session {
                 metadata_extension: BTreeMap::new(),
                 next_announce: 0,
                 next_connect: 0,
+                next_table: 0,
                 error: None,
             },
         );
@@ -539,6 +567,10 @@ impl Session {
             torrent.next_connect = config.connect_interval;
             self.connect_peers(info_hash)?;
         }
+        // The table of the distributed hash table is asked as well: a
+        // torrent whose tracker is down is still found by the nodes that
+        // announced the content.
+        self.ask_the_table(info_hash, torrent)?;
         // The state of the torrent follows what happened.
         if torrent.metainfo.is_some() {
             let complete = torrent
@@ -552,6 +584,47 @@ impl Session {
                 TorrentState::Downloading
             };
         }
+        Ok(())
+    }
+
+    /// Ask the table of the distributed hash table for the peers.
+    ///
+    /// The answers of the table are read in every round, and the table
+    /// is asked every few ticks: a client that asks too often is a
+    /// client that nobody wants to answer.
+    fn ask_the_table(&mut self, info_hash: [u8; 20], torrent: &mut Torrent) -> Result<()> {
+        let config = self.config.clone();
+        // The client of the table is taken out of the session for the
+        // round: a socket that does not work is not put back.
+        let mut dht = match self.dht.take() {
+            Some(dht) => dht,
+            None => return Ok(()),
+        };
+        // The answers that are there are read first.
+        if let Err(error) = dht.poll() {
+            // A socket of the table that does not work is not a reason
+            // to stop the session: the client goes on with the trackers.
+            torrent.error = Some(format!("the table of the peers is not reachable: {error}"));
+            return Ok(());
+        }
+        if torrent.next_table > 0 {
+            torrent.next_table -= 1;
+        } else {
+            torrent.next_table = config.table_interval;
+            if let Err(error) = dht.get_peers(info_hash) {
+                torrent.error = Some(format!("the table of the peers did not answer: {error}"));
+            } else {
+                // The client announces itself to the nodes that gave it
+                // a token: a node that does not know the client cannot
+                // send it to the other peers.
+                let _ = dht.announce(info_hash);
+            }
+        }
+        let peers = dht.take_peers(&info_hash);
+        for peer in peers {
+            torrent.known_peers.push(tracker::Peer::new(peer));
+        }
+        self.dht = Some(dht);
         Ok(())
     }
 
@@ -605,6 +678,19 @@ impl Session {
                 }
                 Ok(TrackerKind::Http) => {
                     peers.extend(self.announce_http(url, info_hash)?);
+                }
+                Ok(TrackerKind::Https) => {
+                    // The client speaks plain HTTP.  A tracker that asks
+                    // for TLS is not asked with a plaintext that it
+                    // cannot read: the torrent carries the reason, so
+                    // that the user knows why this tracker is quiet.
+                    let reason = format!(
+                        "the tracker {url} asks for TLS, which the client does not speak yet"
+                    );
+                    if let Some(torrent) = self.torrents.get_mut(&info_hash) {
+                        torrent.error = Some(reason);
+                    }
+                    continue;
                 }
                 Err(_) => continue,
             }

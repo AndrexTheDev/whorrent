@@ -17,7 +17,8 @@
 use crate::bt::bencode::{self, Value};
 use crate::bt::metainfo::INFO_HASH_LEN;
 use crate::error::{Error, Result};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 /// The identifier of the node of the client.
 pub const NODE_ID_LEN: usize = 20;
@@ -81,7 +82,11 @@ pub struct Query {
     /// The answer carries the same number, so that the client tells the
     /// answer of its own query from the answer of another one.
     pub transaction_id: u32,
-    /// The identifier of the content that the query is about.
+    /// The identifier that the query is about.
+    ///
+    /// The identifier of the content for a question about the peers, the
+    /// identifier that the client wants to be close to for a question
+    /// about the nodes.
     pub info_hash: [u8; INFO_HASH_LEN],
     /// The identifier of the node of the client.
     pub node_id: [u8; NODE_ID_LEN],
@@ -102,9 +107,18 @@ impl Query {
         entries.push(entry(b"y", Value::Bytes(self.kind.name().as_bytes().to_vec())));
         entries.push(entry(b"q", Value::Bytes(self.kind.name().as_bytes().to_vec())));
         match self.kind {
-            QueryKind::GetPeers | QueryKind::FindNode => {
+            QueryKind::GetPeers => {
                 let mut arguments = Vec::new();
                 arguments.push(entry(b"info_hash", Value::Bytes(self.info_hash.to_vec())));
+                arguments.push(entry(b"node_id", Value::Bytes(self.node_id.to_vec())));
+                entries.push(entry(b"a", Value::Dict(arguments)));
+            }
+            QueryKind::FindNode => {
+                // The question of the nodes is about an identifier and
+                // not about a content: the identifier is the target of
+                // the question.
+                let mut arguments = Vec::new();
+                arguments.push(entry(b"target", Value::Bytes(self.info_hash.to_vec())));
                 arguments.push(entry(b"node_id", Value::Bytes(self.node_id.to_vec())));
                 entries.push(entry(b"a", Value::Dict(arguments)));
             }
@@ -271,6 +285,329 @@ pub fn encode_error(code: u8, message: &str) -> Vec<u8> {
     bencode::encode(&Value::Dict(entries))
 }
 
+
+/// The number of nodes that the table of the client holds.
+///
+/// The table is bounded: a client that keeps every node that it hears
+/// of grows without an end and asks a table that is not close to the
+/// content that it wants.
+pub const MAX_NODES: usize = 128;
+
+/// The number of the queries that the client waits for at the same time.
+pub const MAX_PENDING: usize = 32;
+
+/// The number of the peers that the client remembers for one content.
+pub const MAX_PEERS_PER_CONTENT: usize = 64;
+
+/// The number of the answers that the client reads in one round.
+pub const MAX_ANSWERS_PER_ROUND: usize = 16;
+
+/// A query that the client waits for.
+#[derive(Clone, Debug)]
+struct Pending {
+    /// The number of the query.
+    transaction_id: u32,
+    /// The kind of the query.
+    kind: QueryKind,
+    /// The content that the query is about.
+    info_hash: [u8; INFO_HASH_LEN],
+    /// The number of the rounds that the client waited for the answer.
+    age: u32,
+    /// Whether the client wants the peers of the content afterwards.
+    ///
+    /// A question about the nodes that are close to a content is
+    /// answered with nodes; the client asks those nodes for the peers
+    /// of the content in a second question.
+    wants_peers: bool,
+}
+
+/// The client of the distributed hash table.
+///
+/// The client keeps a small table of the nodes that it heard of, asks
+/// them for the peers of a content and announces itself to them.  The
+/// table is **not** anonymous: every node that the client talks to sees
+/// its address and the identifier of the content that it asks for.
+pub struct DhtClient {
+    /// The identifier of the node of the client.
+    node_id: [u8; NODE_ID_LEN],
+    /// The port on which the client listens for the peers.
+    port: u16,
+    /// The socket that the queries travel through.
+    socket: UdpSocket,
+    /// The nodes that the client knows.
+    nodes: Vec<Node>,
+    /// The queries that the client waits for.
+    pending: Vec<Pending>,
+    /// The peers that the client found, by content.
+    peers: BTreeMap<[u8; INFO_HASH_LEN], Vec<SocketAddr>>,
+    /// The token that every node gave for every content.
+    tokens: BTreeMap<SocketAddr, String>,
+    /// The number of the next query.
+    transaction: u32,
+    /// Whether the client already asked the nodes that it starts with.
+    bootstrapped: bool,
+}
+
+impl DhtClient {
+    /// Open the client of the table.
+    ///
+    /// The socket of the table is opened on the port that the client
+    /// listens on for the peers: a node that is asked for the peers of
+    /// a content wants to reach the client afterwards.
+    pub fn new(port: u16) -> Result<DhtClient> {
+        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+        let entropy = crate::crypto::os_entropy(NODE_ID_LEN)?;
+        let mut node_id = [0u8; NODE_ID_LEN];
+        node_id.copy_from_slice(&entropy);
+        Ok(DhtClient {
+            node_id,
+            port,
+            socket,
+            nodes: Vec::new(),
+            pending: Vec::new(),
+            peers: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            transaction: 0,
+            bootstrapped: false,
+        })
+    }
+
+    /// The identifier of the node of the client.
+    pub fn node_id(&self) -> [u8; NODE_ID_LEN] {
+        self.node_id
+    }
+
+    /// The number of the nodes that the client knows.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The number of the peers that the client found for the content.
+    pub fn peer_count(&self, info_hash: &[u8; INFO_HASH_LEN]) -> usize {
+        self.peers.get(info_hash).map(|list| list.len()).unwrap_or(0)
+    }
+
+    /// Ask the nodes that the client starts with whether they are there.
+    ///
+    /// A client that starts with an empty table has nobody to ask: the
+    /// nodes that the protocol names are asked first.
+    pub fn bootstrap(&mut self) -> Result<()> {
+        if self.bootstrapped {
+            return Ok(());
+        }
+        self.bootstrapped = true;
+        for &(host, port) in BOOTSTRAP_NODES {
+            let addresses = resolve(host, port)?;
+            for address in addresses {
+                self.remember_node(Node {
+                    address,
+                    node_id: [0u8; NODE_ID_LEN],
+                });
+                // The client asks for the nodes that are close to its
+                // own identifier: the table grows around it.
+                let query = self.query(QueryKind::FindNode, self.node_id, None);
+                self.send(&query, address, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the nodes of the table for the peers of a content.
+    ///
+    /// The nodes of the table are asked twice: the peers of the content
+    /// are asked for directly, and the nodes that are close to the
+    /// content are asked for, so that the table grows around the
+    /// content that the client wants.
+    pub fn get_peers(&mut self, info_hash: [u8; INFO_HASH_LEN]) -> Result<()> {
+        self.bootstrap()?;
+        let targets: Vec<SocketAddr> = self
+            .nodes
+            .iter()
+            .take(MAX_PENDING)
+            .map(|node| node.address)
+            .collect();
+        for (index, address) in targets.iter().enumerate() {
+            if self.pending.len() >= MAX_PENDING {
+                break;
+            }
+            if index % 2 == 0 {
+                let query = self.query(QueryKind::GetPeers, info_hash, None);
+                self.send(&query, *address, false)?;
+            } else {
+                let query = self.query(QueryKind::FindNode, info_hash, None);
+                self.send(&query, *address, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Announce the client to the nodes that gave it a token.
+    pub fn announce(&mut self, info_hash: [u8; INFO_HASH_LEN]) -> Result<()> {
+        let targets: Vec<(SocketAddr, String)> = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                self.tokens
+                    .get(&node.address)
+                    .map(|token| (node.address, token.clone()))
+            })
+            .take(MAX_PENDING)
+            .collect();
+        for (address, token) in targets {
+            if self.pending.len() >= MAX_PENDING {
+                break;
+            }
+            let query = self.query(QueryKind::AnnouncePeer, info_hash, Some(token));
+            self.send(&query, address, false)?;
+        }
+        Ok(())
+    }
+
+    /// Read the answers that are there and forget the old queries.
+    ///
+    /// The client reads a bounded number of answers in one round: a node
+    /// that floods the client must not be able to keep it busy for ever.
+    pub fn poll(&mut self) -> Result<()> {
+        self.socket.set_read_timeout(Some(std::time::Duration::from_millis(1)))?;
+        let mut buffer = [0u8; 4096];
+        let mut read = 0;
+        while read < MAX_ANSWERS_PER_ROUND {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((length, from)) => {
+                    read += 1;
+                    self.handle(&buffer[..length], from);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        // A query that nobody answered for a long time is forgotten: the
+        // client does not wait for a node that is gone.
+        for pending in self.pending.iter_mut() {
+            pending.age += 1;
+        }
+        self.pending.retain(|pending| pending.age < 8);
+        Ok(())
+    }
+
+    /// The peers that the client found for the content and forgets them.
+    ///
+    /// The peers are given to the swarm of the content, and the swarm
+    /// keeps the ones that it does not know yet.
+    pub fn take_peers(&mut self, info_hash: &[u8; INFO_HASH_LEN]) -> Vec<SocketAddr> {
+        self.peers.remove(info_hash).unwrap_or_default()
+    }
+
+    /// Handle an answer of a node.
+    fn handle(&mut self, data: &[u8], from: SocketAddr) {
+        let Ok(answer) = parse_answer(data) else {
+            return;
+        };
+        // The answer is only read when it belongs to a query that the
+        // client is waiting for: a node that sends an answer out of the
+        // blue does not fill the table of the client.
+        let Ok(transaction) = answer.transaction_id.parse::<u32>() else {
+            return;
+        };
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.transaction_id == transaction)
+        else {
+            return;
+        };
+        let pending = self.pending.remove(index);
+        // The node that answered is a node of the table, even when it
+        // named no other node.
+        self.remember_node(Node {
+            address: from,
+            node_id: [0u8; NODE_ID_LEN],
+        });
+        for node in answer.nodes {
+            self.remember_node(node);
+        }
+        if let Some(token) = answer.token {
+            self.tokens.insert(from, token);
+        }
+        for peer in answer.peers {
+            let list = self.peers.entry(pending.info_hash).or_default();
+            if !list.contains(&peer) && list.len() < MAX_PEERS_PER_CONTENT {
+                list.push(peer);
+            }
+        }
+        // A node that answered a question about the nodes that are
+        // close to a content knows the peers of that content: the client
+        // asks it for them.
+        if pending.wants_peers {
+            let query = self.query(QueryKind::GetPeers, pending.info_hash, None);
+            let _ = self.send(&query, from, false);
+        }
+    }
+
+    /// Remember a node of the table.
+    fn remember_node(&mut self, node: Node) {
+        if self.nodes.iter().any(|known| known.address == node.address) {
+            return;
+        }
+        if self.nodes.len() >= MAX_NODES {
+            self.nodes.remove(0);
+        }
+        self.nodes.push(node);
+    }
+
+    /// Build a query with the next number of the client.
+    fn query(
+        &mut self,
+        kind: QueryKind,
+        info_hash: [u8; INFO_HASH_LEN],
+        token: Option<String>,
+    ) -> Query {
+        self.transaction = self.transaction.wrapping_add(1);
+        Query {
+            kind,
+            transaction_id: self.transaction,
+            info_hash,
+            node_id: self.node_id,
+            port: self.port,
+            token,
+        }
+    }
+
+    /// Send a query to a node.
+    fn send(
+        &mut self,
+        query: &Query,
+        address: SocketAddr,
+        wants_peers: bool,
+    ) -> Result<()> {
+        let bytes = query.encode();
+        self.socket.send_to(&bytes, address)?;
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0);
+        }
+        self.pending.push(Pending {
+            transaction_id: query.transaction_id,
+            kind: query.kind,
+            info_hash: query.info_hash,
+            age: 0,
+            wants_peers,
+        });
+        Ok(())
+    }
+}
+
+/// The addresses of a host of the table.
+fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(Error::Io)?
+        .filter(|address| address.is_ipv4())
+        .collect::<Vec<SocketAddr>>();
+    Ok(addresses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +695,20 @@ mod tests {
         assert_eq!(parsed.nodes.len(), 1);
         assert_eq!(parsed.nodes[0].address.port(), 6667);
         assert_eq!(parsed.nodes[0].node_id, [9u8; 20]);
+    }
+
+    #[test]
+    fn the_client_of_the_table_opens_its_socket() {
+        // The socket of the table is opened on a port that the system
+        // chooses: the client of the table has an identifier of its own.
+        let client = DhtClient::new(0).unwrap();
+        assert_ne!([0u8; NODE_ID_LEN], client.node_id());
+        assert_eq!(0, client.node_count());
+        assert_eq!(0, client.peer_count(&[7u8; INFO_HASH_LEN]));
+        assert!(client.take_peers(&[7u8; INFO_HASH_LEN]).is_empty());
+        // Reading the answers of a table that nobody wrote to is not an
+        // error: there is simply nothing there.
+        client.poll().unwrap();
     }
 
     #[test]

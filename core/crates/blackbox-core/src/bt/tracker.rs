@@ -83,6 +83,13 @@ pub struct TrackerResponse {
 pub enum TrackerKind {
     /// The tracker answers over HTTP (BEP 3).
     Http,
+    /// The tracker answers over HTTPS.
+    ///
+    /// The client speaks plain HTTP: a tracker that asks for TLS is
+    /// refused instead of being asked with a plaintext that it cannot
+    /// read.  The kind is named so that the client can say why the
+    /// tracker did not answer.
+    Https,
     /// The tracker answers over UDP (BEP 15).
     Udp,
 }
@@ -500,7 +507,9 @@ pub fn kind_of(url: &str) -> Result<TrackerKind> {
     let lowered = url.to_ascii_lowercase();
     if lowered.starts_with("udp://") {
         Ok(TrackerKind::Udp)
-    } else if lowered.starts_with("http://") || lowered.starts_with("https://") {
+    } else if lowered.starts_with("https://") {
+        Ok(TrackerKind::Https)
+    } else if lowered.starts_with("http://") {
         Ok(TrackerKind::Http)
     } else {
         Err(Error::InvalidArgument(
@@ -677,9 +686,11 @@ mod tests {
             kind_of("http://tracker.example/announce").unwrap(),
             TrackerKind::Http
         );
+        // A tracker that asks for TLS is not the same tracker as one
+        // that speaks plain HTTP: the client says which one it is.
         assert_eq!(
             kind_of("HTTPS://tracker.example/announce").unwrap(),
-            TrackerKind::Http
+            TrackerKind::Https
         );
         assert!(kind_of("wss://tracker.example/announce").is_err());
         assert!(kind_of("tracker.example").is_err());
