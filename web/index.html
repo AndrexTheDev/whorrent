@@ -95,10 +95,17 @@
                 </select>
                 <button id="apply-settings" class="primary">Apply</button>
             </div>
+            <p id="settings-notice" class="hint" role="status"></p>
         </div>
         <div class="card">
             <h2>Runtime parameters</h2>
             <dl id="settings-runtime" class="facts"></dl>
+        </div>
+        <div class="card">
+            <h2>Local store</h2>
+            <p class="hint">The blinded store outlives the engine. The erase button removes the files
+                that a restart left behind.</p>
+            <button id="wipe-button" class="danger" data-action="wipe">Erase the blinded store</button>
         </div>
         <div class="card">
             <h2>About</h2>

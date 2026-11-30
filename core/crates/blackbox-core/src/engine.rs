@@ -105,6 +105,13 @@ pub struct EngineConfig {
     /// Seed of the deterministic generator.
     pub seed: u64,
     /// Whether the in process overlay (directory + seeder) is started.
+    ///
+    /// The engine needs its overlay: the directory answers the blind
+    /// queries and the seeder serves the chunks.  A client that connects
+    /// to a directory that runs somewhere else is not implemented yet, so
+    /// a configuration that asks for an engine without an overlay is
+    /// refused with a reason instead of starting an engine that cannot
+    /// work.
     pub overlay: bool,
     /// Number of nodes in the overlay.
     pub overlay_nodes: usize,
@@ -150,6 +157,19 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const MAX_OVERLAY_NODES: usize = 64;
 /// Largest number of index shards a configuration may ask for.
 pub const MAX_INDEX_SHARDS: usize = 32;
+/// The number of attempts that fail in a row before a transfer is failed.
+///
+/// Every attempt waits for the timeout of the request, so three of them
+/// are already more than half a minute of a transfer that makes no
+/// progress at all.
+pub const MAX_TRANSFER_FAILURES: u32 = 3;
+/// Number of the search results that the engine keeps.
+///
+/// The cache holds the provider of every content that was found, so that
+/// a magnet link without a provider can be resolved.  The number of the
+/// entries is bounded: a client that searches a million keywords must not
+/// fill the memory of the process with the answers.
+pub const MAX_SEARCH_CACHE: usize = 256;
 
 impl EngineConfig {
     /// A configuration with a random seed.
@@ -162,11 +182,16 @@ impl EngineConfig {
     /// The default configuration of a real client therefore uses a random
     /// seed; the deterministic one stays available for the tests and for
     /// reproducible demonstrations.
-    pub fn randomised() -> Self {
-        EngineConfig {
-            seed: random_seed(),
+    ///
+    /// The seed is drawn from the entropy of the system.  A system that
+    /// cannot give it refuses the configuration: a fixed seed is a seed
+    /// that everybody knows, and a client that cannot be private has to
+    /// say so instead of pretending that it is.
+    pub fn randomised() -> Result<Self> {
+        Ok(EngineConfig {
+            seed: random_seed()?,
             ..EngineConfig::default()
-        }
+        })
     }
 
     /// Check the configuration.
@@ -201,24 +226,103 @@ impl EngineConfig {
                 self.index_shards
             )));
         }
+        // The split PIR is only private with two independent operators: one
+        // operator sees the whole query.  A configuration that asks for
+        // fewer shards is refused with a reason instead of being raised
+        // in silence, so that a client does not believe it has the
+        // privacy it configured.
+        if self.index_shards < 2 {
+            return Err(Error::InvalidArgument(format!(
+                "the configuration asks for {} index shards, the split PIR needs two independent \
+                 operators",
+                self.index_shards
+            )));
+        }
         if !self.jitter_rate.is_finite() || self.jitter_rate < 0.0 {
             return Err(Error::InvalidArgument(
                 "the number of messages per second has to be a finite number".into(),
+            ));
+        }
+        if !self.overlay {
+            return Err(Error::InvalidArgument(
+                "the engine needs its in process overlay: a client that connects to an external \
+                 directory is not implemented yet"
+                    .into(),
             ));
         }
         Ok(())
     }
 }
 
-/// A random seed for the engine.
-pub fn random_seed() -> u64 {
-    let mut bytes = [0u8; 8];
-    // Without entropy the client cannot be private anyway, the fixed seed
-    // is the best that is left.
-    if crate::crypto::fill_random(&mut bytes).is_err() {
-        return 0xC0FFEE;
+/// The answer of a provider, read for what it means to a transfer.
+///
+/// The wire format allows a peer to answer with a message that the client
+/// did not ask for.  Such an answer is not progress: a transfer that
+/// counted it would wait for the provider for the whole lifetime of the
+/// client without ever telling anybody that it is stuck.
+#[derive(Debug)]
+enum ProviderAnswer {
+    /// The chunks that the provider sent.
+    Chunks(Vec<(u64, Vec<u8>)>),
+    /// The provider refused and said why.
+    Refused(String),
+    /// The provider answered something the client did not ask for.
+    Unexpected,
+}
+
+impl ProviderAnswer {
+    /// Read the answer of a provider.
+    fn read(message: Message) -> Self {
+        match message {
+            // The answer of a batch carries every chunk that the provider
+            // was able to serve.  A provider of the first protocol version
+            // answers with the single chunk that was asked for.
+            Message::Response {
+                payload: ResponsePayload::Chunk { index, data },
+                ..
+            } => ProviderAnswer::Chunks(vec![(index, data)]),
+            Message::Response {
+                payload: ResponsePayload::Chunks { chunks },
+                ..
+            } => ProviderAnswer::Chunks(
+                chunks
+                    .into_iter()
+                    .map(|chunk| (chunk.index, chunk.data))
+                    .collect(),
+            ),
+            Message::Error { message, .. } => ProviderAnswer::Refused(message),
+            // Everything else is an answer that the client did not ask
+            // for: a request, a route, a node list, a descriptor or an
+            // acknowledgement.  None of them is a chunk.
+            Message::Request { .. } => ProviderAnswer::Unexpected,
+            Message::Response { .. } => ProviderAnswer::Unexpected,
+        }
     }
-    u64::from_le_bytes(bytes)
+}
+
+/// A random seed for the engine.
+///
+/// The seed drives the blind queries of the discovery plane and the choice
+/// of the reply paths.  A seed that is known would let an operator link the
+/// queries of two runs to each other.
+///
+/// The seed comes from the entropy of the system and there is **no
+/// fallback**: a fixed seed is a seed that everybody knows.  A client that
+/// cannot draw a random one is not private, and it is told so instead of
+/// running with a seed that an operator could recognise.
+pub fn random_seed() -> Result<u64> {
+    random_seed_from(crate::crypto::fill_random)
+}
+
+/// Draw a seed from a source of entropy.
+///
+/// The source is a parameter so that the behaviour of the engine without
+/// entropy can be tested: a client that cannot draw a seed has to refuse
+/// to start, and it must not fall back to a fixed one.
+fn random_seed_from(source: impl Fn(&mut [u8]) -> Result<()>) -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    source(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// State of a torrent.
@@ -309,8 +413,22 @@ pub struct Diagnostics {
     pub packets_relayed: u64,
     /// Packets delivered to the application.
     pub packets_delivered: u64,
+    /// Packets that were dropped because they could not be understood.
+    ///
+    /// A malformed packet is never answered, but it is counted: a packet
+    /// that disappears without a trace is a failure nobody can see.  The
+    /// packets that the transport could not hand over are counted as
+    /// well.
+    pub packets_dropped: u64,
     /// Statistics of the blinded store.
     pub store: StoreStats,
+    /// Why the store could not be read (empty when it could).
+    ///
+    /// A store that cannot be read is not an empty store: the numbers of
+    /// `store` describe a store that could not be looked at, and the user
+    /// has to know that instead of reading "zero bytes on the disk" as
+    /// "there is nothing on the disk".
+    pub store_error: Option<String>,
     /// Result of the last forensic audit.
     pub audit: ForensicsReport,
 }
@@ -350,6 +468,12 @@ struct TorrentEntry {
     completed: BTreeSet<u64>,
     chunks: Vec<ChunkEntry>,
     route: Option<CompiledRoute>,
+    /// The number of attempts that failed in a row.
+    ///
+    /// A provider that does not answer is counted: a transfer that waits
+    /// for a provider that is gone would never show a reason, and it would
+    /// hold up every other transfer while it waits.
+    failures: u32,
 }
 
 /// The engine.
@@ -372,12 +496,88 @@ pub struct Engine {
     overlay_nodes: Vec<Arc<Node>>,
     /// Stop flag.
     stop: Arc<AtomicBool>,
+    /// The last forensic audit of the store.
+    audit: Mutex<Option<AuditCache>>,
+    /// The number of the forensic audits that were executed.
+    audit_runs: AtomicU64,
+    /// The session of the **standard** protocol of BitTorrent.
+    ///
+    /// The session is empty until the user asks for the standard mode.
+    /// It is a separate network from the private overlay and it never
+    /// touches the blinded store.
+    standard: crate::engine_standard::StandardSession,
+}
+
+/// The forensic audit of the store and the state it describes.
+///
+/// The audit reads every file of the store, so it is only worth doing
+/// again when the store or the known contents have changed.  The cache
+/// holds the inputs of the last audit: the version of the store and the
+/// hashes and the names that the audit looked for.
+struct AuditCache {
+    /// The version of the store the report belongs to.
+    version: u64,
+    /// The hashes the report was computed with.
+    hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]>,
+    /// The names the report was computed with.
+    names: Vec<String>,
+    /// The report itself.
+    report: ForensicsReport,
+}
+
+/// The reason of the last start that failed.
+///
+/// A start that is refused answers with nothing but the refusal, and the
+/// caller needs to know *why* the engine did not start: a configuration
+/// that the core cannot honour has to be named, otherwise the user does
+/// not know what to change.
+///
+/// The reason is kept by the core itself, so that every boundary (the C
+/// ABI, the JNI bridge and the WebAssembly binding) carries it without
+/// having to remember to do so.  Only a start that failed writes it: a
+/// start that worked says nothing about a refusal that is over.
+static LAST_START_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The reason of the last start that failed.
+///
+/// The reason is `None` when no start failed yet.
+pub fn last_start_failure() -> Option<String> {
+    match LAST_START_FAILURE.lock() {
+        Ok(slot) => slot.clone(),
+        // A poisoned lock holds the reason of the last failure anyway.
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Remember the reason of a start that failed.
+pub fn remember_start_failure(error: &Error) {
+    match LAST_START_FAILURE.lock() {
+        Ok(mut slot) => *slot = Some(error.to_string()),
+        Err(poisoned) => *poisoned.into_inner() = Some(error.to_string()),
+    }
 }
 
 impl Engine {
     /// Create an engine with the in process overlay (directory, seeder and the
     /// client itself).
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>> {
+        // The reason of a refusal is kept: the caller has to be able to
+        // name it, and every boundary of the core (the C ABI, the JNI
+        // bridge and the WebAssembly binding) carries it without having to
+        // remember to do so.
+        match Self::build(config) {
+            Ok(engine) => Ok(engine),
+            Err(error) => {
+                remember_start_failure(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Build the engine.
+    ///
+    /// Every failure of the build is a failure of the start.
+    fn build(config: EngineConfig) -> Result<Arc<Engine>> {
         // The configuration decides how much memory the engine reserves, a
         // configuration that asks for more than the engine can honour is
         // refused before anything is allocated.
@@ -465,9 +665,17 @@ impl Engine {
             std::thread::spawn(move || {
                 let mut index = 0usize;
                 while !engine_flag.load(Ordering::Relaxed) {
-                    handles[index % handles.len()].poll_once();
+                    // A panic inside a worker must not end the thread: the
+                    // engine would silently stop working, the transfers
+                    // would not move any more and nobody would know why.
+                    // The step is guarded and the worker carries on.
+                    let survived = worker_step(|| {
+                        let _ = handles[index % handles.len()].poll_once();
+                    });
                     index += 1;
-                    if index % 32 == 0 {
+                    if !survived {
+                        crate::net::sleep(Duration::from_millis(50));
+                    } else if index % 32 == 0 {
                         crate::net::sleep(Duration::from_millis(1));
                     }
                 }
@@ -479,10 +687,12 @@ impl Engine {
         // The client refreshes its routing table from the directory.
         client.refresh_routing_table()?;
 
-        // Index shards: two independent in process operators.
+        // Index shards: two independent in process operators.  The
+        // configuration was checked already, so the number of shards is at
+        // least two.
         let (shards, catalogue) = build_demo_catalogue(
             &seed_bytes,
-            config.index_shards.max(2),
+            config.index_shards,
             provider.identity.node_id,
             provider_route.route_id,
         );
@@ -499,12 +709,15 @@ impl Engine {
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
         let store = Arc::new(if cfg!(target_arch = "wasm32") {
-            BlindedStore::in_memory(seed_bytes)?
+            BlindedStore::in_memory()?
         } else {
-            BlindedStore::open(std::path::Path::new(&config.data_dir).join("store"), seed_bytes)?
+            BlindedStore::open(std::path::Path::new(&config.data_dir).join("store"))?
         });
 
         let background_threads = config.background_threads;
+        // The directory of the standard mode is read before the
+        // configuration is moved into the engine.
+        let standard_dir = std::path::Path::new(&config.data_dir).join("standard");
         let engine = Arc::new(Engine {
             config,
             node: client.clone(),
@@ -515,13 +728,16 @@ impl Engine {
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
             stop,
+            audit: Mutex::new(None),
+            audit_runs: AtomicU64::new(0),
+            standard: crate::engine_standard::StandardSession::new(standard_dir),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the
         // content with the engine, so there is only one state: a change of
         // the served descriptor is seen by both the seeder and the client.
         if let Some(content) = catalogue {
-            *engine.provider.lock().expect("provider poisoned") = Some(content);
+            *crate::guard::lock(&*engine.provider) = Some(content);
             provider.set_handler(Arc::new(SeederHandler {
                 content: engine.provider.clone(),
             }));
@@ -539,7 +755,14 @@ impl Engine {
             let engine = engine.clone();
             std::thread::spawn(move || {
                 while !engine.stop.load(Ordering::Relaxed) {
-                    engine.pump_transfers();
+                    // The worker survives a panic: the transfers carry on
+                    // and the reason is shown to the user.
+                    let survived = worker_step(|| engine.pump_transfers());
+                    if !survived {
+                        engine.note_failure(
+                            "the transfer worker stopped unexpectedly, resume the transfer",
+                        );
+                    }
                     crate::net::sleep(Duration::from_millis(25));
                 }
             });
@@ -563,6 +786,10 @@ impl Engine {
             progressed |= node.poll_once();
         }
         self.pump_transfers();
+        // The session of the standard protocol moves with the engine: the
+        // trackers are asked, the peers are connected and the blocks are
+        // asked for.
+        progressed |= self.standard.tick();
         progressed
     }
 
@@ -578,10 +805,7 @@ impl Engine {
             Err(Error::NotFound(_)) => return Ok(hits),
             Err(error) => return Err(error),
         };
-        self.search_cache
-            .lock()
-            .expect("cache poisoned")
-            .insert(slot.magnet, slot);
+        self.remember_slot(slot);
         let magnet = Magnet {
             info_hash: slot.magnet,
             secret: [0u8; 20],
@@ -601,6 +825,24 @@ impl Engine {
         Ok(hits)
     }
 
+    /// Remember the provider of a content that was found.
+    ///
+    /// The cache holds the provider of every content that was found, so
+    /// that a magnet link without a provider can be resolved.  The number
+    /// of the entries is bounded: a client that searches a million keywords
+    /// must not fill the memory of the process with the answers.  An entry
+    /// is dropped when the cache is full, so that a content that is added
+    /// twice is not lost.
+    fn remember_slot(&self, slot: crate::discovery::IndexSlot) {
+        let mut cache = crate::guard::lock(&self.search_cache);
+        if cache.len() >= MAX_SEARCH_CACHE && !cache.contains_key(&slot.magnet) {
+            if let Some(dropped) = cache.keys().next().copied() {
+                cache.remove(&dropped);
+            }
+        }
+        cache.insert(slot.magnet, slot);
+    }
+
     /// Add a torrent by magnet link and start the transfer.
     pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
         let magnet = Magnet::parse(magnet_uri)?;
@@ -613,10 +855,7 @@ impl Engine {
         let (provider_node, provider_route, descriptor_id) = match magnet_provider(&magnet) {
             Some(info) => info,
             None => {
-                let slot = self
-                    .search_cache
-                    .lock()
-                    .expect("cache poisoned")
+                let slot = crate::guard::lock(&self.search_cache)
                     .get(&magnet.info_hash)
                     .copied();
                 match slot {
@@ -631,7 +870,7 @@ impl Engine {
         };
 
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             if torrents.iter().any(|item| item.status.id == id) {
                 return Err(Error::InvalidArgument("torrent is already known".into()));
             }
@@ -652,11 +891,12 @@ impl Engine {
                 completed: BTreeSet::new(),
                 chunks: Vec::new(),
                 route: None,
+                failures: 0,
             });
         }
         // The provider information is stored inside the magnet of the entry.
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                 entry.magnet.provider_node = provider_node;
                 entry.magnet.provider_route = provider_route;
@@ -670,7 +910,7 @@ impl Engine {
 
     /// Pause a running transfer.
     pub fn pause(&self, id: &str) -> Result<TorrentStatus> {
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let entry = torrents
             .iter_mut()
             .find(|item| item.status.id == id)
@@ -684,13 +924,22 @@ impl Engine {
     /// A torrent whose descriptor was never fetched is resolved again: the
     /// first attempt can fail when the provider is temporarily unreachable
     /// and the transfer would never start otherwise.
+    ///
+    /// The reason of an old failure is cleared: the transfer runs again,
+    /// and a reason that describes a run that is over would confuse the
+    /// user.
     pub fn resume(&self, id: &str) -> Result<TorrentStatus> {
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == id)
                 .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+            entry.status.error = None;
+            // The attempts that failed before are forgotten: the transfer
+            // runs again, and a counter that describes a run that is over
+            // would fail the transfer right away.
+            entry.failures = 0;
             if entry.descriptor.is_some() {
                 entry.status.state = TorrentStateKind::Downloading;
                 return Ok(entry.status.clone());
@@ -704,7 +953,7 @@ impl Engine {
     pub fn cancel(&self, id: &str) -> Result<TorrentStatus> {
         // The lock is held while the blinded data is removed: a chunk that
         // is written at the same time must not survive the cancellation.
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let index = torrents
             .iter()
             .position(|item| item.status.id == id)
@@ -725,12 +974,102 @@ impl Engine {
 
     /// All known torrents.
     pub fn list_torrents(&self) -> Vec<TorrentStatus> {
-        self.torrents
-            .lock()
-            .expect("torrents poisoned")
+        crate::guard::lock(&self.torrents)
             .iter()
             .map(|item| item.status.clone())
             .collect()
+    }
+
+    /// Start the standard mode of the engine.
+    ///
+    /// The standard mode speaks the **public** protocol of BitTorrent.
+    /// The tracker of a swarm and the peers of the swarm see the
+    /// address of the client, and the content of the swarm is public to
+    /// everybody who knows its identifier.  The private overlay of the
+    /// engine is a different network and keeps the promises of the
+    /// privacy level that the user chose; the two are never mixed.
+    ///
+    /// The caller has to show the warning of the standard mode to the
+    /// user.  The warning is a constant of the core, so that every
+    /// interface says the same thing.
+    pub fn standard_start(
+        &self,
+        config: crate::engine_standard::StandardConfig,
+    ) -> Result<crate::engine_standard::StandardSessionInfo> {
+        let port = self.standard.start(config.port, config.seed)?;
+        Ok(crate::engine_standard::StandardSessionInfo {
+            running: true,
+            peer_id: hex::encode(
+                self.standard
+                    .peer_id()
+                    .unwrap_or([0u8; 20]),
+            ),
+            port,
+            warning: crate::engine_standard::STANDARD_MODE_WARNING.to_string(),
+        })
+    }
+
+    /// Stop the standard mode of the engine.
+    pub fn standard_stop(&self) -> bool {
+        let was_running = self.standard.is_started();
+        self.standard.stop();
+        was_running
+    }
+
+    /// Add a torrent of the standard mode by magnet link.
+    pub fn standard_add_magnet(&self, magnet: &str) -> Result<String> {
+        self.standard.add_magnet(magnet)
+    }
+
+    /// Add a torrent of the standard mode by its document.
+    pub fn standard_add_metainfo(&self, document: &[u8]) -> Result<String> {
+        self.standard.add_metainfo(document)
+    }
+
+    /// The torrents of the standard mode.
+    pub fn standard_list(&self) -> Vec<crate::engine_standard::StandardTorrentStatus> {
+        self.standard.list()
+    }
+
+    /// Pause a torrent of the standard mode.
+    pub fn standard_pause(&self, info_hash: &str) -> Result<()> {
+        self.standard.pause(info_hash)
+    }
+
+    /// Resume a torrent of the standard mode.
+    pub fn standard_resume(&self, info_hash: &str) -> Result<()> {
+        self.standard.resume(info_hash)
+    }
+
+    /// Remove a torrent of the standard mode.
+    pub fn standard_remove(&self, info_hash: &str) -> Result<()> {
+        self.standard.remove(info_hash)
+    }
+
+    /// Remove every blinded file of this engine and forget the transfers.
+    ///
+    /// The store of the engine lives on the disk and outlives the engine:
+    /// a restart of the client, a change of the privacy level or a crash
+    /// leave files behind that the engine does not know any more.  Such a
+    /// file cannot be removed with [`Engine::cancel`], because the key that
+    /// addresses it is derived from the secret of the content, and the
+    /// engine no longer knows the secret.
+    ///
+    /// The wipe is therefore the way out: it removes every file of the
+    /// store and forgets the transfers of the engine.  The user is told
+    /// that the transfers are gone.
+    ///
+    /// The pool of the masks is removed as well: the masks are shared
+    /// between the contents, a pool that survives the wipe would still
+    /// hold bytes of the content.
+    pub fn wipe_store(&self) -> Result<usize> {
+        // The lock is held while the store is emptied: a chunk that is
+        // written at the same time must not survive the wipe.
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let forgotten = torrents.len();
+        self.store.wipe()?;
+        torrents.clear();
+        Ok(forgotten)
     }
 
     /// The traffic of the whole overlay.
@@ -754,31 +1093,14 @@ impl Engine {
     /// Diagnostics of the running engine.
     pub fn diagnostics(&self) -> Diagnostics {
         let stats = self.node.stats();
-        let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
-            for entry in torrents.iter() {
-                if let Some(descriptor) = &entry.descriptor {
-                    names.push(descriptor.name.clone());
-                    for chunk in &descriptor.chunks {
-                        known_hashes.push(chunk.hash);
-                    }
-                }
-            }
-        }
-        let audit = self
-            .store
-            .audit(&known_hashes, &names)
-            .unwrap_or_else(|_| ForensicsReport {
-                clean: false,
-                files_scanned: 0,
-                plaintext_leaks: 0,
-                leaking_files: Vec::new(),
-                min_entropy: 0.0,
-                name_leaks: 0,
-                summary: "the audit could not be executed".into(),
-            });
+        let audit = self.audit();
+        // A store that cannot be read is not an empty store: the reason is
+        // reported, so that the numbers of the store are not read as
+        // "there is nothing on the disk".
+        let (store, store_error) = match self.store.stats() {
+            Ok(store) => (store, None),
+            Err(error) => (StoreStats::default(), Some(error.to_string())),
+        };
         Diagnostics {
             privacy: self.config.privacy.as_str().to_string(),
             hops: self.config.privacy.safety_hops() + self.config.privacy.private_hops() + 1,
@@ -795,8 +1117,95 @@ impl Engine {
             packets_sent: stats.packets_sent,
             packets_relayed: stats.packets_relayed,
             packets_delivered: stats.packets_delivered,
-            store: self.store.stats().unwrap_or_default(),
+            packets_dropped: stats.packets_dropped,
+            store,
+            store_error,
             audit,
+        }
+    }
+
+    /// The forensic audit of the blinded store.
+    ///
+    /// The audit reads every file of the store, hashes it and searches it
+    /// for the plaintext of the known contents.  That is expensive, and
+    /// the client reads the diagnostics of the engine every second, so the
+    /// report is only computed again when the store or the known contents
+    /// have changed.  A report that describes the bytes of the store as
+    /// they are now is worth as much as a report that was computed a
+    /// moment ago.
+    fn audit(&self) -> ForensicsReport {
+        let mut known_hashes: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        {
+            let torrents = crate::guard::lock(&self.torrents);
+            for entry in torrents.iter() {
+                if let Some(descriptor) = &entry.descriptor {
+                    names.push(descriptor.name.clone());
+                    for chunk in &descriptor.chunks {
+                        known_hashes.push(chunk.hash);
+                    }
+                }
+            }
+        }
+        let version = self.store.version();
+        let mut cache = crate::guard::lock(&self.audit);
+        if let Some(cached) = cache.as_ref() {
+            if cached.version == version
+                && cached.hashes == known_hashes
+                && cached.names == names
+            {
+                return cached.report.clone();
+            }
+        }
+        self.audit_runs.fetch_add(1, Ordering::Relaxed);
+        match self.store.audit(&known_hashes, &names) {
+            Ok(report) => {
+                *cache = Some(AuditCache {
+                    version,
+                    hashes: known_hashes,
+                    names,
+                    report: report.clone(),
+                });
+                report
+            }
+            Err(error) => {
+                // A failed audit is not cached: the store may be readable
+                // again a moment later, and a report that describes a
+                // failure that is over would be read as "not clean" for
+                // the whole lifetime of the client.  The report names the
+                // reason instead.
+                ForensicsReport {
+                    clean: false,
+                    files_scanned: 0,
+                    plaintext_leaks: 0,
+                    leaking_files: Vec::new(),
+                    min_entropy: 0.0,
+                    name_leaks: 0,
+                    summary: format!("the audit could not be executed: {error}"),
+                }
+            }
+        }
+    }
+
+    /// The number of the forensic audits that were executed.
+    ///
+    /// The number tells whether the audit of the store was computed again
+    /// or whether the last report was used.
+    pub fn audit_runs(&self) -> u64 {
+        self.audit_runs.load(Ordering::Relaxed)
+    }
+
+    /// Remember a failure that happened outside of a transfer.
+    ///
+    /// The reason is written on every transfer that is still running: the
+    /// user sees that the transfer does not move and can resume it.
+    fn note_failure(&self, message: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        for entry in torrents.iter_mut() {
+            if entry.status.state == TorrentStateKind::Downloading {
+                entry.status.state = TorrentStateKind::Failed;
+                entry.status.error = Some(message.to_string());
+            }
         }
     }
 
@@ -807,7 +1216,7 @@ impl Engine {
         match self.resolve_descriptor_inner(id) {
             Ok(status) => Ok(status),
             Err(error) => {
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.error = Some(error.to_string());
                 }
@@ -819,7 +1228,7 @@ impl Engine {
     /// The actual work of [`Engine::resolve_descriptor`].
     fn resolve_descriptor_inner(&self, id: &str) -> Result<TorrentStatus> {
         let (magnet, provider_route, descriptor_id) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == id)
@@ -849,7 +1258,7 @@ impl Engine {
                 ..
             } => (blob, secret),
             Message::Error { message, .. } => {
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Failed;
                     entry.status.error = Some(message.clone());
@@ -899,7 +1308,7 @@ impl Engine {
         descriptor.verify_content_id(&magnet.info_hash)?;
 
         {
-            let mut torrents = self.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == id)
@@ -923,6 +1332,9 @@ impl Engine {
             entry.status.state = TorrentStateKind::Downloading;
             // The reason of the last failure is not shown any more.
             entry.status.error = None;
+            // The attempts that failed before are forgotten: the transfer
+            // starts again.
+            entry.failures = 0;
             entry.route = Some(compiled);
         }
         self.list_torrents()
@@ -949,7 +1361,7 @@ impl Engine {
             proofs: Vec<[u8; 32]>,
         }
         let candidates: Vec<Candidate> = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             torrents
                 .iter()
                 .filter(|item| item.status.state == TorrentStateKind::Downloading)
@@ -1005,7 +1417,7 @@ impl Engine {
             if missing.is_empty() {
                 // Every chunk of the content is stored, the transfer is
                 // finished and the client seeds the content from now on.
-                let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Seeding;
                 }
@@ -1026,7 +1438,7 @@ impl Engine {
                 })
                 .collect();
             let hops = route.hops();
-            let response = self.node.request(
+            let response = match self.node.request(
                 &hops,
                 RequestPayload::Chunk {
                     index: missing[0],
@@ -1034,38 +1446,63 @@ impl Engine {
                     extra,
                 },
                 self.node.config.request_timeout,
-            );
+            ) {
+                Ok(response) => response,
+                Err(error) => {
+                    // The provider did not answer.  A few attempts in a row
+                    // mean that it is gone: the transfer is failed with a
+                    // reason the user can see, and it stops holding up the
+                    // other transfers while it waits for a timeout.
+                    self.note_transfer_failure(&id, &error.to_string());
+                    continue;
+                }
+            };
             // The answer of a batch carries every chunk that the provider
             // was able to serve.  A provider of the first protocol version
             // answers with the single chunk that was asked for.
-            let chunks: Vec<(u64, Vec<u8>)> = match response {
-                Ok(Message::Response {
-                    payload: ResponsePayload::Chunk { index, data },
-                    ..
-                }) => vec![(index, data)],
-                Ok(Message::Response {
-                    payload: ResponsePayload::Chunks { chunks },
-                    ..
-                }) => chunks
-                    .into_iter()
-                    .map(|chunk| (chunk.index, chunk.data))
-                    .collect(),
+            let chunks: Vec<(u64, Vec<u8>)> = match ProviderAnswer::read(response) {
+                ProviderAnswer::Chunks(chunks) => chunks,
                 // A refusal of the seeder is not a hiccup: the reason is
-                // shown and the transfer can be retried.  A transport error
-                // is transient, the chunk is simply requested again.
-                Ok(Message::Error { message, .. }) => {
-                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                // shown and the transfer can be retried.
+                ProviderAnswer::Refused(message) => {
+                    let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
                         entry.status.error = Some(message.clone());
                     }
                     continue;
                 }
-                _ => continue,
+                // The provider answered with a message the client did not
+                // ask for.  That is not progress either: a provider that
+                // answers with something else would keep the transfer
+                // waiting for the whole lifetime of the client without
+                // ever telling anybody that it is stuck.  The attempt is
+                // counted like every other attempt that did not bring a
+                // chunk.
+                ProviderAnswer::Unexpected => {
+                    self.note_transfer_failure(
+                        &id,
+                        "the provider answered with something that is not a chunk",
+                    );
+                    continue;
+                }
             };
+            if chunks.is_empty() {
+                // The provider answered, but it did not send a single
+                // chunk.  That is not progress: a provider that answers
+                // with nothing is as gone as a provider that does not
+                // answer at all, and the transfer would wait for it for
+                // the whole lifetime of the client without ever telling
+                // anybody that it is stuck.
+                self.note_transfer_failure(&id, "the provider answered without a chunk");
+                continue;
+            }
+            // The provider answered with a chunk: the transfer made
+            // progress and the attempts that failed before are forgotten.
+            self.note_transfer_progress(&id);
             for (index, data) in chunks {
                 if let Err(error) = self.store_chunk(&id, index, &data) {
-                    let mut torrents = self.torrents.lock().expect("torrents poisoned");
+                    let mut torrents = crate::guard::lock(&self.torrents);
                     if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                         entry.status.state = TorrentStateKind::Failed;
                         entry.status.error = Some(error.to_string());
@@ -1075,13 +1512,54 @@ impl Engine {
         }
     }
 
+    /// Count an attempt of a transfer that failed.
+    ///
+    /// A provider that does not answer is counted, and a transfer that
+    /// failed several times in a row is failed with a reason the user can
+    /// see.  Without the counter a transfer would wait for a provider
+    /// that is gone for the whole lifetime of the client, without ever
+    /// telling anybody that it is stuck.
+    fn note_transfer_failure(&self, id: &str, reason: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+            Some(entry) => entry,
+            None => return,
+        };
+        entry.failures += 1;
+        if entry.failures < MAX_TRANSFER_FAILURES {
+            return;
+        }
+        entry.status.state = TorrentStateKind::Failed;
+        entry.status.error = Some(format!(
+            "the provider did not answer {} times in a row: {reason}",
+            entry.failures
+        ));
+    }
+
+    /// Forget the attempts of a transfer that failed.
+    ///
+    /// The provider answered: the transfer makes progress again.
+    fn note_transfer_progress(&self, id: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+            entry.failures = 0;
+        }
+    }
+
     fn store_chunk(&self, id: &str, index: u64, data: &[u8]) -> Result<()> {
+        // A chunk that arrives after the engine was stopped is dropped: the
+        // engine that is stopped does not own the store any more, and a
+        // file that is written behind the back of a new engine would stay
+        // on the disk without anybody knowing its name.
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // The lock is held while the chunk is written.  A cancellation that
         // runs at the same time must not be able to remove the files of a
         // chunk that is written afterwards: such a file would stay on the
         // disk forever, because the torrent is gone and nobody knows the
         // name of the file any more.
-        let mut torrents = self.torrents.lock().expect("torrents poisoned");
+        let mut torrents = crate::guard::lock(&self.torrents);
         let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
             Some(entry) => entry,
             None => return Ok(()),
@@ -1143,7 +1621,7 @@ impl Engine {
     /// This is the single documented place where cleartext is written to disk.
     pub fn export(&self, id: &str, target: &std::path::Path) -> Result<u64> {
         let (storage_key, descriptor, completed) = {
-            let torrents = self.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == id)
@@ -1176,9 +1654,22 @@ impl Engine {
             }
             Err(error) => {
                 // The cleartext of a half written file must not stay on the
-                // disk.
-                let _ = std::fs::remove_file(&temporary);
-                Err(error)
+                // disk.  A file that could not be removed is named, so
+                // that the user knows that cleartext is left where it
+                // should not be.
+                match std::fs::remove_file(&temporary) {
+                    Ok(()) => Err(error),
+                    // The file was never written: there is nothing to
+                    // remove and nothing to report.
+                    Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(error),
+                    Err(cleanup) => Err(Error::Io(std::io::Error::new(
+                        cleanup.kind(),
+                        format!(
+                            "{error} - the half written file at {} could not be removed: {cleanup}",
+                            temporary.display()
+                        ),
+                    ))),
+                }
             }
         }
     }
@@ -1186,6 +1677,22 @@ impl Engine {
 
 /// Counter that keeps the name of the temporary file of an export unique.
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Run one step of a background worker and survive a panic.
+///
+/// The workers of the engine run in threads of their own.  A panic inside
+/// a worker ends the thread, and the engine would carry on without it:
+/// the transfers would not move any more and nobody would know why.  The
+/// step is therefore guarded, the worker carries on with the next round
+/// and the caller learns that the step failed.
+///
+/// The answer is `true` when the step survived.
+fn worker_step(step: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
 
 /// Build the name of the temporary file of an export.
 ///
@@ -1213,8 +1720,25 @@ fn move_into_place(temporary: &std::path::Path, target: &std::path::Path) -> Res
     match std::fs::rename(temporary, target) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let _ = std::fs::remove_file(temporary);
-            Err(Error::Io(error))
+            // The file that could not be moved holds the cleartext of the
+            // content.  A file that could not be removed is named, so that
+            // the user knows that cleartext is left where it should not
+            // be.
+            match std::fs::remove_file(temporary) {
+                Ok(()) => Err(Error::Io(error)),
+                // The file is already gone: there is nothing to remove and
+                // nothing to report.
+                Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {
+                    Err(Error::Io(error))
+                }
+                Err(cleanup) => Err(Error::Io(std::io::Error::new(
+                    cleanup.kind(),
+                    format!(
+                        "{error} - the cleartext at {} could not be removed: {cleanup}",
+                        temporary.display()
+                    ),
+                ))),
+            }
         }
     }
 }
@@ -1360,7 +1884,7 @@ impl RequestHandler for SeederHandler {
         _session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload> {
-        let content = self.content.lock().expect("content poisoned");
+        let content = crate::guard::lock(&*self.content);
         let content = content
             .as_ref()
             .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
@@ -1430,7 +1954,7 @@ impl RequestHandler for EngineHandler {
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
-                let provider = self.engine.provider.lock().expect("provider poisoned");
+                let provider = crate::guard::lock(&*self.engine.provider);
                 let content = provider
                     .as_ref()
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
@@ -1553,8 +2077,65 @@ mod tests {
             "unexpected error: {error}"
         );
 
+        // The engine needs its overlay.  A configuration that asks for an
+        // engine without one is refused with a reason instead of starting
+        // an engine that cannot answer a query.
+        let error = refuse(EngineConfig {
+            overlay: false,
+            ..temp_config("no-overlay")
+        });
+        assert!(error.contains("overlay"), "unexpected error: {error}");
+
         // The default configuration is accepted.
         let engine = Engine::new(temp_config("default")).unwrap();
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_configuration_with_one_index_shard_is_refused() {
+        // The split PIR is only private with two independent operators: a
+        // single operator sees the whole query and therefore the keyword.
+        // A configuration that asks for one shard was raised to two in
+        // silence, so a client believed it had the privacy it configured.
+        // It is refused with a reason now.
+        let error = match Engine::new(EngineConfig {
+            index_shards: 1,
+            ..temp_config("one-shard")
+        }) {
+            Ok(_) => panic!("one shard cannot be private"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("shards"), "unexpected error: {error}");
+        assert!(
+            error.contains("two"),
+            "the reason has to name the number of operators: {error}"
+        );
+    }
+
+    #[test]
+    fn the_cache_of_the_search_results_is_bounded() {
+        // The cache holds the provider of every content that was found, so
+        // that a magnet link without a provider can be resolved.  A client
+        // that searches a million keywords must not fill the memory of the
+        // process with the answers.
+        let engine = Engine::new(temp_config("search-cache")).unwrap();
+        for index in 0..(MAX_SEARCH_CACHE * 2) {
+            let mut magnet = [0u8; crate::torrent::CONTENT_ID_LEN];
+            magnet[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            engine.remember_slot(crate::discovery::IndexSlot::new(
+                magnet,
+                [0u8; 16],
+                crate::transport::NodeId::from_public_key(&[0u8; 32]),
+                [0u8; 32],
+                0,
+                0,
+            ));
+        }
+        let size = crate::guard::lock(&engine.search_cache).len();
+        assert!(
+            size <= MAX_SEARCH_CACHE,
+            "the cache holds {size} entries, at most {MAX_SEARCH_CACHE} are allowed"
+        );
         engine.shutdown();
     }
 
@@ -1569,7 +2150,7 @@ mod tests {
 
         // The descriptor is dropped, the transfer is paused.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1583,6 +2164,235 @@ mod tests {
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_transfer_that_cannot_reach_its_provider_fails_with_a_reason() {
+        // A provider that does not answer must not leave the transfer
+        // waiting for the whole lifetime of the client.  The user has to
+        // see a reason, the transfer has to stop holding up the other
+        // transfers, and the user has to be able to try it again.
+        let engine = Engine::new(temp_config("no-provider")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The route of the transfer is broken: the request fails at once,
+        // the way it does when the provider does not answer.
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.route = Some(CompiledRoute::default());
+        }
+
+        // The transfer is tried a few times and then failed with a reason.
+        for _ in 0..32 {
+            engine.tick();
+            if engine.list_torrents().first().map(|item| item.state)
+                == Some(TorrentStateKind::Failed)
+            {
+                break;
+            }
+        }
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the transfer stays in the list");
+        assert_eq!(
+            listed[0].state,
+            TorrentStateKind::Failed,
+            "a transfer that cannot reach its provider has to fail"
+        );
+        let reason = listed[0].error.clone().expect("the reason has to be visible");
+        assert!(
+            reason.contains("did not answer"),
+            "unexpected reason: {reason}"
+        );
+
+        // The user can try the transfer again: the reason of the old
+        // failure is cleared and the transfer runs again.
+        let retried = engine.resume(&status.id).unwrap();
+        assert_eq!(
+            retried.state,
+            TorrentStateKind::Downloading,
+            "the transfer has to run again"
+        );
+        assert!(
+            retried.error.is_none(),
+            "the reason of the old failure must not stay on the screen"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_failed_transfer_can_be_tried_again() {
+        // A transfer that failed waits for the user: the reason is shown
+        // and the transfer is started once more when the user asks for it.
+        // The reason of the failure that is over must not stay on the
+        // screen, it describes a run that does not exist any more.
+        let engine = Engine::new(temp_config("retry")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+
+        // The transfer failed: the provider refused the request.
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.status.state = TorrentStateKind::Failed;
+            entry.status.error = Some("the provider refused the request".into());
+        }
+
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the failed transfer stays in the list");
+        assert_eq!(listed[0].state, TorrentStateKind::Failed);
+        assert!(
+            listed[0].error.is_some(),
+            "the reason of the failure has to be visible"
+        );
+
+        let retried = engine.resume(&status.id).unwrap();
+        assert_eq!(
+            retried.state,
+            TorrentStateKind::Downloading,
+            "the transfer has to run again"
+        );
+        assert!(
+            retried.error.is_none(),
+            "the reason of the old failure must not stay on the screen"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_provider_that_answers_without_a_chunk_fails_the_transfer() {
+        // A provider that answers with nothing is as gone as a provider
+        // that does not answer at all.  The transfer must not wait for it
+        // for the whole lifetime of the client: it has to fail with a
+        // reason the user can see.
+        struct SilentChunks {
+            inner: SeederHandler,
+        }
+
+        impl RequestHandler for SilentChunks {
+            fn handle(
+                &self,
+                node: &Node,
+                session_key: &[u8; 32],
+                payload: &RequestPayload,
+            ) -> Result<ResponsePayload> {
+                match payload {
+                    // The descriptor is still served, the transfer has to
+                    // start before the provider can be silent.
+                    RequestPayload::Chunk { .. } => {
+                        Ok(ResponsePayload::Chunks { chunks: Vec::new() })
+                    }
+                    other => self.inner.handle(node, session_key, other),
+                }
+            }
+        }
+
+        let engine = Engine::new(temp_config("silent-provider")).unwrap();
+        // The provider of the overlay answers the chunks with nothing.
+        engine.overlay_nodes[1].set_handler(Arc::new(SilentChunks {
+            inner: SeederHandler {
+                content: engine.provider.clone(),
+            },
+        }));
+
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The transfer is tried a few times and then failed with a reason.
+        for _ in 0..64 {
+            engine.tick();
+            if engine.list_torrents().first().map(|item| item.state)
+                == Some(TorrentStateKind::Failed)
+            {
+                break;
+            }
+        }
+        let listed = engine.list_torrents();
+        assert_eq!(listed.len(), 1, "the transfer stays in the list");
+        assert_eq!(
+            listed[0].state,
+            TorrentStateKind::Failed,
+            "a provider that answers nothing has to fail the transfer"
+        );
+        let reason = listed[0].error.clone().expect("the reason has to be visible");
+        assert!(
+            reason.contains("did not answer"),
+            "unexpected reason: {reason}"
+        );
+        assert_eq!(
+            listed[0].completed, 0,
+            "nothing was stored for the chunks that never arrived"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn an_answer_that_the_client_did_not_ask_for_is_not_progress() {
+        // The wire format allows a peer to answer with a message that the
+        // client did not ask for.  Such an answer is not progress: a
+        // transfer that counted it would wait for the provider for the
+        // whole lifetime of the client without ever telling anybody that
+        // it is stuck.
+        let answer = ProviderAnswer::read(Message::Request {
+            session_pub: [0u8; 32],
+            reply_path: Vec::new(),
+            request_id: 1,
+            payload: RequestPayload::NodeList,
+            wire_version: 0,
+        });
+        assert!(
+            matches!(answer, ProviderAnswer::Unexpected),
+            "a request is not an answer"
+        );
+
+        // A refusal is a refusal, and the reason is kept.
+        let answer = ProviderAnswer::read(Message::Error {
+            request_id: 1,
+            message: "the proof is wrong".to_string(),
+        });
+        match answer {
+            ProviderAnswer::Refused(reason) => assert_eq!(reason, "the proof is wrong"),
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // The chunks of a batch are the chunks of the answer.
+        let answer = ProviderAnswer::read(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![crate::node::ChunkData {
+                    index: 4,
+                    data: vec![1u8, 2u8],
+                }],
+            },
+        });
+        match answer {
+            ProviderAnswer::Chunks(chunks) => {
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0].0, 4);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // An answer that carries something else is not a chunk either.
+        let answer = ProviderAnswer::read(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Ok,
+        });
+        assert!(
+            matches!(answer, ProviderAnswer::Unexpected),
+            "an acknowledgement is not a chunk"
+        );
     }
 
     #[test]
@@ -1602,7 +2412,7 @@ mod tests {
         // The blob is sealed with the secret of the magnet, so it decrypts
         // without an error and every structural check passes.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             content.descriptor = TorrentDescriptor::from_bytes(
                 "an unrelated documentary",
@@ -1613,7 +2423,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1645,6 +2455,118 @@ mod tests {
     }
 
     #[test]
+    fn the_wipe_removes_the_blinded_data_and_the_transfers() {
+        // The store of the engine lives on the disk and outlives the
+        // engine.  A restart of the client leaves files behind that the
+        // engine does not know any more, and such a file cannot be removed
+        // with `cancel`.  The wipe is the way out.
+        let engine = Engine::new(temp_config("wipe")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+        // The transfer runs until every chunk is stored, so that the store
+        // holds blinded chunk files and not only the descriptor.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+        let before = engine.store.stats().unwrap();
+        assert!(
+            before.blocks > 0,
+            "the store has to hold the blinded chunks of the transfer"
+        );
+        assert!(
+            before.total_bytes > 0,
+            "the store has to hold the blinded data of the transfer"
+        );
+
+        let forgotten = engine.wipe_store().unwrap();
+        assert_eq!(forgotten, 1, "the transfer has to be forgotten");
+        assert!(
+            engine.list_torrents().is_empty(),
+            "the transfers have to be gone"
+        );
+        let after = engine.store.stats().unwrap();
+        assert_eq!(
+            after.total_bytes, 0,
+            "the blinded data has to be removed from the disk"
+        );
+        assert_eq!(
+            after.blocks, 0,
+            "the blinded blocks have to be removed from the disk"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_wipe_of_an_empty_engine_succeeds() {
+        let engine = Engine::new(temp_config("wipe-empty")).unwrap();
+        assert_eq!(engine.wipe_store().unwrap(), 0);
+        assert!(engine.list_torrents().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_audit_of_the_store_is_not_repeated_for_the_same_bytes() {
+        // The audit reads every file of the store, hashes it and searches
+        // it for the plaintext of the known contents.  The client reads the
+        // diagnostics of the engine every second, so the audit must not be
+        // executed again for the bytes that it has already seen.
+        let engine = Engine::new(temp_config("audit-cache")).unwrap();
+        let first = engine.diagnostics().audit;
+        assert_eq!(engine.audit_runs(), 1, "the audit has to run once");
+        assert!(first.clean, "the store of a fresh engine is clean");
+
+        // A second look at the same store must reuse the report.
+        let second = engine.diagnostics().audit;
+        assert_eq!(
+            engine.audit_runs(),
+            1,
+            "the audit must not be repeated for the same bytes"
+        );
+        assert_eq!(first.files_scanned, second.files_scanned);
+
+        // A change of the store has to be seen by the next audit.
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        assert!(status.chunk_count > 0, "the descriptor has to describe chunks");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+
+        let third = engine.diagnostics().audit;
+        assert!(
+            engine.audit_runs() > 1,
+            "a change of the store has to trigger a new audit"
+        );
+        assert!(
+            third.files_scanned > first.files_scanned,
+            "the audit has to see the files of the transfer: {} against {}",
+            third.files_scanned,
+            first.files_scanned
+        );
+        assert!(third.clean, "the blinded data must not leak");
+        engine.shutdown();
+    }
+
+    #[test]
     fn an_exported_content_matches_its_descriptor() {
         // The export is the one place where cleartext reaches the disk.  The
         // file it writes has to be exactly the content the descriptor
@@ -1670,7 +2592,7 @@ mod tests {
         assert!(done, "the transfer has to finish");
 
         let descriptor = {
-            let torrents = engine.torrents.lock().expect("torrents poisoned");
+            let torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter()
                 .find(|item| item.status.id == status.id)
@@ -1765,6 +2687,59 @@ mod tests {
     }
 
     #[test]
+    fn an_export_that_cannot_be_moved_leaves_no_cleartext_behind() {
+        // The cleartext of a finished export waits in the temporary file
+        // until it is moved into place.  A move that fails must not leave
+        // the cleartext of the content on the disk.
+        let engine = Engine::new(temp_config("export-move")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+
+        // The transfer runs until every chunk is stored.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while !done && std::time::Instant::now() < deadline {
+            engine.tick();
+            done = engine
+                .list_torrents()
+                .first()
+                .map(|item| item.state == TorrentStateKind::Seeding)
+                .unwrap_or(false);
+        }
+        assert!(done, "the transfer has to finish");
+
+        // The target is a directory: the file cannot be moved into its
+        // place.
+        let target = std::env::temp_dir().join("blackbox-engine-export-move");
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(&target).expect("the directory is created");
+        let error = engine
+            .export(&status.id, &target)
+            .expect_err("a directory cannot be replaced by a file");
+        assert!(!error.to_string().is_empty(), "the reason has to be named");
+
+        // The cleartext of the content is not left behind.
+        let leftovers = std::fs::read_dir(
+            target
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("blackbox-engine-export-move.blackbox-part")
+        })
+        .count();
+        assert_eq!(leftovers, 0, "no temporary file may stay behind");
+        let _ = std::fs::remove_dir_all(&target);
+        engine.shutdown();
+    }
+
+    #[test]
     fn a_provider_cannot_change_the_plan_of_a_content() {
         // The content id binds the whole plan of the content: the length of
         // every chunk, the size of the content and the name.  A provider
@@ -1782,7 +2757,7 @@ mod tests {
         // descriptor is left alone: the descriptor does not describe the
         // content it claims to describe any more.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             let last = content.descriptor.chunks.len() - 1;
             content.descriptor.chunks[last].len -= 1;
@@ -1791,7 +2766,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1824,13 +2799,13 @@ mod tests {
         // descriptor, so the descriptor is coherent on its own.  Only the
         // content id of the magnet link does not match any more.
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             let info_hash = content.descriptor.compute_info_hash();
             content.descriptor.info_hash = info_hash;
         }
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1860,7 +2835,7 @@ mod tests {
         let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
 
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             // The size of the content is inflated.
             content.descriptor.size = u64::MAX;
@@ -1868,7 +2843,7 @@ mod tests {
 
         // The descriptor is dropped, so the next attempt fetches it again.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1912,7 +2887,7 @@ mod tests {
 
         // The client keeps the route but loses the secret of the content.
         let secret = {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1949,7 +2924,7 @@ mod tests {
 
         // The transfer works again with the right secret.
         {
-            let mut torrents = engine.torrents.lock().expect("torrents poisoned");
+            let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
                 .iter_mut()
                 .find(|item| item.status.id == status.id)
@@ -1982,7 +2957,7 @@ mod tests {
             content: engine.provider.clone(),
         };
         let (index, proof) = {
-            let provider = engine.provider.lock().expect("provider poisoned");
+            let provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_ref().expect("the engine serves a content");
             let index = u64::MAX;
             let proof = crate::torrent::chunk_proof(
@@ -2019,7 +2994,7 @@ mod tests {
         let hits = engine.search("blackbox").unwrap();
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         {
-            let mut provider = engine.provider.lock().expect("provider poisoned");
+            let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
             content.discoverable = false;
         }
@@ -2136,6 +3111,95 @@ mod tests {
             overhead < 8.0,
             "the wire overhead of the transfer is {overhead:.3} ({:?})",
             traffic
+        );
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_reported_as_an_error() {
+        // A store that cannot be read is not an empty store: the reason
+        // has to reach the user, so that the numbers of the store are not
+        // read as "there is nothing on the disk".
+        let engine = Engine::new(temp_config("unreadable-store")).unwrap();
+        // The store holds a file where the directory of its chunks is
+        // expected: it cannot be read any more.
+        let blocks = std::path::PathBuf::from(&engine.config.data_dir)
+            .join("store")
+            .join("blocks");
+        std::fs::remove_dir_all(&blocks).expect("the directory of the chunks is there");
+        std::fs::write(&blocks, b"not a directory").expect("the file is written");
+
+        let diagnostics = engine.diagnostics();
+        let reason = diagnostics
+            .store_error
+            .expect("the reason of the unreadable store has to be visible");
+        assert!(!reason.is_empty(), "the reason is empty");
+        assert_eq!(
+            diagnostics.store.total_bytes, 0,
+            "the numbers of a store that could not be read describe nothing"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn an_audit_that_failed_is_tried_again() {
+        // A failure that is over is not a failure that lasts: the audit is
+        // tried again instead of being reported for the whole lifetime of
+        // the client.
+        let engine = Engine::new(temp_config("audit-retry")).unwrap();
+        let blocks = std::path::PathBuf::from(&engine.config.data_dir)
+            .join("store")
+            .join("blocks");
+        std::fs::remove_dir_all(&blocks).expect("the directory of the chunks is there");
+        std::fs::write(&blocks, b"not a directory").expect("the file is written");
+
+        let failed = engine.diagnostics();
+        assert!(
+            failed.audit.summary.contains("could not be executed"),
+            "unexpected summary: {}",
+            failed.audit.summary
+        );
+
+        // The store is readable again: the audit runs again and succeeds.
+        std::fs::remove_file(&blocks).expect("the file is removed");
+        std::fs::create_dir_all(&blocks).expect("the directory is back");
+        let repaired = engine.diagnostics();
+        assert!(
+            !repaired.audit.summary.contains("could not be executed"),
+            "unexpected summary: {}",
+            repaired.audit.summary
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_client_without_entropy_gets_no_seed() {
+        // The seed drives the blind queries of the discovery plane and the
+        // choice of the reply paths.  A fixed seed is a seed that
+        // everybody knows: an operator could link the queries of two runs
+        // to each other.  A client that cannot draw a random one is
+        // therefore told so, and it must not fall back to a fixed seed.
+        fn no_entropy(_buffer: &mut [u8]) -> Result<()> {
+            Err(Error::Crypto("no entropy".into()))
+        }
+        let error = random_seed_from(no_entropy).expect_err("the seed must not be drawn");
+        assert!(
+            error.to_string().contains("entropy"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn every_run_of_the_engine_draws_a_seed_of_its_own() {
+        // Two runs of the engine must not share their seed, and neither
+        // of them may use the fixed seed of the deterministic
+        // configuration.
+        let first = EngineConfig::randomised().expect("the system gives entropy");
+        let second = EngineConfig::randomised().expect("the system gives entropy");
+        assert_ne!(first.seed, second.seed, "two runs share their seed");
+        assert_ne!(
+            first.seed,
+            EngineConfig::default().seed,
+            "the run uses the fixed seed"
         );
     }
 }

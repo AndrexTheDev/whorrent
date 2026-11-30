@@ -16,11 +16,14 @@
 
 #![warn(missing_docs)]
 
+pub mod bt;
 pub mod crypto;
 pub mod discovery;
 pub mod engine;
+pub mod engine_standard;
 pub mod error;
 pub mod ffi;
+pub mod guard;
 pub mod net;
 pub mod node;
 pub mod sim;

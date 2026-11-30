@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -276,19 +277,19 @@ impl MemBackend {
 
 impl StoreBackend for MemBackend {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.insert(path.to_string(), data.to_vec());
         Ok(())
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.entry(path.to_string()).or_default().extend_from_slice(data);
         Ok(())
     }
 
     fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         files
             .get(path)
             .cloned()
@@ -296,12 +297,12 @@ impl StoreBackend for MemBackend {
     }
 
     fn exists(&self, path: &str) -> bool {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         files.contains_key(path)
     }
 
     fn len(&self, path: &str) -> Result<u64> {
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         let data = files
             .get(path)
             .ok_or_else(|| Error::NotFound(format!("the store holds no file {path}")))?;
@@ -310,7 +311,7 @@ impl StoreBackend for MemBackend {
 
     fn list(&self, directory: &str) -> Result<Vec<String>> {
         let prefix = format!("{directory}/");
-        let files = self.files.lock().expect("store poisoned");
+        let files = crate::guard::lock(&self.files);
         let mut names: Vec<String> = files
             .keys()
             .filter_map(|key| key.strip_prefix(&prefix).map(|name| name.to_string()))
@@ -320,14 +321,14 @@ impl StoreBackend for MemBackend {
     }
 
     fn remove(&self, path: &str) -> Result<()> {
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.remove(path);
         Ok(())
     }
 
     fn clear(&self, directory: &str) -> Result<()> {
         let prefix = format!("{directory}/");
-        let mut files = self.files.lock().expect("store poisoned");
+        let mut files = crate::guard::lock(&self.files);
         files.retain(|key, _| !key.starts_with(&prefix));
         Ok(())
     }
@@ -337,6 +338,13 @@ impl StoreBackend for MemBackend {
 pub struct BlindedStore {
     backend: Arc<dyn StoreBackend>,
     root: PathBuf,
+    /// The version of the store.
+    ///
+    /// The number is raised by every write, so a reader can tell whether the
+    /// bytes on the disk are the ones it has seen before.  The forensic
+    /// audit of the engine uses it: the audit reads every file of the store
+    /// and it must not do that again and again for the same bytes.
+    version: AtomicU64,
 }
 
 /// The keystream that hides the mask of a chunk.
@@ -416,13 +424,19 @@ pub fn has_short_period(data: &[u8], period: usize) -> bool {
 
 impl BlindedStore {
     /// Open (or create) a store at the given root directory.
-    pub fn open(root: impl Into<PathBuf>, seed: [u8; 32]) -> Result<Self> {
+    ///
+    /// The store has no secret of its own: the confidentiality of the
+    /// files comes from the key of the content, which is the secret of the
+    /// magnet.  A seed of the store would have to survive every restart
+    /// of the client to be of any use, and the seed of a run does not: a
+    /// run draws a new one every time it starts.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let backend = FsBackend::new(root.clone())?;
-        let _ = seed;
         Ok(BlindedStore {
             backend: Arc::new(backend),
             root,
+            version: AtomicU64::new(0),
         })
     }
 
@@ -430,17 +444,30 @@ impl BlindedStore {
     ///
     /// The browser build has no file system, the in memory store keeps the
     /// blinded bytes nevertheless and the forensic audit stays meaningful.
-    pub fn in_memory(seed: [u8; 32]) -> Result<Self> {
-        let _ = seed;
+    pub fn in_memory() -> Result<Self> {
         Ok(BlindedStore {
             backend: Arc::new(MemBackend::new()),
             root: PathBuf::from("/memory"),
+            version: AtomicU64::new(0),
         })
     }
 
     /// Root directory of the store.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The version of the store.
+    ///
+    /// The number is raised by every write.  A reader that has seen the
+    /// bytes of a version knows that they are still the bytes on the disk.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    /// Record that the store has changed.
+    fn changed(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Read a raw file of the store (used by the forensic audit).
@@ -450,7 +477,9 @@ impl BlindedStore {
 
     /// Write a raw file into the store (used by the forensic audit).
     pub fn write_raw(&self, path: &str, data: &[u8]) -> Result<()> {
-        self.backend.write(path, data)
+        self.backend.write(path, data)?;
+        self.changed();
+        Ok(())
     }
 
     /// Whether the store holds a file.
@@ -540,7 +569,11 @@ impl BlindedStore {
         fill_random(&mut choice_bytes)?;
         let choice = u64::from_le_bytes(choice_bytes) as usize % candidates.len();
         let path = self.pool_path(&candidates[choice]);
-        let len = self.backend.len(&path)? as u32;
+        // The length of a block of the pool is small, but a truncated
+        // value would describe a block that is not the one on the disk.
+        let len = u32::try_from(self.backend.len(&path)?).map_err(|_| {
+            Error::Protocol("the block of the pool is too large".into())
+        })?;
         Ok(FileRef { path, len })
     }
 
@@ -588,6 +621,7 @@ impl BlindedStore {
         }
         let name = Self::chunk_name(torrent_key, index);
         self.backend.write(&self.block_path(&name), &blinded)?;
+        self.changed();
         Ok(ChunkEntry {
             index,
             block: FileRef {
@@ -672,6 +706,7 @@ impl BlindedStore {
         file_bytes.extend_from_slice(&padding);
         file_bytes.extend_from_slice(&blinded);
         self.backend.write(&self.meta_path(&name), &file_bytes)?;
+        self.changed();
         // The entries of the old file are appended to the journal, so that
         // they are not lost.  A journal that is already there holds newer
         // entries, they win.
@@ -759,6 +794,7 @@ impl BlindedStore {
             *byte ^= *mask_byte;
         }
         self.backend.append(&path, &record)?;
+        self.changed();
         Ok(())
     }
 
@@ -778,7 +814,12 @@ impl BlindedStore {
         let mut entries: Vec<ChunkEntry> = Vec::new();
         let mut offset = 0usize;
         while offset < plain.len() {
-            if plain.len() < offset + 12 {
+            // The offset never passes the end of the journal, so the
+            // remaining bytes can be counted with a subtraction: an
+            // addition of a length that comes from the file would wrap
+            // around on a 32 bit target, and the journal of a damaged
+            // store can hold any length at all.
+            if plain.len() - offset < 12 {
                 return Err(Error::Protocol(
                     "the journal of the chunks is truncated".into(),
                 ));
@@ -788,7 +829,7 @@ impl BlindedStore {
             let index =
                 u64::from_be_bytes(plain[offset + 4..offset + 12].try_into().expect("8 bytes"));
             offset += 12;
-            if plain.len() < offset + len {
+            if plain.len() - offset < len {
                 return Err(Error::Protocol(
                     "the journal of the chunks is truncated".into(),
                 ));
@@ -943,6 +984,7 @@ impl BlindedStore {
         for directory in ["blocks", "pool", "meta"] {
             self.backend.clear(directory)?;
         }
+        self.changed();
         Ok(())
     }
 
@@ -992,6 +1034,7 @@ impl BlindedStore {
         if self.backend.exists(&journal) {
             self.backend.remove(&journal)?;
         }
+        self.changed();
         Ok(())
     }
 }
@@ -1084,7 +1127,7 @@ mod tests {
     fn temp_store(name: &str) -> BlindedStore {
         let dir = std::env::temp_dir().join(format!("blackbox-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
-        BlindedStore::open(dir, [1u8; 32]).unwrap()
+        BlindedStore::open(dir).unwrap()
     }
 
     #[test]
@@ -1494,6 +1537,81 @@ mod tests {
         // Nothing of the content is left, only the shared pool.
         for path in store.list_files().unwrap() {
             assert!(path.starts_with("pool/"), "{path} was not removed");
+        }
+    }
+
+    #[test]
+    fn a_damaged_journal_is_refused() {
+        // The journal of a content is a file on the disk: a card that
+        // fails, or a file that is edited by hand, holds any length at
+        // all.  The length of a record is added to the offset of the
+        // record, and that addition wraps around on a 32 bit target: the
+        // reader of the journal has to count the bytes that are left
+        // instead of adding a length that it cannot trust.
+        let store = temp_store("damaged-journal");
+        let key = [23u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Damaged", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+
+        // A record that announces the largest length that a field of the
+        // journal can hold.
+        let mut record = Vec::new();
+        record.extend_from_slice(&u32::MAX.to_be_bytes());
+        record.extend_from_slice(&0u64.to_be_bytes());
+        let mask = metadata_keystream(&key, 0, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask_byte;
+        }
+        let name = BlindedStore::descriptor_name(&key);
+        store
+            .write_raw(&store.journal_path(&name), &record)
+            .unwrap();
+
+        // The damaged journal must be refused with an ordinary error and
+        // not with a panic.
+        let error = store
+            .load_descriptor(&key)
+            .expect_err("the damaged journal must be refused");
+        assert!(
+            error.to_string().contains("truncated"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_journal_never_panics() {
+        // Every byte of the journal can be anything: the reader has to
+        // refuse it with an ordinary error, it must never slice out of it
+        // and it must never read the same record twice.  The bytes come
+        // from a fixed generator, so a failure is reproducible.
+        fn next(state: &mut u32) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state
+        }
+        let store = temp_store("damaged-journal-fuzz");
+        let key = [29u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Damaged", b"payload", 64);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let name = BlindedStore::descriptor_name(&key);
+        let path = store.journal_path(&name);
+        let mut state = 0x0bad_c0deu32;
+        for round in 0..256usize {
+            let mut record = Vec::with_capacity(round % 40);
+            for _ in 0..(round % 40) {
+                record.push((next(&mut state) >> 16) as u8);
+            }
+            // The journal is masked, the reader unmasks it before it
+            // reads the lengths: the bytes on the disk are the ones of the
+            // test.
+            let mask = metadata_keystream(&key, 0, record.len());
+            for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
+                *byte ^= *mask_byte;
+            }
+            store.write_raw(&path, &record).unwrap();
+            // The journal may be refused, it must never panic.
+            let _ = store.load_descriptor(&key);
         }
     }
 }

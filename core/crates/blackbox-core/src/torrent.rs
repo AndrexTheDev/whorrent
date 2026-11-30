@@ -139,6 +139,11 @@ impl Magnet {
         let mut provider_node = None;
         let mut provider_route = None;
         let mut descriptor_id = None;
+        // A magnet link names one content.  A link that names two of them
+        // is ambiguous: the secret of one content would be paired with the
+        // content id of the other, and the client would look for a
+        // descriptor that does not exist.  Such a link is refused.
+        let mut named_content = false;
         let query = trimmed
             .strip_prefix("magnet:?")
             .unwrap_or_else(|| trimmed.strip_prefix("magnet:").unwrap_or(trimmed));
@@ -150,6 +155,14 @@ impl Magnet {
             match key {
                 "xt" => {
                     let raw = value.trim_start_matches("urn:");
+                    if raw.starts_with("whr:") || raw.starts_with("btih:") {
+                        if named_content {
+                            return Err(Error::InvalidArgument(
+                                "the magnet link names two contents".into(),
+                            ));
+                        }
+                        named_content = true;
+                    }
                     if let Some(rest) = raw.strip_prefix("whr:") {
                         // The token states the number of bytes that follow:
                         // the content id and the secret.  The field has a
@@ -203,29 +216,46 @@ impl Magnet {
                 "pv" => {
                     let bytes = hex::decode(value)
                         .map_err(|_| Error::InvalidArgument("invalid provider node".into()))?;
-                    if bytes.len() == 32 {
-                        let mut id = [0u8; 32];
-                        id.copy_from_slice(&bytes);
-                        provider_node = Some(crate::transport::NodeId(id));
+                    // The fields that the client understands are read
+                    // strictly.  A provider that is dropped in silence
+                    // leaves a magnet without a provider, and the transfer
+                    // fails later with a reason that does not name the
+                    // field that was broken.
+                    if bytes.len() != 32 {
+                        return Err(Error::InvalidArgument(format!(
+                            "the provider node is {} bytes long, it has to be 32",
+                            bytes.len()
+                        )));
                     }
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(&bytes);
+                    provider_node = Some(crate::transport::NodeId(id));
                 }
                 "pr" => {
                     let bytes = hex::decode(value)
                         .map_err(|_| Error::InvalidArgument("invalid provider route".into()))?;
-                    if bytes.len() == 32 {
-                        let mut id = [0u8; 32];
-                        id.copy_from_slice(&bytes);
-                        provider_route = Some(id);
+                    if bytes.len() != 32 {
+                        return Err(Error::InvalidArgument(format!(
+                            "the provider route is {} bytes long, it has to be 32",
+                            bytes.len()
+                        )));
                     }
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(&bytes);
+                    provider_route = Some(id);
                 }
                 "di" => {
                     let bytes = hex::decode(value)
                         .map_err(|_| Error::InvalidArgument("invalid descriptor id".into()))?;
-                    if bytes.len() == 16 {
-                        let mut id = [0u8; 16];
-                        id.copy_from_slice(&bytes);
-                        descriptor_id = Some(id);
+                    if bytes.len() != 16 {
+                        return Err(Error::InvalidArgument(format!(
+                            "the descriptor id is {} bytes long, it has to be 16",
+                            bytes.len()
+                        )));
                     }
+                    let mut id = [0u8; 16];
+                    id.copy_from_slice(&bytes);
+                    descriptor_id = Some(id);
                 }
                 _ => {}
             }
@@ -546,6 +576,71 @@ mod tests {
     fn legacy_btih_magnets_are_accepted() {
         let parsed = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
         assert_ne!(parsed.info_hash, [0u8; CONTENT_ID_LEN]);
+    }
+
+    #[test]
+    fn a_magnet_that_names_two_contents_is_refused() {
+        // A magnet link names one content.  A link that names two of them
+        // would pair the secret of one content with the content id of the
+        // other, and the client would look for a descriptor that does not
+        // exist.  The link is refused with a reason instead.
+        let whr = format!(
+            "urn:whr:{:04}{}",
+            MAGNET_BODY_LEN,
+            "00".repeat(MAGNET_BODY_LEN)
+        );
+        let uri = format!("magnet:?xt={whr}&xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
+        let error = Magnet::parse(&uri).expect_err("two contents are ambiguous");
+        assert!(
+            error.to_string().contains("two contents"),
+            "unexpected error: {error}"
+        );
+
+        // The order of the two tokens does not matter.
+        let uri = format!("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt={whr}");
+        assert!(Magnet::parse(&uri).is_err());
+
+        // A link that names one content is still fine.
+        let uri = format!("magnet:?xt={whr}");
+        assert!(Magnet::parse(&uri).is_ok());
+    }
+
+    #[test]
+    fn a_magnet_with_a_broken_provider_field_is_refused() {
+        // The fields that the client understands are read strictly.  A
+        // provider that is dropped in silence leaves a magnet without a
+        // provider, and the transfer fails later with a reason that does
+        // not name the field that was broken.
+        let whr = format!(
+            "urn:whr:{:04}{}",
+            MAGNET_BODY_LEN,
+            "00".repeat(MAGNET_BODY_LEN)
+        );
+        let uri = format!("magnet:?xt={whr}&pv=0011");
+        let error = Magnet::parse(&uri).expect_err("the provider node is broken");
+        assert!(
+            error.to_string().contains("provider node"),
+            "unexpected error: {error}"
+        );
+
+        let uri = format!("magnet:?xt={whr}&pr=0011");
+        let error = Magnet::parse(&uri).expect_err("the provider route is broken");
+        assert!(
+            error.to_string().contains("provider route"),
+            "unexpected error: {error}"
+        );
+
+        let uri = format!("magnet:?xt={whr}&di=0011");
+        let error = Magnet::parse(&uri).expect_err("the descriptor id is broken");
+        assert!(
+            error.to_string().contains("descriptor id"),
+            "unexpected error: {error}"
+        );
+
+        // A field that the client does not understand is ignored: a magnet
+        // link of the world carries fields that are none of its business.
+        let uri = format!("magnet:?xt={whr}&tr=udp%3A%2F%2Ftracker.example");
+        assert!(Magnet::parse(&uri).is_ok());
     }
 
     #[test]

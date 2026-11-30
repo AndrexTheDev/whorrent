@@ -50,6 +50,9 @@ test.describe('BlackBox core in the browser', () => {
         // The paranoid padding of the balanced profile is 10 KiB.
         await expect(transport).toContainText('10240 B');
         await expect(page.locator('#privacy-discovery')).toContainText('splitpir');
+        // A packet that could not be understood is counted, so that it
+        // does not disappear without a trace.
+        await expect(page.locator('#privacy-counters')).toContainText('Packets dropped');
     });
 
     test('a blind search resolves a content without leaking the keyword', async ({ page }) => {
@@ -130,9 +133,194 @@ test.describe('BlackBox core in the browser', () => {
         await page.locator('#privacy-level').selectOption('paranoid');
         await page.locator('#apply-settings').click();
         await expect(page.locator('#engine-state')).toHaveText('ready');
+        // The user has to know that the restart stopped the transfers.
+        await expect(page.locator('#settings-notice')).toContainText('restarted');
 
         await page.locator('.tab[data-tab="privacy"]').click();
         await expect(page.locator('#privacy-transport')).toContainText('paranoid');
+    });
+
+    test('a refused command of a transfer reaches the user', async ({ page }) => {
+        // The engine answers every command with a document that says
+        // whether it worked.  A command that was refused must not be
+        // swallowed, otherwise the console would show a state that the
+        // engine does not have.
+        const refused = await page.evaluate(() =>
+            window.__blackboxCommand('pause', 'a-transfer-that-does-not-exist')
+        );
+        expect(refused).toBe(false);
+        await expect(page.locator('#engine-state')).toContainText('not found');
+    });
+
+    test('a refused self test shows its reason', async ({ page }) => {
+        // The self test is the answer to the question whether the client
+        // defends itself.  A refusal that is shown as "did not run yet"
+        // hides the reason of the failure.
+        await page.evaluate(() => {
+            window.__blackboxRenderAudit(null, 'the self test could not be started');
+        });
+
+        const results = page.locator('#audit-results');
+        await expect(results).toContainText('the self test could not be started');
+        await expect(results).not.toContainText('did not run yet');
+    });
+
+    test('a refused read of the diagnostics shows its reason', async ({ page }) => {
+        // The numbers of the privacy screen are the ones of the last read.
+        // A read that failed has to say so, otherwise the user reads stale
+        // numbers as the state of the engine now.
+        await page.evaluate(() => {
+            window.__blackboxRenderPrivacy(null, 'the engine did not answer');
+        });
+
+        const transport = page.locator('#privacy-transport');
+        await expect(transport).toContainText('the engine did not answer');
+    });
+
+    test('a refused read of the transfers shows its reason', async ({ page }) => {
+        // The list of the transfers is the one of the last read.  A read
+        // that failed has to say so, otherwise the user reads a stale list
+        // as the list of the transfers now.
+        await page.evaluate(() => {
+            window.__blackboxRenderTransfers([], 'the engine did not answer');
+        });
+
+        const transfers = page.locator('#transfer-list');
+        await expect(transfers).toContainText('the engine did not answer');
+        await expect(transfers).not.toContainText('No transfer yet');
+    });
+
+    test('a refused search shows its reason', async ({ page }) => {
+        // The results that are on the screen are the ones of the last
+        // search.  A search that failed has to say so, otherwise the user
+        // reads an empty list as the answer of the index.
+        await page.evaluate(() => {
+            window.__blackboxRenderSearch([], 'the engine did not answer');
+        });
+
+        const results = page.locator('#search-results');
+        await expect(results).toContainText('the engine did not answer');
+        await expect(results).not.toContainText('No result');
+    });
+
+    test('a refused download names its reason next to the button', async ({ page }) => {
+        // The reason of a refused download belongs to the download and to
+        // nothing else: the search that answered is not the reason of the
+        // refusal, and a refused search does not take its place.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+
+        await page.evaluate(() => {
+            window.__blackboxState.engine.addTorrent = () =>
+                JSON.stringify({
+                    ok: false,
+                    code: 'refused',
+                    message: 'the magnet was refused by the core',
+                });
+        });
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        const results = page.locator('#search-results');
+        await expect(results).toContainText('the magnet was refused by the core');
+        // The results of the search that answered are still on the screen:
+        // the refusal of the download does not empty them and does not
+        // claim that the index found nothing.
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+    });
+
+    test('a refused restart shows its reason', async ({ page }) => {
+        // A start that the core refuses has to name the reason: the user
+        // has to know what to change.  The console that ignored the
+        // refusal would keep the old engine and say nothing about it.
+        const outcome = await page.evaluate(async () => {
+            const previous = window.__blackboxState.engine;
+            window.__blackboxState.startEngine = () => {
+                throw new Error('the configuration asks for 1 index shards');
+            };
+            document.getElementById('apply-settings').click();
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            let working = 'the engine does not work';
+            try {
+                previous.listTorrents();
+                working = 'the engine still works';
+            } catch (error) {
+                working = 'the engine was released';
+            }
+            return {
+                state: document.getElementById('engine-state').textContent,
+                notice: document.getElementById('settings-notice').textContent,
+                working,
+            };
+        });
+
+        expect(outcome.state).toContain('1 index shards');
+        expect(outcome.notice).toContain('1 index shards');
+        // The engine that ran before is still the one that runs: a
+        // refused restart does not take the console down.
+        expect(outcome.working).toBe('the engine still works');
+        // The refusal did not escape as an exception of the page.
+        expect(pageFailures.join(' | ')).toBe('');
+    });
+
+    test('a restart removes the results of the engine that was replaced', async ({ page }) => {
+        // The magnet links of the last search name the provider of the
+        // engine that answered it.  After a restart that engine is gone,
+        // so the results of the search are results of an engine that does
+        // not run any more: they have to leave the screen.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+
+        await page.locator('.tab[data-tab="search"]').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(0);
+        // The console does not claim that the index found nothing: it
+        // says that there is no result to show.
+        await expect(page.locator('#search-results')).toContainText('No result');
+        expect(await page.evaluate(() => window.__blackboxHits)).toBeNull();
+    });
+
+    test('the engine that is replaced is released', async ({ page }) => {        // The engine of the console lives in the memory of the module of
+        // the browser.  An engine that is replaced but not released stays
+        // there for the whole life of the tab.
+        const released = await page.evaluate(async () => {
+            const previous = window.__blackboxState.engine;
+            document.getElementById('apply-settings').click();
+            await new Promise((resolve) => setTimeout(resolve, 750));
+            try {
+                // The released engine does not answer any more.
+                previous.listTorrents();
+                return 'the old engine still works';
+            } catch (error) {
+                return 'released';
+            }
+        });
+        expect(released).toBe('released');
+        // The console still works with the engine that replaced it.
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+    });
+
+    test('the blinded store can be erased', async ({ page }) => {
+        // The store of the engine outlives the engine: the files that a
+        // restart leaves behind cannot be removed with a cancellation.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        const transfer = page.locator('#transfer-list .result').first();
+        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
+
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#wipe-button').click();
+        await expect(page.locator('#engine-state')).toContainText('the blinded store is empty');
+
+        // The transfers are gone with the store.
+        await page.locator('.tab[data-tab="transfers"]').click();
+        await expect(page.locator('#transfer-list .result')).toHaveCount(0);
     });
 
     test('the reason of a failure of a peer is shown as text', async ({ page }) => {
@@ -159,5 +347,49 @@ test.describe('BlackBox core in the browser', () => {
         expect(await page.locator('#transfer-list img').count()).toBe(0);
         await page.waitForTimeout(250);
         expect(await page.evaluate(() => window.__blackboxXss)).toBe(false);
+    });
+
+    test('a failed transfer offers a retry and a running one a pause', async ({ page }) => {
+        // The console offers the same choice as the Android client: a
+        // transfer that failed waits for the user, who can start it once
+        // more, and a transfer that runs can be paused.
+        await page.evaluate(() => {
+            window.__blackboxRenderTransfers([
+                {
+                    id: 'transfer-failed',
+                    name: 'a content that failed',
+                    state: 'failed',
+                    completed: 0,
+                    chunk_count: 4,
+                    error: 'the provider did not answer 3 times in a row',
+                },
+                {
+                    id: 'transfer-paused',
+                    name: 'a content that is paused',
+                    state: 'paused',
+                    completed: 1,
+                    chunk_count: 4,
+                },
+                {
+                    id: 'transfer-running',
+                    name: 'a content that runs',
+                    state: 'downloading',
+                    completed: 2,
+                    chunk_count: 4,
+                },
+            ]);
+        });
+
+        const failed = page.locator('#transfer-list .result').filter({ hasText: 'a content that failed' });
+        await expect(failed.locator('button[data-action="resume"]')).toHaveText('Retry');
+        await expect(failed.locator('button[data-action="pause"]')).toHaveCount(0);
+
+        const paused = page.locator('#transfer-list .result').filter({ hasText: 'a content that is paused' });
+        await expect(paused.locator('button[data-action="resume"]')).toHaveText('Resume');
+        await expect(paused.locator('button[data-action="pause"]')).toHaveCount(0);
+
+        const running = page.locator('#transfer-list .result').filter({ hasText: 'a content that runs' });
+        await expect(running.locator('button[data-action="pause"]')).toHaveText('Pause');
+        await expect(running.locator('button[data-action="resume"]')).toHaveCount(0);
     });
 });

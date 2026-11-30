@@ -18,6 +18,16 @@ repository = "https://github.com/AndrexTheDev/blackbox"
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# The core is called through a foreign function interface: a panic that
+# unwinds out of a function of such an interface aborts the whole process
+# of the caller.  The boundary therefore catches the panics of the core and
+# turns them into an ordinary error, and that needs the unwinder.
+#
+# Cargo only passes `-C panic=...` to the compiler when the strategy is
+# *not* `unwind`, so every target keeps the strategy of its own
+# specification: the native targets (the JNI bridge of the client and the
+# command line) unwind, and the browser target keeps the `abort` of
+# `wasm32-unknown-unknown`, which has no unwinder at all.
+panic = "unwind"
 # `strip = true` is deliberately not set: the stripped WebAssembly module
 # loses its `target_features` section, which breaks wasm-bindgen.

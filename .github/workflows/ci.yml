@@ -22,6 +22,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check that the pipeline can start
+        run: |
+          set -o pipefail
+          # A workflow file that the pipeline cannot read is not run at
+          # all: the run shows no job and no reason.  The check of the
+          # expressions of the workflow files is therefore made before
+          # anything else runs, and it names the expression that the
+          # pipeline cannot read.
+          python3 scripts/check-workflow.py
+
       - name: Check the artefacts of the brand
         run: |
           set -o pipefail
@@ -39,6 +49,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check the reader of the build log
+        run: |
+          set -o pipefail
+          # The log of a failed build cannot be downloaded from the
+          # sandbox: the diagnostics are read from the log and are
+          # emitted as annotations of the run.  A reader that drops the
+          # diagnostics of a toolchain leaves a failure that nobody can
+          # see, so the reader is proved here.
+          python3 scripts/check-annotations.py
+
+      - name: Check the publisher of the lockfile
+        run: |
+          set -o pipefail
+          # The lockfile of the build is published as an annotation of the
+          # run.  A publisher that loses a line publishes a lockfile that
+          # is not the one of the build, so the publisher is proved here.
+          python3 scripts/check-publish-lockfile.py
+
+      - name: Check the header of the C ABI
+        run: |
+          set -o pipefail
+          # The header is the contract of the library for the consumers
+          # that do not use the Rust API.  It has to declare every
+          # function that the crate exports, and it has to be valid C.
+          python3 scripts/check-abi.py
+          printf '#include "blackbox.h"\nint main(void) { return 0; }\n' > /tmp/abi_probe.c
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I core/crates/blackbox-core/include \
+            -c /tmp/abi_probe.c -o /tmp/abi_probe.o
 
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,20 +98,128 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          cargo build --workspace --all-targets --message-format=short 2>&1 | tee /tmp/build.log || {
+          # The versions of the dependencies are pinned in the file of the
+          # lock: a build that resolves a new version of a dependency on
+          # its own is a build whose bytes nobody audited.
+          # The condition of the "if" keeps the shell from leaving the
+          # step at the line that fails: the step has to publish the
+          # diagnostics of the build before it ends.
+          if ! cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log; then
             echo "::error title=cargo build failed::see the compiler diagnostics below"
-            python3 ../scripts/emit-annotations.py /tmp/build.log compiler
             exit 1
-          }
+          fi
+
+      - name: Publish the diagnostics of the build (1 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 1 --parts 4
+
+      - name: Publish the diagnostics of the build (2 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 2 --parts 4
+
+      - name: Publish the diagnostics of the build (3 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 3 --parts 4
+
+      - name: Publish the diagnostics of the build (4 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 4 --parts 4
 
       - name: Run the unit and integration tests
         working-directory: core
         run: |
           set -o pipefail
           # A test that deadlocks must not block the runner for hours.
-          timeout 900 cargo test --workspace 2>&1 | tee /tmp/test.log || {
+          if ! timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log; then
             echo "::error title=cargo test failed::see the test output below"
-            python3 ../scripts/emit-annotations.py /tmp/test.log test
+            exit 1
+          fi
+
+      - name: Publish the diagnostics of the tests (1 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 1 --parts 4
+
+      - name: Publish the diagnostics of the tests (2 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 2 --parts 4
+
+      - name: Publish the diagnostics of the tests (3 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 3 --parts 4
+
+      - name: Publish the diagnostics of the tests (4 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 4 --parts 4
+
+      - name: Publish the lockfile of the build
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The versions of the dependencies are part of the build: the
+          # reader of the run has to know which versions produced the
+          # artefacts.  The file of the lock is published as an annotation
+          # of the run, because an annotation can be read from the API of
+          # GitHub without downloading anything.
+          python3 ../scripts/publish-lockfile.py Cargo.lock
+
+      - name: Build the release of the workspace
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The release profile is the one that ships: the JNI bridge of
+          # the client and the WebAssembly bundle are built with it.  A
+          # setting that only the release profile carries has to be proved
+          # here, the development profile does not use it.
+          if ! cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log; then
+            echo "::error title=the release build failed::see the compiler diagnostics below"
+            exit 1
+          fi
+
+      - name: Publish the diagnostics of the release build (1 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 1 --parts 4
+
+      - name: Publish the diagnostics of the release build (2 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 2 --parts 4
+
+      - name: Publish the diagnostics of the release build (3 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 3 --parts 4
+
+      - name: Publish the diagnostics of the release build (4 of 4)
+        if: failure()
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 4 --parts 4
+
+      - name: Prove that the release unwinds a panic
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The core is called through a foreign function interface: a panic
+          # that unwinds out of such a function aborts the process of the
+          # caller.  The boundary catches the panics, and that only works
+          # when the build unwinds.  A build that aborts ends the process
+          # of the probe.
+          timeout 300 cargo run --release -p blackbox-node -- panic-probe 2>&1 | tee /tmp/panic-probe.log || {
+            echo "::error title=the release does not unwind::the panic of the probe was not caught"
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/panic-probe.log panic-probe
+            exit 1
+          }
+          grep -q "the build unwinds" /tmp/panic-probe.log || {
+            echo "::error title=the release does not unwind::the probe did not report a caught panic"
+            cat /tmp/panic-probe.log
             exit 1
           }
 
@@ -82,7 +230,7 @@ jobs:
           set -o pipefail
           cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log || {
             echo "::error title=clippy reported findings::see the diagnostics below"
-            python3 ../scripts/emit-annotations.py /tmp/clippy.log clippy
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/clippy.log clippy
             exit 1
           }
 
@@ -92,7 +240,7 @@ jobs:
           set -o pipefail
           timeout 300 cargo run -p blackbox-node -- selftest 2>&1 | tee /tmp/selftest.log || {
             echo "::error title=self test failed::"
-            python3 ../scripts/emit-annotations.py /tmp/selftest.log selftest
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/selftest.log selftest
             exit 1
           }
 
@@ -102,7 +250,26 @@ jobs:
           set -o pipefail
           timeout 300 cargo run -p blackbox-node -- demo 2>&1 | tee /tmp/demo.log || {
             echo "::error title=demo failed::"
-            python3 ../scripts/emit-annotations.py /tmp/demo.log demo
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/demo.log demo
+            exit 1
+          }
+
+      - name: Erase a store from the command line
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The store of the engine outlives the engine.  The command that
+          # erases it is the way out for a client that was restarted, so it
+          # has to work on a store that holds data as well.
+          rm -rf /tmp/blackbox-wipe
+          timeout 120 cargo run -p blackbox-node -- wipe /tmp/blackbox-wipe 2>&1 | tee /tmp/wipe.log || {
+            echo "::error title=the wipe of the store failed::see the log below"
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/wipe.log wipe
+            exit 1
+          }
+          grep -q "empty" /tmp/wipe.log || {
+            echo "::error title=the wipe of the store failed::the command did not report the empty store"
+            cat /tmp/wipe.log
             exit 1
           }
 
@@ -112,7 +279,7 @@ jobs:
           set -o pipefail
           timeout 300 cargo run -p blackbox-node -- bench 2>&1 | tee /tmp/bench.log || {
             echo "::error title=the measurement failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/bench.log bench
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/bench.log bench
             exit 1
           }
           # The numbers of the measurement are published as a notice, so
@@ -148,7 +315,7 @@ jobs:
           set -o pipefail
           wasm-pack build crates/blackbox-wasm --target web --out-dir "${GITHUB_WORKSPACE}/web/pkg" --release 2>&1 | tee /tmp/wasm.log || {
             echo "::error title=the WebAssembly build failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/wasm.log wasm
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/wasm.log wasm
             exit 1
           }
           ls -la "${GITHUB_WORKSPACE}/web/pkg"
@@ -163,12 +330,12 @@ jobs:
           set -o pipefail
           npm install --no-audit --no-fund 2>&1 | tee /tmp/npm.log || {
             echo "::error title=the browser dependencies could not be installed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/npm.log npm
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/npm.log npm
             exit 1
           }
           npx playwright install --with-deps chromium 2>&1 | tee /tmp/playwright-install.log || {
             echo "::error title=Chromium could not be installed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/playwright-install.log playwright
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/playwright-install.log playwright
             exit 1
           }
 
@@ -189,7 +356,7 @@ jobs:
           }
           npx playwright test 2>&1 | tee /tmp/playwright.log || {
             echo "::error title=the browser validation failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/playwright.log playwright
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/playwright.log playwright
             echo "::error title=the console server failed::"
             tail -20 /tmp/server.log
             exit 1
@@ -254,7 +421,7 @@ jobs:
           yes | sdkmanager --licenses > /tmp/licenses.log 2>&1 || true
           sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" 2>&1 | tee /tmp/sdk.log || {
             echo "::error title=the Android SDK could not be installed::see the log below"
-            python3 scripts/emit-annotations.py /tmp/sdk.log sdk
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/sdk.log sdk
             exit 1
           }
 
@@ -277,7 +444,7 @@ jobs:
             -o ../android/app/src/main/jniLibs \
             build -p blackbox-ffi --release 2>&1 | tee /tmp/ndk-build.log || {
             echo "::error title=the native build failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/ndk-build.log ndk
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/ndk-build.log ndk
             exit 1
           }
 
@@ -297,7 +464,7 @@ jobs:
             sleep $((attempt * 30))
           done
           echo "::error title=the Android build failed::see the log below"
-          python3 ../scripts/emit-annotations.py /tmp/gradle.log gradle
+          python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/gradle.log gradle
           exit 1
 
       - name: Run the unit tests of the client
@@ -315,7 +482,7 @@ jobs:
           done
           if [ "$failed" -ne 0 ]; then
             echo "::error title=the Android unit tests failed::see the log below"
-            python3 ../scripts/emit-annotations.py /tmp/gradle-test.log gradle
+            python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/gradle-test.log gradle
             exit 1
           fi
           # The task succeeds when it did not run a single test, so the
@@ -334,6 +501,26 @@ jobs:
             exit 1
           fi
           echo "the report of the session test names $CASES cases"
+
+          # The guard around the native library, the JSON boundary of the
+          # client and the seed of a run are covered by their own reports:
+          # they have to be there as well, otherwise a test that does not
+          # run would pass the pipeline silently.
+          for NAME in NativeBridgeTest ParsersTest EngineSeedTest SettingsInputTest ScreenFailuresTest; do
+            REPORT=$(find app/build/test-results -name "TEST-*${NAME}.xml" -print -quit)
+            if [ -z "$REPORT" ]; then
+              echo "::error title=the Android unit tests did not run::the report of ${NAME} is missing"
+              ls -R app/build/test-results || true
+              exit 1
+            fi
+            CASES=$(grep -c "<testcase" "$REPORT" || true)
+            if [ "$CASES" -lt 1 ]; then
+              echo "::error title=the Android unit tests did not run::the report of ${NAME} names $CASES cases, at least one is expected"
+              cat "$REPORT"
+              exit 1
+            fi
+            echo "the report of ${NAME} names $CASES cases"
+          done
 
       - name: Inspect the APK
         working-directory: android

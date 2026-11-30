@@ -481,12 +481,12 @@ pub fn scenario_disk_forensics() -> Result<ScenarioResult> {
     // invariants are the same in both cases.
     #[cfg(target_arch = "wasm32")]
     let (store, directory): (BlindedStore, Option<std::path::PathBuf>) =
-        (BlindedStore::in_memory([23u8; 32])?, None);
+        (BlindedStore::in_memory()?, None);
     #[cfg(not(target_arch = "wasm32"))]
     let (store, directory): (BlindedStore, Option<std::path::PathBuf>) = {
         let directory = std::env::temp_dir().join(format!("blackbox-qa-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        (BlindedStore::open(&directory, [23u8; 32])?, Some(directory))
+        (BlindedStore::open(&directory)?, Some(directory))
     };
     let key = crate::storage::storage_key(&[7u8; 20]);
     let other_key = crate::storage::storage_key(&[9u8; 20]);
@@ -875,11 +875,7 @@ pub fn scenario_route_flood() -> Result<ScenarioResult> {
 
     let flood_publisher = overlay.provider.identity.keys.public();
     let (routes, bytes, flood_routes) = {
-        let registry = overlay
-            .directory
-            .directory_routes
-            .lock()
-            .expect("routes poisoned");
+        let registry = crate::guard::lock(&overlay.directory.directory_routes);
         let bytes: usize = registry.values().map(|route| route.blob.len()).sum();
         let flood_routes = registry
             .values()
@@ -1118,19 +1114,27 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
     })
 }
 
+/// Every adversarial scenario of the self test.
+///
+/// The list is the one place that knows the scenarios: the self test runs
+/// them and the number of them is read from the same list, so that a
+/// scenario that is added cannot drift away from the count that is
+/// published.
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 8] = [
+    scenario_sybil_eclipse,
+    scenario_disk_forensics,
+    scenario_liveness_leak,
+    scenario_padding_frames,
+    scenario_descriptor_substitution,
+    scenario_route_flood,
+    scenario_chunk_access,
+    scenario_reply_path_flood,
+];
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
-    for scenario in [
-        scenario_sybil_eclipse,
-        scenario_disk_forensics,
-        scenario_liveness_leak,
-        scenario_padding_frames,
-        scenario_descriptor_substitution,
-        scenario_route_flood,
-        scenario_chunk_access,
-        scenario_reply_path_flood,
-    ] {
+    for scenario in SCENARIOS {
         let result = match scenario() {
             Ok(result) => result,
             Err(error) => ScenarioResult {
@@ -1149,7 +1153,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    8
+    SCENARIOS.len()
 }
 
 /// Guard against unused imports in release builds.

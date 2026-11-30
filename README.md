@@ -23,16 +23,60 @@ before you rely on any of it.
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
   intro animation as the application.
+* A **standard mode** that speaks the ordinary, public protocol of
+  BitTorrent, so that the client can join a public swarm.  It is a second
+  mode next to the private one, and it is labelled honestly: see
+  [The two modes](#the-two-modes).
 
 ## What it is **not**
 
-* It is **not** a BitTorrent client.  The BitTorrent wire protocol is not
-  implemented; the container format is private as well.
+* The **private mode is not BitTorrent**.  Its container format, its
+  discovery and its transport are private; no other client can join it.
+* The **standard mode is not anonymous**.  It is the public protocol of
+  BitTorrent: the tracker and the peers of a swarm see the address of the
+  client, and the content of the swarm is public to everybody who knows
+  its identifier.  It is a separate mode and the interface says so next to
+  every transfer of it.
 * It does **not** use Tor, a VPN, a proxy or any other classical anonymity
   network.  There is no onion routing, no bridge and no exit node.
 * It does **not** guarantee anonymity.  See [Honest limitations](#honest-limitations).
 * It has **not** been audited by an independent party and it has **not** been
   reviewed for side channels beyond the deterministic self test.
+
+---
+
+## The two modes
+
+The client has two modes and they are **not** mixed.
+
+| | private mode | standard mode |
+|---|---|---|
+| network | the private overlay | the public swarm of BitTorrent |
+| container | private, blinded on the disk | ordinary, plain text on the disk |
+| discovery | blind search over two shards | tracker (BEP 3 / BEP 15) and the table (BEP 5) |
+| peers | compiled private route | ordinary peer protocol (BEP 3) |
+| metadata | the descriptor of the content | the info dictionary of the torrent (BEP 9) |
+| anonymity | the promise of the overlay | **none** |
+
+The standard mode is implemented in Rust, without a GPL library: a bounded
+bencode decoder, an own SHA-1, the parser of the `.torrent` file, the
+magnet links, the handshake and the messages of the peer protocol, the
+extended handshake of BEP 10, the HTTP and UDP trackers, the metadata
+extension of BEP 9, the distributed hash table of BEP 5, the swarm and the
+piece store.
+
+Two things about the standard mode are true at the same time and both of
+them are said on the screen of the client:
+
+* the **files of a standard torrent are plain text and not blinded**: the
+  peers of the swarm have to be able to read them, and the plan of the
+  content names them,
+* the **address of the client is visible** to the tracker and to the peers
+  of the swarm.
+
+The words of the warning are a constant of the core
+(`engine_standard::STANDARD_MODE_WARNING`), so that every interface says
+the same thing about what the public network gives away.
 
 ---
 
@@ -92,6 +136,11 @@ scalar per slot), so the client refuses an index that announces more than
 `2^20` slots — before anything is allocated.  The keyword directory that the
 shard hands out is bounded as well, and a keyword that points outside of the
 slot vector is refused with a reason instead of taking the process down.
+
+The client keeps the provider of every content that was found, so that a
+magnet link without a provider can be resolved.  That cache is bounded: a
+client that searches a million keywords does not fill the memory of the
+process with the answers.
 
 ### Layer 2 — embedded private transport
 
@@ -196,11 +245,19 @@ slot vector is refused with a reason instead of taking the process down.
   flooded with packets drops the ones that do not fit into its queue, the
   same way a socket drops the packets that do not fit into its own buffer.
   A queue that grows without a bound would let a peer that sends faster
-  than the node processes exhaust the memory of the node.
+  than the node processes exhaust the memory of the node.  Every packet
+  that the transport cannot hand over is counted: a packet that
+  disappears without a trace is a failure nobody can see.
 * The **reader of the UDP socket survives its read timeout**.  The socket
   wakes up every 200 milliseconds while it waits for a packet; a reader
   that treated that as an error would stop the node from receiving
   anything after the first pause of half a second.
+* A **provider that does not answer fails the transfer**.  Three attempts
+  in a row that reach nobody are enough: the transfer is failed with a
+  reason the user can see and the user can start it again.  Without the
+  counter a transfer would wait for a provider that is gone for the whole
+  lifetime of the client, without ever telling anybody that it is stuck —
+  and it would hold up every other transfer while it waits for a timeout.
 
 ### Layer 3 — plausible deniability storage
 
@@ -261,7 +318,16 @@ frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
 they are out of range.  A configuration that asks for a frame size of a
 gigabyte would cost one allocation of that size per frame, and a
 configuration that asks for a million nodes would reserve a million keys and
-queues — neither is a value the engine honours.
+queues — neither is a value the engine honours.  A configuration that asks
+for fewer than two index shards is refused as well: the split PIR is only
+private with two independent operators, and a client that was raised to two
+shards in silence would believe in a privacy it does not have.
+
+The engine also refuses a configuration that asks it to run without its
+in-process overlay (`overlay: false`): the directory answers the blind
+queries and the seeder serves the chunks, and a client that connects to a
+directory that runs somewhere else is not implemented yet.  The switch is
+refused with a reason instead of being silently ignored.
 
 ---
 
@@ -270,8 +336,9 @@ queues — neither is a value the engine honours.
 ```text
 core/                      Rust workspace
   crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
+    include/blackbox.h     the header of the C ABI of the core
   crates/blackbox-ffi/     JNI bridge for the Android client
-  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, info)
+  crates/blackbox-node/    command line front end (demo, bench, selftest, search, index, wipe, panic-probe, info)
   crates/blackbox-wasm/    WebAssembly binding for the browser QA console
 android/                   the Android application (Kotlin, Jetpack Compose)
 web/                       the site: the landing page and the browser QA console
@@ -280,6 +347,8 @@ assets/brand/source/       the delivered animation, the source of the brand
 tools/build_brand.py       builds every artefact of the brand
 .github/workflows/ci.yml   the build and validation pipeline
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
+scripts/check-abi.py       checks the header of the C ABI against the crate
+scripts/check-annotations.py  proves that the reader of the build log works
 ```
 
 ---
@@ -348,10 +417,25 @@ cargo run -p blackbox-node -- demo
 # the throughput of a transfer (messages, packets, bytes on the wire)
 cargo run -p blackbox-node -- bench
 
+# the proof that the build unwinds a panic (the release build has to do it)
+cargo run --release -p blackbox-node -- panic-probe
+
 # a split PIR query against two shards
 cargo run -p blackbox-node -- index --port 9000
 cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
 ```
+
+Every command names an argument that it does not understand: a command
+that ignores an argument that was typed runs something that the caller did
+not ask for, and the caller has no way of knowing that the argument was
+dropped.  The commands that take no argument at all (`demo`, `bench`,
+`selftest`, `panic-probe`, `info`) say so as well.
+
+The versions of the dependencies are pinned in `core/Cargo.lock`, and the
+pipeline builds with `--locked`: a build that resolves a new version of a
+dependency on its own is a build whose bytes nobody audited.  The file of
+the lock is published with every run of the pipeline, so that the reader
+of a run knows which versions produced the artefacts of that run.
 
 ### The Android application
 
@@ -379,6 +463,44 @@ Without that step the application starts, but every call into the core fails
 with an `UnsatisfiedLinkError` — the UI shows the error instead of silently
 pretending to work.
 
+The client asks for one permission: the network.  The state of the network
+is not asked for, because the client does not read it.  The backup of the
+application is switched off, so that the blinded store is not copied
+somewhere else by the system.  The transfer from one device to another is
+a separate switch on Android 12 and later: the rules of the extraction
+(`res/xml/data_extraction_rules.xml`) exclude every domain from it as
+well, because the data of the application is copied to the new device
+without the permission of the user.
+
+The numbers of the settings screen are read as they are written.  A shard
+count that is too small and a rate that is not a number are named on the
+screen, and the engine is not restarted with a value that the user did not
+ask for.  A count that the core refuses (more shards than it can work with)
+is refused by the core, and its reason is shown.
+
+The numbers of the privacy screen are the ones of the last read.  A read
+that failed says so on that screen, otherwise the user reads stale numbers
+as the state of the engine now.  The screens of the search and of the
+transfers say the same about a read that did not answer: they do not claim
+that the index found nothing and that the disk is empty, because nobody
+knows that after a failed read.
+
+Every reason belongs to the operation that produced it.  The client used
+to keep one reason for all of them: a failed read of the transfers then
+said on the screen of the search that the *search* did not answer, and a
+search that was refused said on the screen of the transfers that the list
+of the transfers could not be read.  The user read a reason that belonged
+to another operation and had no way of knowing that.  The reasons are
+kept per subject now — the search, the addition of a torrent, the list of
+the transfers, a command of a transfer, the diagnostics, the start of the
+engine, the erasure of the store and the self test — and every screen
+reads the reasons of its own subjects.
+
+The client opens on the screen of the search, so a reason that stops the
+engine from running is named there as well: a search that cannot work
+says why it cannot work, otherwise the user is left with a button that
+does nothing and a reason that is hidden behind another screen.
+
 ### The site and the browser QA console
 
 The site of the project has two pages: the **landing page** at the root of
@@ -398,6 +520,20 @@ npm test          # starts the site and drives it with Chromium
 The landing page needs the WebAssembly bundle only for the link to the
 console; the console itself needs it to start the core.
 
+The server hands out the files of the site and nothing else.  The
+directory of the console holds the dependencies of the test suite, the
+tests and the reports of the runs, and a server that hands them out
+publishes the working directory of the person who started it.  A path
+that leaves the directory is refused, and a path that stays inside it
+but is not part of the site does not exist.
+
+The engine of the console lives in the memory of the WebAssembly module.
+An engine that is replaced by a restart of the settings is stopped and
+released, otherwise a console that is restarted a few times would grow
+without a bound.  A restart that the core refuses names the reason and
+leaves the engine that runs alone: a console that ignored the refusal
+would keep the old engine and say nothing about it.
+
 ---
 
 ## Validation
@@ -410,6 +546,8 @@ environment that can compile Rust, Kotlin and WebAssembly.
 |---|---|
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
 | `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
+| `cargo build --workspace --release` | the profile that ships compiles, with its own settings |
+| `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `blackbox-node selftest` | the eight adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
@@ -418,21 +556,119 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `./gradlew assembleDebug` | the Android application compiles and packages the native libraries |
 | `./gradlew test` | the unit tests of the Android client run on the JVM (the lifecycle of the engine among others) |
 | `wasm-pack build` + `npx playwright test` | the core runs inside Chromium: blind search, a transfer over the private route, the blinded store and the self test are validated in a real browser |
-| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root and survives a malformed request |
+| `npx playwright test tests/server.spec.js` | the static server of the site stays inside its directory, serves the landing page at its root, survives a malformed request and hands out the files of the site only |
 | `npx playwright test tests/landing.spec.js` | the landing page shows the mark of the brand, plays the intro and survives an animation that cannot be loaded |
 | `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
 | `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
+| `python3 scripts/check-annotations.py` | the reader of the log of a failed build names the diagnostics of cargo, of the Kotlin compiler and of Gradle: a failure that is only visible as a summary is a failure that nobody can act on |
+| `python3 scripts/check-publish-lockfile.py` | the publisher of the lockfile writes the file of the lock: the versions of the dependencies of a run are published with the run, so that the reader of the run knows which versions produced the artefacts |
+| `python3 scripts/check-abi.py` | the header of the C ABI declares every function that the crate exports: a consumer that reads the header never reads a header that lies about the library |
 
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
-`bb_search`, …) for the consumers that cannot use the Rust API.  Every
+`bb_search`, `bb_wipe`, `bb_last_start_failure`, …) for the consumers that
+cannot use the Rust API.  The header of that ABI is
+`core/crates/blackbox-core/include/blackbox.h`: it declares every function
+with its contract, and the pipeline checks that the header and the crate
+that exports the functions agree, so that a consumer never reads a header
+that lies about the library.
+Every answer of the ABI is a JSON document that says whether the call
+worked, so a caller never has to guess whether an empty answer is an empty
+result or a failure.  A start that the core refuses answers with `-1`, and
+the reason of the refusal is asked for with `bb_last_start_failure`: a
+configuration that the core cannot honour has to be named, otherwise the
+user does not know what to change.  A caller that starts engines from
+several threads uses `bb_engine_start_reasoned` instead: the reason travels
+with the refusal, so the caller gets the reason of its own refusal and not
+the reason of a refusal that happened in between.  Every
 function that reads a buffer of the caller or writes through a pointer of the
 caller is `unsafe` and documents the contract that the caller has to uphold —
 a pointer that is not valid is undefined behaviour, and the type system says
 so.  The Android client does not use that ABI: the JNI bridge of
 `blackbox-ffi` calls the Rust API directly and only converts the answer into
-a JSON string.
+a JSON string.  The bridge offers the same two ways of learning the reason
+of a refusal: `nativeStart` answers with the handle alone, and
+`nativeStartReasoned` carries the reason of the refusal with the refusal.
+
+### The boundary between the core and the application
+
+Two boundaries carry the risk of the whole project, and both are guarded.
+
+**A panic must not reach the boundary.**  A panic that unwinds out of a
+function of a foreign function interface aborts the whole process of the
+application: one poisoned lock or one failed assertion would kill the client
+without a reason and without a chance to save the state of the user.  Every
+entry point of the C ABI and of the JNI bridge therefore runs its body inside
+`blackbox_core::guard`, which turns a panic into an ordinary error answer.
+The workers of the engine (the polling of the overlay and the transfer
+worker) survive a panic as well: they carry on with the next round and the
+reason is shown to the user.
+
+**A failure must not be swallowed.**  Every native call of the Android
+client goes through `NativeBridge`, which turns the two ways a call can fail
+— the native library is missing, the call itself failed — into a message on
+the screen.  The answer of the core says whether a command worked; a command
+that was refused (a pause of an unknown transfer, a cancellation that could
+not remove the blinded data) reaches the user instead of disappearing.
+
+### The blinded store outlives the engine
+
+The store of the engine lives on the disk and is not bound to the life of the
+engine.  A restart of the client, a change of the privacy level or a crash
+leave files behind that the engine does not know any more — and such a file
+cannot be removed with the cancellation of a transfer, because the key that
+addresses it is derived from the secret of the content.  The way out is the
+wipe: `Engine::wipe_store` removes every file of the store and forgets the
+transfers.  It is reachable from the settings of the Android client, from
+the settings of the browser QA console and from the command line
+(`blackbox-node wipe [directory]`).  The command erases, it does not create: a
+path that was typed wrong leaves no directory behind.
+
+### The index shard of the command line is bounded
+
+`blackbox-node index` serves the split PIR of the demo over TCP.  Every
+connection costs a thread, so the number of the connections that are served
+at the same time is bounded: a client that opens thousands of them is
+refused instead of exhausting the process.  The length of a request comes
+from the network and is bounded as well, the body is read in pieces instead
+of being reserved, and the answer of a shard names the operation it belongs
+to — an answer of another operation is refused by the client instead of
+being read as the answer of the query.
+
+The shard answers five operations: the number of the slots (`0x01`), a
+blind query (`0x02`), the public keyword directory (`0x03`), the slot of a
+keyword hash for the single operator fallback (`0x04`) and the commitment
+of the slot vector (`0x05`).  The commitment is a digest of the slots in
+the order of the vector: it reveals nothing about the slots, and it lets
+the client see that the shards hold the same index before it asks for
+anything.
+
+The two shards of a split PIR query are drawn at random for every query,
+so that the operator cannot correlate the queries by the shard that was
+chosen.  The draw is a reduction of a 64 bit number of the generator, and
+a reduction is only fair when the number of the draws that are used is a
+multiple of the bound: the remainder of the division would land on the
+first values of the range every time and give them a slightly larger
+probability.  The draws of the tail of the generator are therefore thrown
+away and the generator is asked again.  The bias of a reduction of a 64 bit
+number is tiny, but it costs nothing to remove it.
+
+### The forensic audit is not repeated for the same bytes
+
+The forensic audit reads **every** file of the store, hashes it and searches
+it for the plaintext of the known contents.  The client reads the
+diagnostics of the engine every second, so the audit used to read the whole
+store every second — the battery of the phone paid for a check whose answer
+could not have changed.
+
+The store carries a version that is raised by every write, and the engine
+keeps the report of the last audit together with the state it describes:
+the version of the store, the hashes and the names it looked for.  The
+audit is computed again as soon as one of them changes — a chunk that was
+stored, a content whose descriptor was resolved, a transfer that was
+cancelled or a wipe — and not before.  The report therefore always
+describes the bytes that the engine has written.
 
 ### The adversarial self test
 
@@ -463,6 +699,8 @@ The transport and the store have their own regressions, they are part of
 | `wire::tests::a_batch_that_announces_too_many_chunks_is_refused` | a peer cannot make the receiver reserve the memory of a huge batch |
 | `wire::tests::a_batch_that_announces_too_many_bytes_is_refused` | the size of a batch is bounded on the receiving side as well |
 | `wire::tests::a_descriptor_with_an_unknown_flag_is_refused` | an unknown flag of the compact format is refused |
+| `wire::tests::a_message_that_announces_the_largest_length_is_refused` | a peer that announces `0xffffffff` bytes is refused: on a 32 bit target the length used to be added to the offset of the message, and the addition wrapped around |
+| `wire::tests::a_malformed_message_never_panics` | the bytes of a message are chosen by the peer that sends it, and none of them makes the decoder slice out of the message |
 | `node::tests::the_compact_format_is_negotiated` | a peer of the first protocol version still gets the JSON answer, a peer that announces the compact format gets the cheap one |
 | `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
 | `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
@@ -470,10 +708,53 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
 | `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
 | `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
+| `node::tests::a_packet_that_cannot_be_understood_is_counted` | a malformed packet is dropped without an answer, but it is counted: a packet that disappears without a trace is a failure nobody can see |
+| `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
+| `storage::tests::a_damaged_journal_is_refused` | the journal of a card that fails holds any length at all, and the reader refuses it with an ordinary error |
+| `storage::tests::a_damaged_journal_never_panics` | not one of the bytes of a damaged journal makes the reader slice out of the file |
 | `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
+| `engine::tests::a_client_without_entropy_gets_no_seed` | a client that cannot draw a random seed is told so instead of running with a seed that everybody knows |
+| `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
+| `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
+| `engine::tests::a_provider_that_answers_without_a_chunk_fails_the_transfer` | a provider that answers with nothing is as gone as one that does not answer at all: the transfer fails with a reason instead of spinning forever |
+| `engine::tests::an_answer_that_the_client_did_not_ask_for_is_not_progress` | a peer that answers with a message the client did not ask for does not make the transfer spin forever: the attempt is counted like every other attempt that brought no chunk |
+| `engine::tests::a_store_that_cannot_be_read_is_reported_as_an_error` | a store that cannot be read is not an empty store: the reason reaches the user instead of "zero bytes on the disk" |
+| `engine::tests::an_audit_that_failed_is_tried_again` | a forensic audit that failed is tried again: a failure that is over is not reported for the whole lifetime of the client |
+| `engine::tests::an_export_that_cannot_be_moved_leaves_no_cleartext_behind` | the export is the one place where cleartext reaches the disk: a file that cannot be moved into place leaves no cleartext behind |
+| `engine::tests::a_configuration_with_one_index_shard_is_refused` | a single operator sees the whole query: a configuration that asks for one shard is refused instead of being raised to two in silence |
+| `engine::tests::the_cache_of_the_search_results_is_bounded` | the cache holds the provider of every content that was found: a client that searches a million keywords does not fill the memory of the process with the answers |
+| `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
+| `crypto::tests::the_tail_of_the_generator_is_rejected` | a bounded draw throws the draws of the tail of the generator away instead of reducing them: a reduction would give the first values of the range a larger probability, and the shards of a split PIR query would not be drawn uniformly |
+| `torrent::tests::a_magnet_that_names_two_contents_is_refused` | a magnet link names one content: a link that names two of them is refused instead of pairing the secret of one content with the content id of the other |
+| `torrent::tests::a_magnet_with_a_broken_provider_field_is_refused` | the fields of a magnet that the client understands are read strictly: a provider that is dropped in silence leaves a magnet without a provider, and the transfer fails later with a reason that does not name the field that was broken |
+| `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
+| `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
+| `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the directories of the shards when it starts |
+| `discovery::tests::a_shard_that_holds_another_number_of_slots_is_refused` | the shards have to hold the same number of slots: the blind query carries one scalar per slot, and a shard that holds another number of slots would answer with a vector of another length |
+| `discovery::tests::a_shard_that_holds_another_copy_of_the_slots_is_refused` | the shards have to hold the same slots and not only the same directory: the commitment of the slot vector names a shard that drifted before the client asks for anything |
+| `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
+| `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind, and a second path is named instead of being ignored |
+| `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port, and an argument that is not understood is named as well |
+| `blackbox-node::tests::the_arguments_of_the_search_are_read` | the search takes the addresses of the shards and one keyword: an argument that is not understood is named instead of being taken for the keyword |
+| `blackbox-node::tests::the_directory_of_the_last_run_is_removed` | the store of the last run is removed before a demonstration or a measurement: a store that is left behind would mix the numbers of this run with the ones of the last one |
+| `blackbox-node::tests::the_commands_that_take_no_argument_say_so` | the commands that take no argument name the argument that was typed: a command that ignores it runs something that the caller did not ask for |
+| `blackbox-node::tests::the_catalogue_of_the_shard_answers_for_the_keywords_of_the_demo` | the shard of the demonstration indexes the title, the words of the title and the name of the file, like the catalogue of the engine: a shard that indexes the title alone does not answer for the keyword that the user typed |
+| `console.spec.js: a refused self test shows its reason` | the self test is the answer to the question whether the client defends itself: a refusal shows its reason instead of "did not run yet" |
+| `console.spec.js: a refused read of the diagnostics shows its reason` | the numbers of the privacy screen are the ones of the last read: a read that failed says so, otherwise the user reads stale numbers as the state of the engine now |
+| `console.spec.js: a refused read of the transfers shows its reason` | the list of the transfers is the one of the last read: a read that failed says so, otherwise the user reads a stale list as the list of the transfers now |
+| `ParsersTest` | the Android client reads the answers of the core the way the file already reads them: a reason that is not JSON, a refusal and a reason of a refused start are all failures that the user can read, and a start that carries its handle is read as such |
+| `console.spec.js: a refused search shows its reason` | the results that are on the screen are the ones of the last search: a search that failed says so, otherwise the user reads an empty list as the answer of the index |
+| `console.spec.js: a refused download names its reason next to the button` | the reason of a refused download belongs to the download and to nothing else: the search that answered is not the reason of the refusal, and the refusal does not empty the results |
+| `console.spec.js: a refused restart shows its reason` | a start that the core refuses names the reason: the console that ignored the refusal would keep the old engine and say nothing about it |
+| `console.spec.js: the engine that is replaced is released` | the engine of the console lives in the memory of the module of the browser: an engine that is replaced but not released stays there for the whole life of the tab |
+| `console.spec.js: a restart removes the results of the engine that was replaced` | the magnet links of the last search name the provider of the engine that answered it: a restart leaves the console with another engine, and the results of the old one have to leave the screen |
+| `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
+| `ScreenFailuresTest` | the reasons of the failures belong to the operation that produced them: a failed read of the transfers does not say on the screen of the search that the search did not answer |
+| `ffi::tests::a_start_that_is_refused_names_its_reason` | a start that the core refuses answers with `-1` and nothing else, but the reason of the refusal is asked for with `bb_last_start_failure`: the user has to know what to change |
+| `ffi::tests::a_refusal_carries_its_own_reason` | the reason of a refusal travels with the refusal: a caller that starts engines from several threads gets the reason of its own refusal and not the reason of a refusal that happened in between |
 
 ### The measurement of a transfer
 
@@ -490,9 +771,9 @@ protocol and not the machine:
   packets relayed   : 10
   packets on the wire: 21
   onion layers      : 21
-  bytes on the wire : 225400
+  bytes on the wire : 225436
   wire overhead     : 2.293 of the payload
-  wall clock        : 0.585 s
+  wall clock        : 0.499 s
 ```
 
 The overhead is above two because the answer of a batch travels twice: once
@@ -505,19 +786,25 @@ as much.
 The measurement is part of the pipeline, and the numbers are published as a
 notice of the run, so the traffic of a transfer can be read without the log
 of the runner.  The numbers of the run above are the numbers of the last
-green pipeline; the wall clock is the only one of them that depends on the
-machine.
+green pipeline.
+
+Two of the numbers of the list are **not** a property of the protocol alone.
+The wall clock depends on the machine: the simulator has a virtual clock, so
+the wall clock of the runner says more about the runner than about the
+protocol.  The traffic itself moves with the seed of the run, because the
+private route is drawn from it: the number of onion layers was 19 or 21 in
+the green pipelines of the last week, and the bytes on the wire with it.
+The last seven runs measured between 222480 and 225620 bytes, an overhead
+between 2.263 and 2.295 of the payload.  The overhead stays far below the
+bound of eight that the regression below checks, whatever the route is.
 
 The same counters are available to the program itself
 (`Engine::overlay_stats()`), and they are the numbers the regression
 `engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.
 
-The wall clock is the one number of the list that is **not** a property of
-the protocol: the simulator has a virtual clock, so the wall clock of the
-runner says more about the runner than about the protocol.  The delay of the
-mid latency shaping is not part of the measurement either — the measurement
-runs with the privacy level `standard`, so the frames are not padded and
-the sender does not wait.
+The delay of the mid latency shaping is not part of the measurement — the
+measurement runs with the privacy level `standard`, so the frames are not
+padded and the sender does not wait.
 
 ---
 
@@ -525,25 +812,48 @@ the sender does not wait.
 
 These are not footnotes, they are the most important part of this document.
 
-1. **Absolute anonymity, low overhead and low latency cannot all be
+1. **The standard mode of BitTorrent is not anonymous.**  It is the public
+   protocol: the tracker of a swarm sees the address of the client and the
+   identifier of the content, and the peers of the swarm see the address of
+   the client.  The content of a public swarm is public to everybody who
+   knows its identifier.  The distributed hash table is not anonymous
+   either: every node that the client asks sees both.  The private overlay
+   of the client is a different network and keeps the promises of the
+   privacy level that the user chose; the two are never mixed, and the
+   interface shows the warning of the standard mode next to every transfer
+   of it.
+2. **The standard mode is a prototype.**  It speaks the ordinary protocol
+   of BitTorrent — the info dictionary of the torrent, the peer messages,
+   the HTTP and UDP trackers, the metadata extension and the distributed
+   hash table — but it is not finished: a tracker that asks for TLS is not
+   asked with a plaintext that it cannot read, the client opens the
+   connections to the peers but does not yet accept the connections of the
+   peers that want to reach it, and the interoperability with the clients
+   of other projects has not been proved by a test against a real swarm.
+   The pieces of a standard torrent are **plain text on the disk**: the
+   peers have to be able to read them.
+3. **Absolute anonymity, low overhead and low latency cannot all be
    guaranteed at the same time.**  BlackBox trades bandwidth (fixed size
    frames, multi hop routes) and latency (jitter, relay chains) for a smaller
    amount of metadata leakage.  A configuration that is fast is also more
    observable.  The privacy level in the settings (`standard`, `balanced`,
    `paranoid`) makes that trade-off explicit, it does not remove it.
-2. **This is not production ready anonymity.**  The protocol has never been
+4. **This is not production ready anonymity.**  The protocol has never been
    reviewed by an independent cryptographer, the implementation has only been
    tested against its own adversary model, and side channels (timing, memory
    access patterns, the behaviour of the operating system) are not covered.
-3. **The discovery plane is a split PIR, not a single server PIR.**  Two
+5. **The discovery plane is a split PIR, not a single server PIR.**  Two
    independent operators are required.  If they collude, the keyword is
    exposed.  The single operator fallback hashes the keyword, which protects
-   the keyword but not the query pattern.
-4. **The network operator still sees the addresses of the first hop.**  A
+   the keyword but not the query pattern.  A configuration that asks for
+   fewer than two shards is refused with a reason: a single operator sees
+   the whole query, and a client that was raised to two shards in silence
+   would believe in a privacy it does not have.
+6. **The network operator still sees the addresses of the first hop.**  A
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
    local operator learns that *somebody* talked to *somebody*.
-5. **The receiver of a route is not hidden.**  The private route is sealed to
+7. **The receiver of a route is not hidden.**  The private route is sealed to
    the publisher and the directory, but the directory has to open it to hand
    it out to a sender, and the exit of the route *is* the receiver, with its
    address and its public key.  The slot of the index names the provider as
@@ -551,20 +861,22 @@ These are not footnotes, they are the most important part of this document.
    every sender knows whom it downloads from.  Hiding the receiver would
    need a rendezvous point instead of the exit of the route, that is not
    implemented.
-6. **The overlay in the demo and in the self test is simulated.**  The
+8. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-7. **The index operator learns the timing and the size of every query.**
+9. **The index operator learns the timing and the size of every query.**
    Blind queries hide the keyword, not the traffic pattern.
-8. **Content distribution is not implemented.**  There is no swarming, no
-   piece selection and no incentive mechanism.  A single seeder serves the
-   chunks.
-9. **The blinded store protects the metadata, not the running memory.**  A
+10. **The content distribution of the private overlay is not implemented.**
+   There is no swarming, no piece selection and no incentive mechanism
+   there; a single seeder serves the chunks.  The standard mode has a
+   swarm and a piece selection, but it has them in the public network and
+   without any anonymity.
+11. **The blinded store protects the metadata, not the running memory.**  A
    process dump of the running client contains the cleartext of the current
    transfer.
-10. **The directory can be spammed.**  A route is accepted from every
+12. **The directory can be spammed.**  A route is accepted from every
    publisher that can seal it, so an attacker may fill the registry with
    useless routes.  The registry is bounded (number of routes, number of
    routes per publisher, number of bytes), so the damage is bounded and the
@@ -572,7 +884,7 @@ These are not footnotes, they are the most important part of this document.
    many identities can still push legitimate routes out.  A directory that
    authenticates its publishers (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented.
-11. **A discoverable content is public to everybody who can reach the
+13. **A discoverable content is public to everybody who can reach the
    provider.**  A provider may hand out the secret of a content together
    with the descriptor, so that a client which found the content with a
    blind search is able to download it — that is the default of the demo
@@ -581,7 +893,7 @@ These are not footnotes, they are the most important part of this document.
    discoverable content as well.  A content whose provider keeps its
    secret (`discoverable: false`) is not exposed that way: only a holder
    of the magnet link may ask for its chunks.
-12. **The receiver of a request sends the first packet of the answer to a
+14. **The receiver of a request sends the first packet of the answer to a
     host of the choice of the sender.**  The reply path is part of the
     request, so the peer decides where the answer starts.  The receiver
     cannot verify that the peer really owns that host, so a request can be
@@ -589,7 +901,7 @@ These are not footnotes, they are the most important part of this document.
     number of hops is bounded (at most 16) and a path that is longer is
     dropped, so the work stays finite — but the first hop of the reply
     path is not checked against the routing table.
-13. **A relay can be used to send a packet to an arbitrary address.**  The
+15. **A relay can be used to send a packet to an arbitrary address.**  The
     next hop of a layer travels inside the header of the onion, and every
     node publishes its public key, so anybody can build a layer that makes
     a relay forward a packet to a host of the choice of the attacker.  The
@@ -598,12 +910,12 @@ These are not footnotes, they are the most important part of this document.
     know can be used to reach hosts that are not part of the network.  A
     relay that only forwards to the nodes of its own routing table would
     remove this, that is not implemented.
-14. **The blinded store has a format version now.**  The mask of a chunk is
+16. **The blinded store has a format version now.**  The mask of a chunk is
     derived from the secret of the content, so a store that was written by
     an older version of the client cannot be read any more: the content has
     to be downloaded again.  The hash of the descriptor keeps the mix-up
     from being silent.
-15. **The mid latency shaping is the ceiling of the throughput.**  The delay
+17. **The mid latency shaping is the ceiling of the throughput.**  The delay
     is applied per message, and a transfer now needs two messages per batch
     of chunks — but the rate (6 messages per second by default) still
     decides how long a transfer takes: a file of 4 GiB with chunks of
@@ -611,6 +923,38 @@ These are not footnotes, they are the most important part of this document.
     transfer needs about 8192 messages and therefore more than twenty
     minutes of shaping delay.  Raising `jitter_rate` trades the timing
     privacy of the transfer for its speed.
+18. **The forensic audit is a self-check, not a watchdog.**  The report is
+    computed again when the engine writes to the store or when the known
+    contents change, and not before: a file that a third party changed on
+    the disk behind the back of the engine is not seen by the report until
+    the next write.  An audit that *failed* is the exception: it is not
+    cached, so a store that becomes readable again is audited again.  The
+    audit proves that the engine does not write readable bytes, it does not
+    watch the disk against a tampering attacker.
+19. **The seed of a run comes from the entropy of the system, and there is
+    no fallback.**  The seed drives the blind queries of the discovery
+    plane and the choice of the reply paths, so a seed that is known lets
+    an operator link the queries of two runs to each other.  A client that
+    cannot draw a random seed refuses to start instead of running with a
+    fixed one: the deterministic configuration (`EngineConfig::default`)
+    keeps its fixed seed and is meant for the tests and for reproducible
+    demonstrations only.
+20. **The two shards have to hold the same slots.**  The client combines
+    the answers of the two shards, and the combination only describes the
+    wanted slot if both of them hold the same copy of the index.  The
+    client therefore compares the keyword directories of the shards when
+    it starts and refuses to run when they differ, it compares the number
+    of slots of the shards, because the blind query carries one scalar per
+    slot, and it compares the commitment of the slot vector, a digest of
+    the slots in the order of the vector.  The commitment reveals nothing
+    about the slots and it names a shard that drifted before the client
+    asks for anything.  What it does not prove is that the shards are
+    honest: two shards that collude can agree on a commitment and lie in
+    their answers, and the client finds that out when the descriptor of
+    the provider does not match the content id — the transfer is refused
+    with that reason.  The catalogue of the demo replicates the index
+    exactly; a real deployment has to hand the index to the shards without
+    letting them drift apart, and that is not implemented.
 
 ---
 
@@ -629,6 +973,10 @@ These are not footnotes, they are the most important part of this document.
 | No traffic analysis by packet size | fixed size frames + a compact wire format | the number of packets still leaks the number of chunks |
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
 | A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
+
+The table above is about the **private mode**.  The standard mode has none
+of these properties: it is the public protocol of BitTorrent, and the
+only promise it makes is the promise of the protocol itself.
 
 ---
 

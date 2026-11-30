@@ -21,6 +21,7 @@ import org.blackbox.app.ui.BlackBoxViewModel
 @Composable
 fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, status: String) {
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val failure by viewModel.diagnosticsFailure.collectAsStateWithLifecycle()
     val value = diagnostics
 
     Column(
@@ -41,6 +42,12 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             LabelValue("Padded frame size", if ((value?.frameSize ?: 0) > 0) "${value?.frameSize} B" else "off")
             LabelValue("Mid latency shaping", if (value?.midLatency == true) "active" else "off")
             LabelValue("Routing table", "${value?.routingTable ?: 0} nodes")
+            // The numbers above are the ones of the last read: a read that
+            // failed says so, otherwise the user reads stale numbers as
+            // the state of the engine now.
+            if (failure != null) {
+                LabelValue("Read error", failure!!)
+            }
         }
 
         SectionCard(
@@ -56,6 +63,10 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             LabelValue("Packets sent", "${value?.packetsSent ?: 0}")
             LabelValue("Packets relayed", "${value?.packetsRelayed ?: 0}")
             LabelValue("Packets delivered", "${value?.packetsDelivered ?: 0}")
+            // A packet that could not be understood is dropped without an
+            // answer, but it is counted: a packet that disappears without
+            // a trace is a failure nobody can see.
+            LabelValue("Packets dropped", "${value?.packetsDropped ?: 0}")
         }
 
         SectionCard(
@@ -65,13 +76,30 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             LabelValue("Blinded blocks", "${value?.storeBlocks ?: 0}")
             LabelValue("Shared mask blocks", "${value?.storePoolBlocks ?: 0}")
             LabelValue("Bytes on disk", formatBytes(value?.storeBytes ?: 0))
+            // A store that cannot be read is not an empty store: the
+            // reason is shown, so that the numbers above are not read as
+            // "there is nothing on the disk".
+            val storeError = value?.storeError
+            if (storeError != null) {
+                LabelValue("Read error", storeError)
+            }
         }
 
         SectionCard(
             title = "Forensic audit",
             subtitle = value?.audit?.summary ?: "The audit has not run yet."
         ) {
-            LabelValue("Result", if (value?.audit?.clean == true) "clean" else "not clean")
+            // The audit of a store that was not looked at yet is unknown,
+            // not a failure: a result that was never computed must not be
+            // shown as a leak.
+            LabelValue(
+                "Result",
+                when {
+                    value?.audit == null -> "not run yet"
+                    value?.audit?.clean == true -> "clean"
+                    else -> "not clean"
+                }
+            )
             LabelValue("Files scanned", "${value?.audit?.filesScanned ?: 0}")
             LabelValue("Plaintext leaks", "${value?.audit?.plaintextLeaks ?: 0}")
             LabelValue("Readable names", "${value?.audit?.nameLeaks ?: 0}")

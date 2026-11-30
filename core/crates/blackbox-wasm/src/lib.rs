@@ -52,11 +52,18 @@ impl BlackBoxEngine {
     }
 
     /// The default configuration of the engine as a JSON document.
+    ///
+    /// The document is the configuration itself.  If the browser cannot
+    /// give the console a random seed, the document is an error document
+    /// instead: the console must not run with a seed that everybody knows.
     #[wasm_bindgen(js_name = defaultConfig)]
     pub fn default_config() -> String {
         // The seed of the console is random: it drives the blind queries and
         // the reply paths, a fixed seed would let an operator link them.
-        let mut config = EngineConfig::randomised();
+        let mut config = match EngineConfig::randomised() {
+            Ok(config) => config,
+            Err(error) => return error_json(&error),
+        };
         config.background_threads = false;
         serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string())
     }
@@ -104,6 +111,15 @@ impl BlackBoxEngine {
         ok_json(&self.engine.diagnostics())
     }
 
+    /// Stop the engine.
+    ///
+    /// The browser has no threads and the caller pumps the engine, but an
+    /// engine that is replaced has to be stopped before it is released:
+    /// the workers that it may have started have to end.
+    pub fn shutdown(&self) {
+        self.engine.shutdown();
+    }
+
     /// Pause a transfer.
     pub fn pause(&self, id: &str) -> String {
         match self.engine.pause(id) {
@@ -124,6 +140,14 @@ impl BlackBoxEngine {
     pub fn cancel(&self, id: &str) -> String {
         match self.engine.cancel(id) {
             Ok(status) => ok_json(&status),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// Remove every blinded file of the engine and forget its transfers.
+    pub fn wipe(&self) -> String {
+        match self.engine.wipe_store() {
+            Ok(forgotten) => ok_json(&serde_json::json!({ "forgotten": forgotten })),
             Err(error) => error_json(&error),
         }
     }

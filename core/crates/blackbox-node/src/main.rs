@@ -6,6 +6,8 @@
 //! blackbox-node selftest             run the eight adversarial QA scenarios
 //! blackbox-node search <query>       query a split PIR index (two shards)
 //! blackbox-node index --port 9000    run an index shard
+//! blackbox-node wipe [directory]     remove the blinded store of a directory
+//! blackbox-node panic-probe          prove that the build unwinds a panic
 //! blackbox-node info                 print version information
 //! ```
 
@@ -17,31 +19,35 @@ use blackbox_core::discovery::{
     DiscoveryClient, DiscoveryMode, IndexSlot, PirBackend, ShardDb,
 };
 use blackbox_core::engine::{Engine, EngineConfig, PrivacyLevel};
+use blackbox_core::storage::BlindedStore;
 use blackbox_core::sim;
 
 /// Largest request that an index shard accepts.
 const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
 
+/// Number of the connections that an index shard serves at the same time.
+///
+/// The shard reads one request per connection and answers it, so the
+/// number of the threads is the number of the connections that are open.
+/// A client that opens a thousand connections must not be able to exhaust
+/// the threads of the process, so the number is bounded and a connection
+/// beyond the bound is closed without an answer.
+const MAX_SHARD_CONNECTIONS: usize = 64;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
     let result = match command.as_str() {
-        "demo" => demo(),
-        "bench" => bench(),
-        "selftest" => selftest(),
+        "demo" => demo(&args[1..]),
+        "bench" => bench(&args[1..]),
+        "selftest" => selftest(&args[1..]),
         "search" => search(&args[1..]),
         "index" => index_server(&args[1..]),
-        "info" => {
-            println!("blackbox-node {}", blackbox_core::VERSION);
-            println!("layers:");
-            println!("  1. zero knowledge discovery plane (split PIR over two shards)");
-            println!("  2. embedded private transport plane (safety + private routes)");
-            println!("  3. plausible deniability storage plane (XOR blinding)");
-            println!("  4. adaptive mid latency mode (frame padding + jitter)");
-            Ok(())
-        }
+        "wipe" => wipe(&args[1..]),
+        "panic-probe" => panic_probe(&args[1..]),
+        "info" => info(&args[1..]),
         other => Err(format!(
-            "unknown command '{other}' (try demo, bench, selftest, search, index, info)"
+            "unknown command '{other}' (try demo, bench, selftest, search, index, wipe, panic-probe, info)"
         )),
     };
     if let Err(error) = result {
@@ -50,17 +56,135 @@ fn main() {
     }
 }
 
+/// Print the version of the core and the layers it is made of.
+fn info(args: &[String]) -> Result<(), String> {
+    refuse_arguments("info", args)?;
+    println!("blackbox-node {}", blackbox_core::VERSION);
+    println!("layers:");
+    println!("  1. zero knowledge discovery plane (split PIR over two shards)");
+    println!("  2. embedded private transport plane (safety + private routes)");
+    println!("  3. plausible deniability storage plane (XOR blinding)");
+    println!("  4. adaptive mid latency mode (frame padding + jitter)");
+    Ok(())
+}
+
+/// Refuse the arguments that a command does not understand.
+///
+/// A command that ignores an argument that was typed runs something that
+/// the caller did not ask for, and the caller has no way of knowing that
+/// the argument was dropped.
+fn refuse_arguments(command: &str, args: &[String]) -> Result<(), String> {
+    match args.first() {
+        None => Ok(()),
+        Some(argument) => Err(format!(
+            "the {command} takes no argument, not '{argument}'"
+        )),
+    }
+}
+
+/// Prove that the build unwinds a panic.
+///
+/// The core is called through a foreign function interface: a panic that
+/// unwinds out of a function of such an interface aborts the process of the
+/// caller.  The boundary of the core catches the panics and turns them
+/// into an ordinary error, and that only works when the build unwinds.
+///
+/// The command proves it for the build it belongs to.  A build that aborts
+/// ends the process here, with the message of the panic instead of the
+/// line that says that the panic was caught.
+fn panic_probe(args: &[String]) -> Result<(), String> {
+    refuse_arguments("panic-probe", args)?;
+    let outcome = blackbox_core::guard::guard(|| -> blackbox_core::Result<()> {
+        panic!("the probe panics on purpose");
+    });
+    match outcome {
+        Err(error) => {
+            println!("the build unwinds, the panic was caught: {error}");
+            Ok(())
+        }
+        Ok(()) => Err("the panic was not caught, the build does not unwind".into()),
+    }
+}
+
+/// Remove the blinded store of a directory.
+///
+/// The store of the engine outlives the engine: a restart of the client
+/// leaves files behind that the engine does not know any more, and such a
+/// file cannot be removed with the cancellation of a transfer.  The
+/// command removes them.
+fn wipe(args: &[String]) -> Result<(), String> {
+    // The command erases one directory.  A second one is named instead of
+    // being ignored: a caller who wrote two paths would erase the first
+    // one and believe that both of them are gone.
+    if args.len() > 1 {
+        return Err(format!(
+            "the wipe takes one directory, not '{}'",
+            args[1]
+        ));
+    }
+    let directory = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "blackbox-data".to_string());
+    let root = std::path::Path::new(&directory).join("store");
+    // The command erases, it does not create: a store that is not there is
+    // reported as empty, and nothing is written to the disk.  A path that
+    // was typed wrong must not leave a directory behind.
+    if !root.exists() {
+        println!("the store of {} was empty", root.display());
+        return Ok(());
+    }
+    let store = BlindedStore::open(&root).map_err(|error| error.to_string())?;
+    let stats = store.stats().map_err(|error| error.to_string())?;
+    let files = stats.blocks + stats.pool_blocks + stats.descriptors + stats.journals;
+    store.wipe().map_err(|error| error.to_string())?;
+    if files == 0 {
+        println!("the store of {} was empty", root.display());
+    } else {
+        println!(
+            "removed {} byte(s) and {} file(s) from {}",
+            stats.total_bytes,
+            files,
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Remove the directory of a previous run.
+///
+/// The removal is reported when it fails: a store that is left behind
+/// mixes the numbers of this run with the ones of the last one, and the
+/// user would read them as the numbers of this run.
+fn remove_previous_run(directory: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => Ok(()),
+        // The directory is not there: there is nothing to remove and
+        // nothing to report.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "the directory of the last run could not be removed ({}): {error}",
+            directory.display()
+        )),
+    }
+}
+
 /// Run the loopback demonstration: search, download, audit.
-fn demo() -> Result<(), String> {
+fn demo(args: &[String]) -> Result<(), String> {
+    refuse_arguments("demo", args)?;
     let data_dir = std::env::temp_dir().join("blackbox-demo");
-    let _ = std::fs::remove_dir_all(&data_dir);
+    // The store of the last run is removed: a store that is left behind
+    // would mix the numbers of this run with the ones of the last one.
+    remove_previous_run(&data_dir)?;
     let config = EngineConfig {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Balanced,
         background_threads: true,
         // A random seed: the blind queries and the reply paths must not be
-        // reproducible for an outsider.
-        ..EngineConfig::randomised()
+        // reproducible for an outsider.  A system that cannot give one
+        // stops the demonstration instead of running with a seed that
+        // everybody knows.
+        ..EngineConfig::randomised().map_err(|error| error.to_string())?
     };
     let engine = Engine::new(config).map_err(|error| error.to_string())?;
     println!("== blackbox demo ==");
@@ -131,18 +255,26 @@ fn demo() -> Result<(), String> {
 /// Measure the throughput of a transfer.
 ///
 /// The measurement runs inside the simulator of the engine: no socket is
-/// opened and the numbers are reproducible.  The privacy level is
-/// `standard`, so the numbers describe the protocol and not the traffic
-/// analysis defence: the frames are not padded and the sender does not
-/// wait.
-fn bench() -> Result<(), String> {
+/// opened, so the numbers describe the protocol and not the machine.  The
+/// privacy level is `standard`, so the numbers describe the protocol and
+/// not the traffic analysis defence: the frames are not padded and the
+/// sender does not wait.
+///
+/// The traffic moves a little from run to run: the seed of the run draws
+/// the private route, and a route with more hops costs more onion layers
+/// and more bytes on the wire.  The overhead stays far below the bound of
+/// eight that the regression of the engine checks.
+fn bench(args: &[String]) -> Result<(), String> {
+    refuse_arguments("bench", args)?;
     let data_dir = std::env::temp_dir().join("blackbox-bench");
-    let _ = std::fs::remove_dir_all(&data_dir);
+    // The store of the last run is removed: a store that is left behind
+    // would mix the numbers of this run with the ones of the last one.
+    remove_previous_run(&data_dir)?;
     let config = EngineConfig {
         data_dir: data_dir.to_string_lossy().to_string(),
         privacy: PrivacyLevel::Standard,
         background_threads: true,
-        ..EngineConfig::randomised()
+        ..EngineConfig::randomised().map_err(|error| error.to_string())?
     };
     let engine = Engine::new(config).map_err(|error| error.to_string())?;
     let hits = engine
@@ -214,7 +346,8 @@ fn bench() -> Result<(), String> {
 }
 
 /// Run the adversarial QA scenarios.
-fn selftest() -> Result<(), String> {
+fn selftest(args: &[String]) -> Result<(), String> {
+    refuse_arguments("selftest", args)?;
     let report = sim::run_self_test();
     println!("== adversarial self test ==");
     for scenario in &report.scenarios {
@@ -240,8 +373,12 @@ fn selftest() -> Result<(), String> {
     }
 }
 
-/// Query a split PIR index.
-fn search(args: &[String]) -> Result<(), String> {
+/// Read the arguments of the search command.
+///
+/// The split PIR needs the addresses of at least two shards and the keyword
+/// to look for.  An argument that is not understood is a mistake of the
+/// caller, and it is named instead of being ignored.
+fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
     let mut shards: Vec<String> = Vec::new();
     let mut query = None;
     let mut index = 0;
@@ -249,9 +386,32 @@ fn search(args: &[String]) -> Result<(), String> {
         match args[index].as_str() {
             "--shard" => {
                 index += 1;
-                shards.push(args.get(index).cloned().unwrap_or_default());
+                // A shard without an address is a mistake of the caller: it
+                // is named instead of being turned into an empty address
+                // that fails later with a cryptic reason.
+                let address = args.get(index).ok_or_else(|| {
+                    "--shard needs the address of a shard (host:port)".to_string()
+                })?;
+                if address.trim().is_empty() {
+                    return Err("--shard needs the address of a shard (host:port)".to_string());
+                }
+                shards.push(address.clone());
             }
-            other => query = Some(other.to_string()),
+            // An argument that is not understood is a mistake of the caller:
+            // it is named instead of being taken for the keyword.
+            other if other.starts_with("--") => {
+                return Err(format!(
+                    "unknown argument '{other}' (the search takes --shard host:port and a keyword)"
+                ));
+            }
+            other => {
+                // Only one keyword is searched for: a second one would
+                // replace the first in silence.
+                if query.is_some() {
+                    return Err("only one keyword can be searched for".into());
+                }
+                query = Some(other.to_string());
+            }
         }
         index += 1;
     }
@@ -259,6 +419,12 @@ fn search(args: &[String]) -> Result<(), String> {
         return Err("the split PIR needs at least two shards (--shard host:port)".into());
     }
     let query = query.ok_or_else(|| "a search query is required".to_string())?;
+    Ok((shards, query))
+}
+
+/// Query a split PIR index.
+fn search(args: &[String]) -> Result<(), String> {
+    let (shards, query) = parse_search_args(args)?;
     let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
         .iter()
         .map(|address| {
@@ -268,9 +434,11 @@ fn search(args: &[String]) -> Result<(), String> {
         .collect();
     // The seed of the blind queries must not be predictable: a fixed seed
     // would let an operator recognise a query and link it to the ones
-    // before it.
+    // before it.  A system that cannot draw one is told so instead of
+    // searching with a seed that everybody knows.
     let mut seed = [0u8; 32];
-    let _ = blackbox_core::crypto::fill_random(&mut seed);
+    blackbox_core::crypto::fill_random(&mut seed)
+        .map_err(|error| format!("the search needs a random seed: {error}"))?;
     let client = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, seed)
         .map_err(|error| error.to_string())?;
     match client.resolve_keyword(&query) {
@@ -284,34 +452,74 @@ fn search(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Run an index shard that speaks the shard protocol over TCP.
-fn index_server(args: &[String]) -> Result<(), String> {
+/// Read the arguments of the index command.
+///
+/// The shard listens on a port of the loopback interface.  A port that is
+/// not a number is a mistake of the caller, and it is named instead of
+/// being turned into the default port.
+fn parse_index_args(args: &[String]) -> Result<u16, String> {
     let mut port = 9000u16;
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--port" {
             index += 1;
-            port = args
+            let value = args
                 .get(index)
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| "invalid port".to_string())?;
+                .ok_or_else(|| "--port needs a port number".to_string())?;
+            port = value
+                .parse()
+                .map_err(|_| format!("--port needs a port number, not '{value}'"))?;
+        } else {
+            // An argument that is not understood is a mistake of the caller:
+            // it is named instead of being ignored.  A caller who typed
+            // `--prot 9100` would otherwise get the default port and think
+            // that the shard listens on the port it asked for.
+            return Err(format!(
+                "unknown argument '{}' (the index shard takes --port <number>)",
+                args[index]
+            ));
         }
         index += 1;
     }
+    Ok(port)
+}
+
+/// Run an index shard that speaks the shard protocol over TCP.
+fn index_server(args: &[String]) -> Result<(), String> {
+    let port = parse_index_args(args)?;
     let db = demo_shard_db();
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    // The port that is announced is the port that is really open: a client
+    // that asked for the port zero got a free one from the system, and
+    // the address of the shard is what it needs to know.
+    let address = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?;
     println!(
-        "index shard listening on 127.0.0.1:{port} with {} slots",
+        "index shard listening on {address} with {} slots",
         db.slot_count()
     );
+    // The number of the connections that are served at the same time is
+    // bounded: every connection costs a thread, and a client that opens
+    // thousands of them must not be able to exhaust the process.
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
             Err(_) => continue,
         };
+        let served = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if served >= MAX_SHARD_CONNECTIONS {
+            // The bound is reached: the connection is closed without an
+            // answer.
+            connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
         let db = db.clone();
+        let connections = connections.clone();
         std::thread::spawn(move || {
             let _ = handle_shard_client(stream, db);
+            connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
     Ok(())
@@ -333,8 +541,10 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     if len > MAX_SHARD_REQUEST {
         return Ok(());
     }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    // The body is read in pieces instead of being reserved: a client that
+    // announces sixteen megabytes and sends nine bytes must not make the
+    // shard hold sixteen megabytes of memory.
+    let payload = blackbox_core::discovery::read_framed_body(&mut stream, len)?;
     let body = match opcode {
         0x01 => (db.slot_count() as u32).to_le_bytes().to_vec(),
         0x02 => db.answer(&payload).unwrap_or_default(),
@@ -359,6 +569,9 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
                 Err(_) => Vec::new(),
             }
         }
+        // The commitment of the slot vector: it lets a client see that the
+        // shards hold the same index before it asks for anything.
+        0x05 => db.slot_digest().to_vec(),
         _ => Vec::new(),
     };
     let mut response = Vec::with_capacity(9 + body.len());
@@ -392,7 +605,24 @@ fn demo_shard_db() -> std::sync::Arc<ShardDb> {
             1024 * 1024 * (index as u64 + 1),
             0,
         ));
-        keywords.insert(title.to_lowercase(), index as u32);
+        // The catalogue of the shard is indexed the way the catalogue of
+        // the engine is indexed: the title, every word of the title and
+        // the name of the file.  A shard that indexes the title alone
+        // would not answer for the keyword that the user typed, and the
+        // example of the documentation would not work.
+        keywords.insert(
+            blackbox_core::discovery::normalise_keyword(title),
+            index as u32,
+        );
+        for token in title.split_whitespace() {
+            keywords
+                .entry(blackbox_core::discovery::normalise_keyword(token))
+                .or_insert(index as u32);
+        }
+        keywords.insert(
+            blackbox_core::discovery::normalise_keyword(file_name),
+            index as u32,
+        );
     }
     std::sync::Arc::new(ShardDb::build(slots, &keywords))
 }
@@ -403,4 +633,223 @@ fn hex_encode(data: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn the_catalogue_of_the_shard_answers_for_the_keywords_of_the_demo() {
+        // The shard of the demonstration indexes the title, the words of
+        // the title and the name of the file, like the catalogue of the
+        // engine does.  A shard that indexes the title alone does not
+        // answer for the keyword that the user typed, and the example of
+        // the documentation would not work.
+        let db = demo_shard_db();
+        let shard = blackbox_core::discovery::InProcessShard::new(db);
+        let keyword = blackbox_core::discovery::keyword_hash;
+        for word in [
+            "ubuntu",
+            "Ubuntu 24.04 LTS Desktop Image",
+            "ubuntu-24.04-desktop.iso",
+            "debian",
+            "blackbox",
+        ] {
+            assert!(
+                shard
+                    .slot_by_keyword_hash(&keyword(word))
+                    .is_ok(),
+                "the shard does not answer for '{word}'"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shards_and_the_query_are_read() {
+        let (shards, query) = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+        ]))
+        .expect("the arguments are read");
+        assert_eq!(shards, vec!["127.0.0.1:9000", "127.0.0.1:9001"]);
+        assert_eq!(query, "ubuntu");
+    }
+
+    #[test]
+    fn a_shard_without_an_address_is_refused() {
+        // The mistake is named instead of being turned into an empty
+        // address that fails later with a cryptic reason.
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard"]))
+            .expect_err("the shard has no address");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard", "  "]))
+            .expect_err("the address of the shard is empty");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn a_search_needs_two_shards_and_a_query() {
+        // The split PIR is only private with two independent operators, and
+        // a search without a keyword has nothing to look for.
+        let error = parse_search_args(&args(&["--shard", "a:1", "ubuntu"]))
+            .expect_err("one shard is not enough");
+        assert!(error.contains("two shards"), "unexpected error: {error}");
+        let error = parse_search_args(&args(&["--shard", "a:1", "--shard", "b:2"]))
+            .expect_err("the query is missing");
+        assert!(error.contains("query"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_wipe_of_a_store_that_is_not_there_creates_nothing() {
+        // The command erases, it does not create: a path that was typed
+        // wrong must not leave a directory behind.
+        let directory = std::env::temp_dir().join("blackbox-node-wipe-missing");
+        let _ = std::fs::remove_dir_all(&directory);
+        wipe(&[directory.to_string_lossy().to_string()]).expect("the wipe of an empty store works");
+        assert!(
+            !directory.exists(),
+            "the wipe must not create the store it erases"
+        );
+        // A second directory is named instead of being ignored: the caller
+        // would erase the first one and believe that both of them are
+        // gone.
+        let error = wipe(&[
+            directory.to_string_lossy().to_string(),
+            "/tmp/blackbox-node-wipe-second".to_string(),
+        ])
+        .expect_err("the wipe takes one directory");
+        assert!(error.contains("one directory"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_directory_of_the_last_run_is_removed() {
+        // The store of the last run is removed before a demonstration or a
+        // measurement: a store that is left behind would mix the numbers
+        // of this run with the ones of the last one.
+        let directory = std::env::temp_dir().join("blackbox-node-previous-run");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the directory is created");
+        std::fs::write(directory.join("leftover"), b"the store of the last run")
+            .expect("the file is written");
+        remove_previous_run(&directory).expect("the directory is removed");
+        assert!(
+            !directory.exists(),
+            "the store of the last run must not be there any more"
+        );
+        // A directory that is not there is not an error: there is nothing
+        // to remove and nothing to report.
+        remove_previous_run(&directory).expect("there is nothing to remove");
+    }
+
+    #[test]
+    fn the_port_of_the_index_shard_is_read() {
+        // The port that the shard listens on is the port that the caller
+        // asked for, and a port that is not a number is named instead of
+        // being turned into the default port.
+        assert_eq!(
+            parse_index_args(&args(&["--port", "9100"])).expect("the port is read"),
+            9100
+        );
+        assert_eq!(
+            parse_index_args(&args(&[])).expect("the default port is used"),
+            9000
+        );
+        let error = parse_index_args(&args(&["--port", "not-a-port"]))
+            .expect_err("the port is not a number");
+        assert!(error.contains("--port"), "unexpected error: {error}");
+        let error = parse_index_args(&args(&["--port"])).expect_err("the port is missing");
+        assert!(error.contains("--port"), "unexpected error: {error}");
+        // A port that does not fit into the port of a socket is refused as
+        // well, and not silently turned into the default port.
+        let error = parse_index_args(&args(&["--port", "70000"])).expect_err("the port is too big");
+        assert!(error.contains("--port"), "unexpected error: {error}");
+        // An argument that is not understood is named instead of being
+        // ignored: a caller who typed `--prot 9100` would otherwise get the
+        // default port and believe that the shard listens on the port it
+        // asked for.
+        let error = parse_index_args(&args(&["--prot", "9100"])).expect_err("the argument is not known");
+        assert!(error.contains("--prot"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_arguments_of_the_search_are_read() {
+        // The search takes the addresses of the shards and one keyword.
+        // An argument that is not understood is a mistake of the caller:
+        // it is named instead of being taken for the keyword.
+        let (shards, query) = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+        ]))
+        .expect("the arguments are read");
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0], "127.0.0.1:9000");
+        assert_eq!(query, "ubuntu");
+
+        // A shard without an address is named.
+        let error = parse_search_args(&args(&["--shard"]))
+            .expect_err("the address of the shard is missing");
+        assert!(error.contains("--shard"), "unexpected error: {error}");
+
+        // An unknown argument is named instead of being taken for the
+        // keyword: a keyword that the caller did not write would be
+        // searched for.
+        let error = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "--keyword",
+            "ubuntu",
+        ]))
+        .expect_err("the argument is not understood");
+        assert!(error.contains("--keyword"), "unexpected error: {error}");
+
+        // Two keywords are refused: the second one would replace the first
+        // in silence.
+        let error = parse_search_args(&args(&[
+            "--shard",
+            "127.0.0.1:9000",
+            "--shard",
+            "127.0.0.1:9001",
+            "ubuntu",
+            "debian",
+        ]))
+        .expect_err("only one keyword is searched for");
+        assert!(error.contains("keyword"), "unexpected error: {error}");
+
+        // The split PIR needs two shards.
+        let error =
+            parse_search_args(&args(&["--shard", "127.0.0.1:9000", "ubuntu"]))
+                .expect_err("one shard is not enough");
+        assert!(error.contains("shards"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_commands_that_take_no_argument_say_so() {
+        // A command that ignores an argument that was typed runs something
+        // that the caller did not ask for, and the caller has no way of
+        // knowing that the argument was dropped.  The argument is named
+        // instead.
+        for command in ["demo", "bench", "selftest", "panic-probe", "info"] {
+            let error = refuse_arguments(command, &args(&["--whatever"]))
+                .expect_err("the argument is not understood");
+            assert!(
+                error.contains("--whatever"),
+                "unexpected error of {command}: {error}"
+            );
+            // A command without an argument is fine.
+            assert!(refuse_arguments(command, &[]).is_ok());
+        }
+    }
 }

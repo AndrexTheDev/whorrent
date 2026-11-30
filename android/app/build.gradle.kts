@@ -81,4 +81,8 @@ dependencies {
     // The unit tests of the client run on the JVM: they cover the parts
     // that do not need the native core.
     testImplementation(libs.junit)
+    // The Android stub of `org.json` throws on every call.  The real
+    // implementation is put on the classpath of the tests, it is the same
+    // code that runs on the device.
+    testImplementation(libs.json)
 }

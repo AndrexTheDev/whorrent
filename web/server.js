@@ -23,11 +23,47 @@ const types = {
     '.svg': 'image/svg+xml',
 };
 
+// The files of the site.  Everything else is not served: the directory of
+// the console holds the dependencies of the test suite, the tests and the
+// reports of the runs, and a server that hands them out publishes the
+// working directory of the person who started it.
+const SITE_FILES = new Set([
+    'index.html',
+    'landing.html',
+    'landing.css',
+    'landing.js',
+    'main.js',
+    'styles.css',
+]);
+
+// The directories of the site: the brand of the project and the
+// WebAssembly bundle of the core.
+const SITE_DIRECTORIES = ['brand', 'pkg'];
+
+/**
+ * Whether a path inside the directory of the site is part of the site.
+ *
+ * @param {string} relative the path relative to the directory of the site.
+ * @returns {boolean} true when the file belongs to the site.
+ */
+function isPartOfTheSite(relative) {
+    const parts = relative.split(path.sep);
+    if (parts.length === 1) {
+        return SITE_FILES.has(parts[0]);
+    }
+    if (parts.length === 2) {
+        return SITE_DIRECTORIES.includes(parts[0]);
+    }
+    // A directory of the site holds files, not directories of its own.
+    return false;
+}
+
 /**
  * Resolve the path of a request inside the directory of the console.
  *
- * The result is `null` when the request must not be answered with a file:
- * a path that leaves the directory, or a path that cannot be decoded.
+ * The result says what the server has to answer: a file of the site, a
+ * refusal because the path leaves the directory, or a "not found" because
+ * the path stays inside the directory but is not part of the site.
  */
 function resolveFile(pathname) {
     let decoded;
@@ -35,11 +71,11 @@ function resolveFile(pathname) {
         decoded = decodeURIComponent(pathname);
     } catch (error) {
         // A malformed escape sequence must not take the server down.
-        return null;
+        return { status: 403 };
     }
     // A null byte would truncate the path inside the system calls.
     if (decoded.includes('\0')) {
-        return null;
+        return { status: 403 };
     }
     const file = path.resolve(root, `.${'/'}${decoded}`);
     // The file has to stay inside the directory of the console.  A prefix
@@ -48,9 +84,12 @@ function resolveFile(pathname) {
     // computed instead.
     const relative = path.relative(root, file);
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
-        return null;
+        return { status: 403 };
     }
-    return file;
+    if (!isPartOfTheSite(relative)) {
+        return { status: 404 };
+    }
+    return { status: 200, file };
 }
 
 const server = http.createServer((request, response) => {
@@ -62,19 +101,20 @@ const server = http.createServer((request, response) => {
         response.end('bad request');
         return;
     }
-    let file;
+    let resolved;
     if (url.pathname === '/' || url.pathname === '') {
         // The root of the server is the landing page of the project, the
         // QA console stays reachable under its own name.
-        file = path.join(root, 'landing.html');
+        resolved = { status: 200, file: path.join(root, 'landing.html') };
     } else {
-        file = resolveFile(url.pathname);
+        resolved = resolveFile(url.pathname);
     }
-    if (file === null) {
-        response.writeHead(403, { 'Content-Type': 'text/plain' });
-        response.end('forbidden');
+    if (resolved.status !== 200) {
+        response.writeHead(resolved.status, { 'Content-Type': 'text/plain' });
+        response.end(resolved.status === 403 ? 'forbidden' : 'not found');
         return;
     }
+    const file = resolved.file;
     fs.readFile(file, (error, data) => {
         if (error) {
             response.writeHead(404, { 'Content-Type': 'text/plain' });

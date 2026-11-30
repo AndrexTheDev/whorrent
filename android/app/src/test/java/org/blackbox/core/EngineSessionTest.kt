@@ -1,12 +1,17 @@
 package org.blackbox.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -85,6 +90,40 @@ class EngineSessionTest {
         assertNull(result)
         assertNull(session.running())
         assertEquals("the first run must be released", 1L, released.get().toLong())
+    }
+
+    @Test
+    fun the_engine_is_released_after_the_refresh_job_ended() {
+        // The refresh job polls the state of the engine.  A call that is
+        // still running when the engine is stopped would use the handle
+        // of an engine that is not there any more, so the session has to
+        // wait for the job before it releases the engine.
+        val scope = CoroutineScope(Dispatchers.Default)
+        val started = CountDownLatch(1)
+        val over = AtomicBoolean(false)
+        val job = scope.launch {
+            started.countDown()
+            try {
+                delay(30_000)
+            } finally {
+                over.set(true)
+            }
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+
+        var releasedTooEarly = false
+        val session = EngineSession { run ->
+            if (!run.refresh.isCompleted || !over.get()) {
+                releasedTooEarly = true
+            }
+        }
+        session.replace { EngineRun(1L, job) }
+        session.close()
+        job.cancel()
+        assertTrue(
+            "the engine must not be released before the refresh job is over",
+            !releasedTooEarly
+        )
     }
 
     @Test

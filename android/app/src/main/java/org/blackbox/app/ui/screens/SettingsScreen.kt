@@ -8,12 +8,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.blackbox.app.PrivacyLevel
+import org.blackbox.app.SettingsInput
 import org.blackbox.app.ui.LabelValue
 import org.blackbox.app.ui.SectionCard
 import org.blackbox.app.ui.BlackBoxViewModel
@@ -33,9 +36,17 @@ import org.blackbox.app.ui.BlackBoxViewModel
 fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val running by viewModel.running.collectAsStateWithLifecycle()
+    val failure by viewModel.startFailure.collectAsStateWithLifecycle()
+    // The reason of the last erasure of the store.  It belongs to the
+    // settings, where the button that starts it is.
+    val wipeError by viewModel.wipeFailure.collectAsStateWithLifecycle()
     var directory by remember(settings) { mutableStateOf(settings.dataDirectory) }
     var jitter by remember(settings) { mutableStateOf(settings.jitterRate.toString()) }
     var shards by remember(settings) { mutableStateOf(settings.indexShards.toString()) }
+    // The reason why the numbers of the screen could not be used.
+    var reading by remember { mutableStateOf<String?>(null) }
+    // The erase of the store cannot be undone, the user confirms it.
+    var confirmWipe by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -46,7 +57,9 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     ) {
         SectionCard(
             title = "Privacy level",
-            subtitle = "The level controls the number of hops, the frame padding and the latency shaping."
+            subtitle = "The level controls the number of hops, the frame padding and the latency shaping. " +
+                "A change restarts the engine: the running transfers are stopped and their " +
+                "blinded data stays on the disk until the store is erased."
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 PrivacyLevel.values().forEach { level ->
@@ -66,7 +79,11 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             }
         }
 
-        SectionCard(title = "Parameters") {
+        SectionCard(
+            title = "Parameters",
+            subtitle = "Every parameter is applied by a restart of the engine. " +
+                "The running transfers are stopped by it."
+        ) {
             OutlinedTextField(
                 value = directory,
                 onValueChange = { directory = it },
@@ -78,7 +95,7 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             )
             OutlinedTextField(
                 value = shards,
-                onValueChange = { shards = it },
+                onValueChange = { shards = it; reading = null },
                 label = { Text("Index shards (at least two)") },
                 singleLine = true,
                 modifier = Modifier
@@ -87,26 +104,67 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             )
             OutlinedTextField(
                 value = jitter,
-                onValueChange = { jitter = it },
+                onValueChange = { jitter = it; reading = null },
                 label = { Text("Messages per second (mid latency)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             Button(
                 onClick = {
-                    viewModel.restart(
-                        settings.copy(
-                            dataDirectory = directory,
-                            // The split PIR needs two shards, the core
-                            // refuses a number it cannot honour.
-                            indexShards = shards.toIntOrNull()?.coerceIn(2, 8) ?: 2,
-                            jitterRate = jitter.toDoubleOrNull() ?: 6.0
-                        )
-                    )
+                    // The numbers are read as they are written.  A value
+                    // that the core cannot honour is named, and the engine
+                    // is not restarted with a number that the user did not
+                    // ask for.
+                    when (val read = SettingsInput.read(shards, jitter)) {
+                        is SettingsInput.Reading.Valid -> {
+                            reading = null
+                            viewModel.restart(
+                                settings.copy(
+                                    dataDirectory = directory,
+                                    indexShards = read.shards,
+                                    jitterRate = read.jitterRate
+                                )
+                            )
+                        }
+                        is SettingsInput.Reading.Invalid -> reading = read.reason
+                    }
                 },
                 modifier = Modifier.padding(top = 8.dp)
             ) {
                 Text("Apply and restart")
+            }
+            // The reason of the reading, or the refusal of the core.
+            if (reading != null || failure != null) {
+                Text(
+                    text = reading ?: failure!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+        }
+
+        SectionCard(
+            title = "Local store",
+            subtitle = "The blinded store lives on the disk and outlives the engine. " +
+                "A restart leaves files behind that no cancellation can remove any more - " +
+                "the erase button removes them."
+        ) {
+            OutlinedButton(
+                onClick = { confirmWipe = true },
+                modifier = Modifier.padding(top = 4.dp)
+            ) {
+                Text("Erase the blinded store")
+            }
+            // An erasure that was refused says so here: the button that
+            // started it is on this screen.
+            if (wipeError != null) {
+                Text(
+                    text = wipeError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             }
         }
 
@@ -123,5 +181,35 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                 modifier = Modifier.padding(top = 8.dp)
             )
         }
+    }
+
+    // The confirmation of the erase: the blinded data of the local store
+    // cannot be brought back.
+    if (confirmWipe) {
+        AlertDialog(
+            onDismissRequest = { confirmWipe = false },
+            title = { Text("Erase the blinded store?") },
+            text = {
+                Text(
+                    "Every blinded file of the local store is removed and the transfers are " +
+                        "forgotten. The content has to be downloaded again."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmWipe = false
+                        viewModel.wipeStore()
+                    }
+                ) {
+                    Text("Erase")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmWipe = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

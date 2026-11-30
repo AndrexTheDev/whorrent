@@ -11,6 +11,28 @@ const state = {
     engine: null,
     config: null,
     privacy: 'balanced',
+    // The diagnostics of the last read.  They stay on the screen when a
+    // later read fails, and the reason of the failure is shown next to
+    // them: the numbers are the ones of the last read, not the ones of
+    // the engine now.
+    diagnostics: null,
+    // The transfers of the last read, for the same reason.
+    torrents: null,
+    // The results of the last search, for the same reason.
+    hits: null,
+    // The reason of the last search that did not answer.  It belongs to
+    // the search and to nothing else: a refused download does not
+    // replace it, and a download that is refused does not put a reason
+    // on the screen of the search.
+    searchReason: null,
+    // The reason of the last download that was refused, for the same
+    // reason.
+    addReason: null,
+    // The start of the engine is a function of the state, and not a call
+    // that is written where it is used: the test suite has to be able to
+    // make a start fail, because a refused start has to show its reason
+    // and the core does not refuse the settings of the console.
+    startEngine: (config) => BlackBoxEngine.start(JSON.stringify(config)),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -50,7 +72,9 @@ function parse(payload) {
     try {
         return JSON.parse(payload);
     } catch (error) {
-        return { ok: false, message: String(error) };
+        // Every refusal of the core carries a code, and a payload that is
+        // not a document at all is a refusal of the bridge itself.
+        return { ok: false, code: 'parse', message: String(error) };
     }
 }
 
@@ -60,11 +84,30 @@ function describeError(payload) {
 
 // ---------------------------------------------------------------- search ---
 
-function renderSearch(hits) {
+function renderSearch(hits, reason, addReason = null) {
     const box = $('search-results');
     box.replaceChildren();
+    if (reason) {
+        // The results that are on the screen are the ones of the last
+        // search: the reason of the failed search is shown next to them.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = reason;
+        box.appendChild(line);
+    }
+    if (addReason) {
+        // The reason of a refused download belongs to the download and to
+        // nothing else: it is named next to the button that started it,
+        // and a search that failed does not take its place.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = addReason;
+        box.appendChild(line);
+    }
     if (!hits || hits.length === 0) {
-        box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "blackbox".</p>';
+        if (!reason) {
+            box.innerHTML = '<p class="empty">No result. Try "ubuntu", "debian" or "blackbox".</p>';
+        }
         return;
     }
     for (const hit of hits) {
@@ -109,21 +152,40 @@ async function runSearch() {
     if (!query) return;
     const payload = parse(state.engine.search(query));
     if (!payload.ok) {
-        renderSearch([]);
+        // The search failed: the results that are on the screen are the
+        // ones of the last search, and the reason is shown next to them.
+        state.searchReason = describeError(payload);
+        renderSearch(state.hits, state.searchReason, state.addReason);
         setEngineState(describeError(payload), 'error');
         return;
     }
-    renderSearch(payload.value);
+    state.hits = payload.value;
+    window.__blackboxHits = payload.value;
+    // The search worked: an old reason must not stay on the screen.  The
+    // reason of a refused download belongs to the download and stays.
+    state.searchReason = null;
+    renderSearch(state.hits, null, state.addReason);
     setEngineState('ready', 'ok');
 }
 
 // ------------------------------------------------------------- transfers ---
 
-function renderTransfers(torrents) {
+function renderTransfers(torrents, reason) {
     const box = $('transfer-list');
     box.replaceChildren();
+    if (reason) {
+        // The list that is on the screen is the one of the last read: the
+        // reason of the failed read is shown, so that the user does not
+        // read it as the list of the transfers now.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = reason;
+        box.appendChild(line);
+    }
     if (!torrents || torrents.length === 0) {
-        box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
+        if (!reason) {
+            box.innerHTML = '<p class="empty">No transfer yet. Start one from the search screen.</p>';
+        }
         return;
     }
     for (const torrent of torrents) {
@@ -161,7 +223,17 @@ function renderTransfers(torrents) {
 
         const actions = document.createElement('div');
         actions.className = 'actions';
-        for (const [action, label] of [['pause', 'Pause'], ['resume', 'Resume'], ['cancel', 'Cancel']]) {
+        // A transfer that failed can be tried again, a paused one is
+        // resumed and a running one is paused.  The console offers the
+        // same choice as the Android client: a failed transfer waits for
+        // the user, it is not paused and it is not left running.
+        const choice =
+            torrent.state === 'failed'
+                ? ['resume', 'Retry']
+                : torrent.state === 'paused'
+                  ? ['resume', 'Resume']
+                  : ['pause', 'Pause'];
+        for (const [action, label] of [choice, ['cancel', 'Cancel']]) {
             const button = document.createElement('button');
             button.textContent = label;
             button.dataset.action = action;
@@ -176,23 +248,38 @@ function renderTransfers(torrents) {
 async function refreshTransfers() {
     const payload = parse(state.engine.listTorrents());
     if (payload.ok) {
-        renderTransfers(payload.value);
+        state.torrents = payload.value;
         window.__blackboxTorrents = payload.value;
+        renderTransfers(state.torrents, null);
+        return;
     }
+    // The read failed: the list that is on the screen is the one of the
+    // last read, and the reason is shown next to it.
+    renderTransfers(state.torrents, describeError(payload));
 }
 
 // --------------------------------------------------------------- privacy ---
 
-function renderPrivacy(diagnostics) {
-    if (!diagnostics) return;
-    facts('privacy-transport', [
+function renderPrivacy(diagnostics, reason) {
+    if (!diagnostics) {
+        // Nothing was ever read: only the reason is shown.
+        facts('privacy-transport', reason ? [['Read error', reason]] : []);
+        return;
+    }
+    const transport = [
         ['Engine status', 'running'],
         ['Privacy level', diagnostics.privacy],
         ['Hops per compiled route', diagnostics.hops],
         ['Padded frame size', diagnostics.frame_size > 0 ? `${diagnostics.frame_size} B` : 'off'],
         ['Mid latency shaping', diagnostics.mid_latency ? 'active' : 'off'],
         ['Routing table', `${diagnostics.routing_table} nodes`],
-    ]);
+    ];
+    // The numbers above are the ones of the last read: a read that failed
+    // says so, so that they are not read as the state of the engine now.
+    if (reason) {
+        transport.unshift(['Read error', reason]);
+    }
+    facts('privacy-transport', transport);
     facts('privacy-discovery', [
         ['Mode', diagnostics.discovery_mode],
         ['Index shards', diagnostics.index_shards],
@@ -202,13 +289,24 @@ function renderPrivacy(diagnostics) {
         ['Packets sent', diagnostics.packets_sent],
         ['Packets relayed', diagnostics.packets_relayed],
         ['Packets delivered', diagnostics.packets_delivered],
+        // A packet that could not be understood is dropped without an
+        // answer, but it is counted: a packet that disappears without a
+        // trace is a failure nobody can see.
+        ['Packets dropped', diagnostics.packets_dropped],
     ]);
     const store = diagnostics.store || {};
-    facts('privacy-storage', [
+    const storageFacts = [
         ['Blinded blocks', store.blocks],
         ['Shared mask blocks', store.pool_blocks],
         ['Bytes on disk', formatBytes(store.total_bytes)],
-    ]);
+    ];
+    // A store that cannot be read is not an empty store: the reason is
+    // shown, so that the numbers above are not read as "there is nothing
+    // on the disk".
+    if (diagnostics.store_error) {
+        storageFacts.push(['Read error', diagnostics.store_error]);
+    }
+    facts('privacy-storage', storageFacts);
     const audit = diagnostics.audit || {};
     facts('audit-store', [
         ['Result', audit.clean ? 'clean' : 'not clean'],
@@ -228,11 +326,16 @@ function renderPrivacy(diagnostics) {
 
 // ----------------------------------------------------------------- audit ---
 
-function renderAudit(report) {
+function renderAudit(report, reason) {
     const box = $('audit-results');
     box.replaceChildren();
     if (!report || !report.scenarios) {
-        box.innerHTML = '<p class="empty">The self test did not run yet.</p>';
+        // A self test that was refused has a reason, and the reason is
+        // shown instead of a silent "did not run yet".
+        const line = document.createElement('p');
+        line.className = reason ? 'empty error' : 'empty';
+        line.textContent = reason || 'The self test did not run yet.';
+        box.appendChild(line);
         return;
     }
     for (const scenario of report.scenarios) {
@@ -258,12 +361,93 @@ function renderAudit(report) {
 
 // -------------------------------------------------------------- settings ---
 
+// The configuration of the engine, with a seed that the browser drew for
+// this run.  The seed drives the blind queries and the reply paths: a
+// fixed seed would let an operator link the queries of two runs to each
+// other.  A browser that cannot give one stops the console instead of
+// running with a seed that everybody knows.
+function engineConfig() {
+    const config = JSON.parse(BlackBoxEngine.defaultConfig());
+    if (config.ok === false) {
+        throw new Error(config.message || 'the browser could not draw a random seed');
+    }
+    return config;
+}
+
+/**
+ * Release an engine that is not used any more.
+ *
+ * The engine of the console lives in the memory of the module of the
+ * browser.  An engine that is replaced but not released stays there for
+ * the whole life of the tab, and a console that is restarted a few times
+ * grows without a bound.
+ *
+ * @param {object} engine the engine that is not used any more.
+ */
+function releaseEngine(engine) {
+    if (!engine) return;
+    if (typeof engine.shutdown === 'function') engine.shutdown();
+    if (typeof engine.free === 'function') engine.free();
+}
+
 async function applySettings() {
     state.privacy = $('privacy-level').value;
-    const config = JSON.parse(BlackBoxEngine.defaultConfig());
-    config.privacy = state.privacy;
-    config.background_threads = false;
-    state.engine = BlackBoxEngine.start(JSON.stringify(config));
+    const notice = $('settings-notice');
+    let engine;
+    try {
+        const config = engineConfig();
+        config.privacy = state.privacy;
+        config.background_threads = false;
+        // The new engine is built first: a start that fails leaves the
+        // console with the engine that runs, and the reason of the failure
+        // is shown.
+        engine = state.startEngine(config);
+    } catch (error) {
+        // The core refused the configuration.  The reason is shown, and the
+        // engine that runs stays the one that ran before: the user has to
+        // know that the console still works and what to change.
+        const reason = String(error);
+        setEngineState(reason, 'error');
+        if (notice) {
+            notice.textContent = `The engine was not restarted: ${reason}`;
+        }
+        return;
+    }
+    const previous = state.engine;
+    state.engine = engine;
+    releaseEngine(previous);
+    // The engine that is replaced knows nothing about the transfers of its
+    // predecessor.  The screen must not show them any more and the user
+    // has to know that the transfers were stopped.
+    //
+    // The results of the last search belong to the engine that is
+    // replaced as well: the magnet links of the old engine name the
+    // provider of the old overlay, and a download that is started from
+    // them would ask a provider that is not there any more.  They are
+    // removed from the screen instead of being left behind as the answer
+    // of the engine that runs now.
+    //
+    // The transfers and the diagnostics of the old engine are removed as
+    // well: a read of the new engine that fails must not show the
+    // numbers of the old one as if they were the state now.
+    state.hits = null;
+    state.torrents = null;
+    state.diagnostics = null;
+    // The reasons belong to the engine that produced them: they must not
+    // stay on the screen of the new one.
+    state.searchReason = null;
+    state.addReason = null;
+    window.__blackboxHits = null;
+    window.__blackboxTorrents = null;
+    window.__blackboxDiagnostics = null;
+    renderSearch(null, null);
+    renderTransfers(null, null);
+    renderPrivacy(null, null);
+    if (notice) {
+        notice.textContent =
+            'The engine was restarted. The transfers were stopped and their blinded data ' +
+            'stays on the disk until the store is erased.';
+    }
     setEngineState('ready', 'ok');
     await refreshAll();
 }
@@ -271,14 +455,47 @@ async function applySettings() {
 async function refreshDiagnostics() {
     const payload = parse(state.engine.diagnostics());
     if (payload.ok) {
-        renderPrivacy(payload.value);
+        state.diagnostics = payload.value;
         window.__blackboxDiagnostics = payload.value;
+        renderPrivacy(state.diagnostics, null);
+        return;
     }
+    // The read failed: the numbers that are on the screen are the ones of
+    // the last read, and the reason is shown next to them.
+    renderPrivacy(state.diagnostics, describeError(payload));
 }
 
 async function refreshAll() {
     await refreshDiagnostics();
     await refreshTransfers();
+}
+
+// ------------------------------------------------------- transfer commands ---
+
+/**
+ * Run a command of a transfer.
+ *
+ * The engine answers every command with a document that says whether it
+ * worked.  A command that was refused has to reach the user, otherwise the
+ * console would show a state that the engine does not have.
+ *
+ * @returns {boolean} true when the command was carried out.
+ */
+function runTransferCommand(action, id) {
+    let payload;
+    if (action === 'pause') payload = parse(state.engine.pause(id));
+    if (action === 'resume') payload = parse(state.engine.resume(id));
+    // A cancellation that could not remove the blinded data keeps the
+    // torrent in the list, the reason is shown to the user.
+    if (action === 'cancel') payload = parse(state.engine.cancel(id));
+    if (!payload || !payload.ok) {
+        setEngineState(describeError(payload), 'error');
+        refreshTransfers();
+        return false;
+    }
+    setEngineState('ready', 'ok');
+    refreshTransfers();
+    return true;
 }
 
 // ------------------------------------------------------------------ boot ---
@@ -305,7 +522,15 @@ function connectActions() {
     });
 
     $('audit-button').addEventListener('click', () => {
-        renderAudit(parse(BlackBoxEngine.selfTest()).value);
+        const payload = parse(BlackBoxEngine.selfTest());
+        if (!payload.ok) {
+            // The self test is the answer to the question whether the
+            // client defends itself: a refusal that is shown as "did not
+            // run yet" hides the reason.
+            renderAudit(null, describeError(payload));
+            return;
+        }
+        renderAudit(payload.value);
     });
 
     $('apply-settings').addEventListener('click', () => {
@@ -320,25 +545,33 @@ function connectActions() {
         if (action === 'download') {
             const payload = parse(state.engine.addTorrent(target.dataset.magnet));
             if (!payload.ok) {
+                // The reason of a refused download is named next to the
+                // button that started it: the search that answered is not
+                // the reason of the refusal.
+                state.addReason = describeError(payload);
+                renderSearch(state.hits, state.searchReason, state.addReason);
                 setEngineState(describeError(payload), 'error');
                 return;
             }
+            // The download worked: an old reason must not stay on the
+            // screen.
+            state.addReason = null;
+            renderSearch(state.hits, state.searchReason, null);
             document.querySelector('.tab[data-tab="transfers"]').click();
             refreshTransfers();
         } else if (action === 'pause' || action === 'resume' || action === 'cancel') {
-            const id = target.dataset.torrent;
-            if (action === 'pause') state.engine.pause(id);
-            if (action === 'resume') state.engine.resume(id);
-            if (action === 'cancel') {
-                // A cancellation that could not remove the blinded data keeps
-                // the torrent in the list, the reason is shown to the user.
-                const payload = parse(state.engine.cancel(id));
-                if (!payload.ok) {
-                    setEngineState(describeError(payload), 'error');
-                    return;
-                }
+            runTransferCommand(action, target.dataset.torrent);
+        } else if (action === 'wipe') {
+            // The store of the engine outlives the engine: the erase button
+            // removes the files that a restart left behind.
+            const payload = parse(state.engine.wipe());
+            if (!payload.ok) {
+                setEngineState(describeError(payload), 'error');
+                return;
             }
-            refreshTransfers();
+            const forgotten = payload.value && payload.value.forgotten ? payload.value.forgotten : 0;
+            setEngineState(`the blinded store is empty, ${forgotten} transfer(s) forgotten`, 'ok');
+            refreshAll();
         }
     });
 }
@@ -346,10 +579,10 @@ function connectActions() {
 async function boot() {
     try {
         await init();
-        const config = JSON.parse(BlackBoxEngine.defaultConfig());
+        const config = engineConfig();
         config.background_threads = false;
         state.config = config;
-        state.engine = BlackBoxEngine.start(JSON.stringify(config));
+        state.engine = state.startEngine(config);
         $('core-version').textContent = `core ${BlackBoxEngine.version()}`;
         $('settings-about').textContent =
             'BlackBox - anonymous torrents does not implement the BitTorrent wire protocol. Content is ' +
@@ -362,6 +595,26 @@ async function boot() {
         // reason of a failure is written by a peer and has to reach the
         // page as text.
         window.__blackboxRenderTransfers = renderTransfers;
+        // The command of a transfer is exposed as well: a command that the
+        // engine refused has to reach the user.
+        window.__blackboxCommand = runTransferCommand;
+        // The rendering of the self test is exposed too: a self test that
+        // the core refused has to show its reason.
+        window.__blackboxRenderAudit = renderAudit;
+        // The rendering of the diagnostics is exposed as well: a read that
+        // the core refused has to show its reason.
+        window.__blackboxRenderPrivacy = renderPrivacy;
+        // The rendering of the search results is exposed as well: a search
+        // that the core refused has to show its reason.
+        window.__blackboxRenderSearch = renderSearch;
+        // The results of the last search are exposed for the test suite:
+        // a restart removes them, because they belong to the engine that
+        // was replaced.
+        window.__blackboxHits = state.hits;
+        // The state of the console is exposed for the test suite: the
+        // engine that is replaced has to be released, and the test has to
+        // be able to look at the engine that was replaced.
+        window.__blackboxState = state;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

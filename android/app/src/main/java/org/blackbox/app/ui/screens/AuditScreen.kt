@@ -34,6 +34,10 @@ import org.blackbox.app.ui.BlackBoxViewModel
 @Composable
 fun AuditScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     val report by viewModel.selfTest.collectAsStateWithLifecycle()
+    // The reason of the last self test.  It belongs to the audit and to
+    // nothing else: a refusal of the engine says so on the screen of the
+    // settings and not here.
+    val failure by viewModel.selfTestFailure.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -58,6 +62,16 @@ fun AuditScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                         "At least one invariant was violated."
                     },
                     style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+            // A self test that did not answer has to say so: a screen that
+            // shows nothing reads like a self test that was never run.
+            if (failure != null) {
+                Text(
+                    text = failure!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(top = 8.dp)
                 )
             }
