@@ -1322,7 +1322,7 @@ impl Session {
                         // The reason of the first failure is the one
                         // that the user is shown.
                         if failure.is_none() {
-                            failure = Some(reason);
+                            failure = Some(reason.to_string());
                         }
                     }
                 }
@@ -1376,11 +1376,11 @@ impl Session {
                 // TLS is not asked with a plaintext that it cannot read:
                 // the torrent carries the reason, so that the user
                 // knows why this tracker is quiet.
-                Err(format!(
+                Err(Error::Protocol(format!(
                     "the tracker {url} asks for TLS, which the client does not speak yet"
-                ))
+                )))
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(error),
         }
     }
 

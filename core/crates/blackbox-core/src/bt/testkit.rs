@@ -262,7 +262,7 @@ pub fn document_with_tiers(
     pieces: &[Vec<u8>],
     piece_length: u32,
 ) -> Vec<u8> {
-    let mut document = document_with(&tiers[0][0], pieces, piece_length);
+    let document = document_with(&tiers[0][0], pieces, piece_length);
     // The list of the tiers is written before the plan of the content:
     // the order of the keys of a dictionary does not matter.
     let mut list = Vec::new();
