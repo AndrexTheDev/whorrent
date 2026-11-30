@@ -1725,17 +1725,14 @@ mod tests {
             if let Some(swarm) = torrent.swarm.as_ref() {
                 for peer in swarm.peers() {
                     state.push_str(&format!(
-                        "\n  peer {} available={:?} choking={} peer_choking={} interested={} peer_interested={} outstanding={:?}",
+                        "\n  peer {} has={:?} choking={} choked_by_peer={} interested={}",
                         peer.address,
                         peer.available.to_bytes(),
                         peer.choking,
                         peer.peer_choking,
                         peer.interested,
-                        peer.peer_interested,
-                        peer.outstanding,
                     ));
                 }
-                state.push_str(&format!("\n  pending={:?}", swarm.pending_count()));
             }
         }
         assert_eq!(
