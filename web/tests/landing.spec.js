@@ -109,8 +109,13 @@ test.describe('the landing site', () => {
         // does not have.
         const network = await text('#network');
         expect(network).toContain('One network, and it is private');
+        // The three paths that give the address of the client to a
+        // stranger are named one by one, so that a visitor knows what
+        // the client does not do.
         expect(network).toContain('never asks a tracker of the public network');
-        expect(network).toContain('see your address');
+        expect(network).toContain('never joins the public distributed hash table');
+        expect(network).toContain('never connects to a peer of a public swarm');
+        expect(network).toContain('the address of a client to a stranger');
 
         // The limits are the most important part of the page, and they
         // carry the same truth.

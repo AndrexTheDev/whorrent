@@ -75,12 +75,13 @@ onto an identifier of the overlay and it is resolved **inside** the
 overlay, with the blind queries of the discovery plane; the operator of a
 public tracker never learns that the link was looked for.
 
-The regression that keeps it that way is part of the pipeline:
-`scripts/check-anonymity-claims.py` reads the sources of the product and
-fails when a path that talks to the public network reappears, and
-`scripts/check-anonymity-claims.py` also compares the texts of the
-product with the code, so that no surface can promise something that the
-client does not do.
+Two regressions keep it that way, and both of them run in the pipeline.
+`cargo test --workspace` reads the sources of the Rust workspace and fails
+when a path to the public network reappears in them, and
+`python3 scripts/check-anonymity-claims.py` does the same for the whole
+product — the core, the JNI bridge, the client and the site — and then
+compares the texts with the code, so that no surface can promise
+something that the client does not do.
 
 ---
 
@@ -551,7 +552,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | Pipeline step | What it proves |
 |---|---|
 | `cargo build --workspace --all-targets` | the whole workspace compiles |
-| `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) |
+| `cargo test --workspace` | the unit tests of every layer (PIR algebra, onion routing, framing, blinding, magnet parsing, JSON models) and the regression that the sources of the workspace carry no path to the public network |
 | `cargo build --workspace --release` | the profile that ships compiles, with its own settings |
 | `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
