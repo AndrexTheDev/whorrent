@@ -7,7 +7,7 @@
 //! The Kotlin counterpart is `org.blackbox.core.BlackBoxNative`.
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jlong, jstring};
+use jni::sys::{jbyteArray, jlong, jstring};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -276,6 +276,270 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeAddTorrent(
                 to_java_string(env, &payload.to_string())
             }
         }
+    })
+}
+
+/// Start the standard mode of the engine.
+///
+/// The standard mode speaks the **public** protocol of BitTorrent: the
+/// trackers and the peers of a swarm see the address of the client and
+/// the content of the swarm is public to everybody who knows its
+/// identifier.  The client shows the warning of the core next to the
+/// mode; the warning is asked for with `nativeStandardWarning`.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    config: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let config_json = match env.get_string(&config) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid configuration"),
+        };
+        let parsed: blackbox_core::engine_standard::StandardConfig =
+            match serde_json::from_str(&config_json) {
+                Ok(parsed) => parsed,
+                Err(_) => return failure(env, "invalid_argument", "invalid configuration"),
+            };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_start(parsed) {
+            Ok(info) => {
+                let payload = serde_json::json!({ "ok": true, "standard": info });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// Stop the standard mode of the engine.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardStop(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        let payload = serde_json::json!({ "ok": true, "stopped": engine.standard_stop() });
+        to_java_string(env, &payload.to_string())
+    })
+}
+
+/// Add a torrent of the standard mode by magnet link.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardAdd(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    magnet: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let magnet = match env.get_string(&magnet) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid magnet"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_add_magnet(&magnet) {
+            Ok(info_hash) => {
+                let payload = serde_json::json!({ "ok": true, "info_hash": info_hash });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// Add a torrent of the standard mode by its document.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardAddFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    document: jbyteArray,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let bytes = match env.convert_byte_array(&document) {
+            Ok(bytes) => bytes,
+            Err(_) => return failure(env, "invalid_argument", "invalid document"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_add_metainfo(&bytes) {
+            Ok(info_hash) => {
+                let payload = serde_json::json!({ "ok": true, "info_hash": info_hash });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// List the torrents of the standard mode.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardList(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        let payload = serde_json::json!({ "ok": true, "torrents": engine.standard_list() });
+        to_java_string(env, &payload.to_string())
+    })
+}
+
+/// Pause a torrent of the standard mode.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardPause(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    info_hash: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let info_hash = match env.get_string(&info_hash) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid identifier"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_pause(&info_hash) {
+            Ok(()) => {
+                let payload = serde_json::json!({ "ok": true });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// Resume a torrent of the standard mode.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardResume(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    info_hash: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let info_hash = match env.get_string(&info_hash) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid identifier"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_resume(&info_hash) {
+            Ok(()) => {
+                let payload = serde_json::json!({ "ok": true });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// Remove a torrent of the standard mode.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardRemove(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    info_hash: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let info_hash = match env.get_string(&info_hash) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid identifier"),
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.standard_remove(&info_hash) {
+            Ok(()) => {
+                let payload = serde_json::json!({ "ok": true });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// The warning of the standard mode.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardWarning(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let payload = serde_json::json!({
+            "ok": true,
+            "warning": blackbox_core::engine_standard::STANDARD_MODE_WARNING,
+        });
+        to_java_string(env, &payload.to_string())
     })
 }
 

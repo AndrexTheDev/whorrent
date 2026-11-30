@@ -101,6 +101,74 @@ uint8_t *bb_cancel(int64_t handle, const uint8_t *id, size_t len, size_t *out_le
  * The document carries the number of the forgotten transfers. */
 uint8_t *bb_wipe(int64_t handle, size_t *out_len);
 
+/* Start the standard mode of the engine.
+ *
+ * The standard mode speaks the PUBLIC protocol of BitTorrent: the
+ * trackers and the peers of a swarm see the address of the client and
+ * the content of the swarm is public to everybody who knows its
+ * identifier.  The caller has to show this to the user; the words of the
+ * warning are asked for with `bb_standard_warning`.
+ *
+ * The configuration is a JSON document with the port on which the client
+ * listens ("port") and whether the client shares the pieces that it has
+ * ("seed").  The document of the answer carries the identifier of the
+ * client, the port and the warning. */
+uint8_t *bb_standard_start(
+    int64_t handle,
+    const uint8_t *config,
+    size_t len,
+    size_t *out_len);
+
+/* Stop the standard mode of the engine.  Returns 1 when the mode was
+ * running, 0 when it was not and -1 when the call failed. */
+int32_t bb_standard_stop(int64_t handle);
+
+/* Add a torrent of the standard mode by magnet link.  The document
+ * carries the identifier of the content. */
+uint8_t *bb_standard_add(
+    int64_t handle,
+    const uint8_t *magnet,
+    size_t len,
+    size_t *out_len);
+
+/* Add a torrent of the standard mode by its document (the bytes of a
+ * .torrent file).  The document carries the identifier of the content. */
+uint8_t *bb_standard_add_file(
+    int64_t handle,
+    const uint8_t *document,
+    size_t len,
+    size_t *out_len);
+
+/* List the torrents of the standard mode.  The document carries the list
+ * and the progress of every torrent. */
+uint8_t *bb_standard_list(int64_t handle, size_t *out_len);
+
+/* Pause a torrent of the standard mode. */
+uint8_t *bb_standard_pause(
+    int64_t handle,
+    const uint8_t *info_hash,
+    size_t len,
+    size_t *out_len);
+
+/* Resume a torrent of the standard mode. */
+uint8_t *bb_standard_resume(
+    int64_t handle,
+    const uint8_t *info_hash,
+    size_t len,
+    size_t *out_len);
+
+/* Remove a torrent of the standard mode. */
+uint8_t *bb_standard_remove(
+    int64_t handle,
+    const uint8_t *info_hash,
+    size_t len,
+    size_t *out_len);
+
+/* The warning of the standard mode.  The document carries the words that
+ * the interface has to show next to the standard mode: the standard
+ * protocol of BitTorrent is not anonymous. */
+uint8_t *bb_standard_warning(size_t *out_len);
+
 /* Run the adversarial self test.  The document carries the report. */
 uint8_t *bb_selftest(size_t *out_len);
 

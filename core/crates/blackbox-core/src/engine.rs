@@ -500,6 +500,12 @@ pub struct Engine {
     audit: Mutex<Option<AuditCache>>,
     /// The number of the forensic audits that were executed.
     audit_runs: AtomicU64,
+    /// The session of the **standard** protocol of BitTorrent.
+    ///
+    /// The session is empty until the user asks for the standard mode.
+    /// It is a separate network from the private overlay and it never
+    /// touches the blinded store.
+    standard: crate::engine_standard::StandardSession,
 }
 
 /// The forensic audit of the store and the state it describes.
@@ -721,6 +727,9 @@ impl Engine {
             stop,
             audit: Mutex::new(None),
             audit_runs: AtomicU64::new(0),
+            standard: crate::engine_standard::StandardSession::new(
+                std::path::Path::new(&config.data_dir).join("standard"),
+            ),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the
@@ -776,6 +785,10 @@ impl Engine {
             progressed |= node.poll_once();
         }
         self.pump_transfers();
+        // The session of the standard protocol moves with the engine: the
+        // trackers are asked, the peers are connected and the blocks are
+        // asked for.
+        progressed |= self.standard.tick();
         progressed
     }
 
@@ -964,6 +977,72 @@ impl Engine {
             .iter()
             .map(|item| item.status.clone())
             .collect()
+    }
+
+    /// Start the standard mode of the engine.
+    ///
+    /// The standard mode speaks the **public** protocol of BitTorrent.
+    /// The tracker of a swarm and the peers of the swarm see the
+    /// address of the client, and the content of the swarm is public to
+    /// everybody who knows its identifier.  The private overlay of the
+    /// engine is a different network and keeps the promises of the
+    /// privacy level that the user chose; the two are never mixed.
+    ///
+    /// The caller has to show the warning of the standard mode to the
+    /// user.  The warning is a constant of the core, so that every
+    /// interface says the same thing.
+    pub fn standard_start(
+        &self,
+        config: crate::engine_standard::StandardConfig,
+    ) -> Result<crate::engine_standard::StandardSessionInfo> {
+        self.standard.start(config.port)?;
+        Ok(crate::engine_standard::StandardSessionInfo {
+            running: true,
+            peer_id: hex::encode(
+                self.standard
+                    .peer_id()
+                    .unwrap_or([0u8; 20]),
+            ),
+            port: config.port,
+            warning: crate::engine_standard::STANDARD_MODE_WARNING.to_string(),
+        })
+    }
+
+    /// Stop the standard mode of the engine.
+    pub fn standard_stop(&self) -> bool {
+        let was_running = self.standard.is_started();
+        self.standard.stop();
+        was_running
+    }
+
+    /// Add a torrent of the standard mode by magnet link.
+    pub fn standard_add_magnet(&self, magnet: &str) -> Result<String> {
+        self.standard.add_magnet(magnet)
+    }
+
+    /// Add a torrent of the standard mode by its document.
+    pub fn standard_add_metainfo(&self, document: &[u8]) -> Result<String> {
+        self.standard.add_metainfo(document)
+    }
+
+    /// The torrents of the standard mode.
+    pub fn standard_list(&self) -> Vec<crate::engine_standard::StandardTorrentStatus> {
+        self.standard.list()
+    }
+
+    /// Pause a torrent of the standard mode.
+    pub fn standard_pause(&self, info_hash: &str) -> Result<()> {
+        self.standard.pause(info_hash)
+    }
+
+    /// Resume a torrent of the standard mode.
+    pub fn standard_resume(&self, info_hash: &str) -> Result<()> {
+        self.standard.resume(info_hash)
+    }
+
+    /// Remove a torrent of the standard mode.
+    pub fn standard_remove(&self, info_hash: &str) -> Result<()> {
+        self.standard.remove(info_hash)
     }
 
     /// Remove every blinded file of this engine and forget the transfers.

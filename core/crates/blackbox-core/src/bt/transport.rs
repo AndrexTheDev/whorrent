@@ -84,7 +84,7 @@ pub struct PeerConnection {
 }
 
 /// The result of an attempt to open a connection.
-type ConnectResult = std::sync::mpsc::Receiver<Result<TcpStream>>;
+type ConnectResult = std::sync::mpsc::Receiver<Result<TcpStream, std::io::Error>>;
 
 impl PeerConnection {
     /// Start opening a connection to a peer.
@@ -109,13 +109,14 @@ impl PeerConnection {
             // The thread that opens the socket ends when the socket is
             // open or when the attempt failed: it holds nothing else.
             std::thread::spawn(move || {
-                let result = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-                    .and_then(|socket| {
+                let result = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).and_then(
+                    |socket| {
                         socket.set_nonblocking(true)?;
                         socket.set_read_timeout(Some(READ_TIMEOUT))?;
                         socket.set_write_timeout(Some(READ_TIMEOUT))?;
                         Ok(socket)
-                    });
+                    },
+                );
                 let _ = sender.send(result);
             });
         }
@@ -158,27 +159,40 @@ impl PeerConnection {
     /// The bytes that the socket did not take are kept: a socket that is
     /// not ready throws them away otherwise.
     fn flush(&mut self) -> Result<()> {
-        let stream = match self.stream.as_mut() {
-            Some(stream) => stream,
-            None => return Err(Error::Io(std::io::Error::from(ErrorKind::BrokenPipe))),
-        };
-        while let Some(bytes) = self.outgoing.front() {
-            match stream.write(bytes) {
-                Ok(0) => return Err(Error::Io(std::io::Error::from(ErrorKind::WriteZero))),
-                Ok(written) => {
-                    self.outgoing.pop_front();
-                    if written < bytes.len() {
-                        let rest = bytes[written..].to_vec();
-                        self.outgoing.push_front(rest);
-                        break;
+        loop {
+            // The bytes that are written are taken out of the queue
+            // before they are written: a socket that takes only a part of
+            // them puts the rest back into the queue.
+            let bytes = match self.outgoing.pop_front() {
+                Some(bytes) => bytes,
+                None => return Ok(()),
+            };
+            let written = {
+                let stream = match self.stream.as_mut() {
+                    Some(stream) => stream,
+                    None => return Err(Error::Io(std::io::Error::from(ErrorKind::BrokenPipe))),
+                };
+                match stream.write(&bytes) {
+                    Ok(0) => return Err(Error::Io(std::io::Error::from(ErrorKind::WriteZero))),
+                    Ok(written) => written,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        // The socket is not ready: the bytes stay in the
+                        // queue and the next poll writes them.
+                        self.outgoing.push_front(bytes);
+                        return Ok(());
                     }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {
+                        self.outgoing.push_front(bytes);
+                        continue;
+                    }
+                    Err(error) => return Err(Error::Io(error)),
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Error::Io(error)),
+            };
+            if written < bytes.len() {
+                self.outgoing.push_front(bytes[written..].to_vec());
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Read the bytes that the peer sent.
@@ -228,7 +242,7 @@ impl PeerConnection {
             if self.stream.is_none() {
                 let socket = match self.connector.as_ref() {
                     Some(connector) => match connector.try_recv() {
-                        Ok(result) => result,
+                        Ok(result) => result.map_err(Error::Io)?,
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             self.polls += 1;
                             if self.polls > MAX_CONNECT_POLLS {
@@ -240,18 +254,19 @@ impl PeerConnection {
                             return Ok(false);
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            Err(std::io::Error::new(
+                            return Err(Error::Io(std::io::Error::new(
                                 std::io::ErrorKind::BrokenPipe,
                                 "the connection attempt ended",
-                            ))
+                            )))
                         }
                     },
-                    None => Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "the connection was not started",
-                    )),
+                    None => {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "the connection was not started",
+                        )))
+                    }
                 };
-                let socket = socket?;
                 self.connector = None;
                 self.stream = Some(socket);
                 self.polls = 0;

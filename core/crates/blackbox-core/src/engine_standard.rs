@@ -52,6 +52,35 @@ pub struct StandardTorrentStatus {
     pub error: Option<String>,
 }
 
+/// The configuration of the standard mode.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct StandardConfig {
+    /// The port on which the client listens.
+    ///
+    /// The port zero lets the system choose one.  A client that has no
+    /// port cannot be reached by the peers of the swarm: a peer that
+    /// wants to seed has to be reachable.
+    pub port: u16,
+    /// Whether the client shares the pieces that it has.
+    ///
+    /// A client that only downloads and never seeds is a client that
+    /// the swarm loses when it stops.
+    pub seed: bool,
+}
+
+/// What the engine tells about the session of the standard protocol.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StandardSessionInfo {
+    /// Whether the session is running.
+    pub running: bool,
+    /// The identifier of the client, written as hexadecimal.
+    pub peer_id: String,
+    /// The port on which the client listens.
+    pub port: u16,
+    /// The warning that the interface has to show.
+    pub warning: String,
+}
+
 /// The session of the standard protocol that the engine holds.
 ///
 /// The session is behind a lock: the engine is used from several
@@ -77,6 +106,16 @@ impl StandardSession {
         &self.data_dir
     }
 
+    /// The identifier of the client.
+    ///
+    /// The identifier is `None` while the session is not started: a
+    /// client that has no identifier is not a client of the protocol.
+    pub fn peer_id(&self) -> Option<[u8; 20]> {
+        guard::lock(&self.session)
+            .as_ref()
+            .map(|session| session.peer_id())
+    }
+
     /// Whether the session was started.
     pub fn is_started(&self) -> bool {
         guard::lock(&self.session).is_some()
@@ -92,8 +131,9 @@ impl StandardSession {
         if slot.is_some() {
             return Ok(());
         }
+        let entropy = crate::crypto::os_entropy(20)?;
         let mut peer_id = [0u8; 20];
-        crate::crypto::os_entropy(20)?.copy_to_slice(&mut peer_id);
+        peer_id.copy_from_slice(&entropy);
         // The identifier of a client of the protocol begins with two
         // characters that name the client.
         peer_id[0] = b'-';
