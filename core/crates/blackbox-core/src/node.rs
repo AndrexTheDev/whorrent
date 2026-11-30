@@ -1909,6 +1909,10 @@ mod tests {
         let publisher = build_node(&network, 2);
         publisher.set_directory(directory.identity.info.clone());
         directory.set_directory(directory.identity.info.clone());
+        // The directory knows the publisher: the first hop of the reply
+        // path is the only hop that the directory sends a packet to, and a
+        // hop that is not a node of the network is refused.
+        directory.add_node(publisher.identity.info.clone());
         // The publisher has to poll the network while the request is
         // pending, there is no background thread in a unit test.
         let handles = vec![directory.clone(), publisher.clone()];
@@ -2261,6 +2265,12 @@ mod tests {
     fn build_pair(network: &SimNetwork) -> (Arc<Node>, Arc<Node>) {
         let client = build_node(network, 41);
         let server = build_node(network, 42);
+        // The two nodes know each other: the first hop of the reply path
+        // is the only hop that the receiver sends a packet to, and a hop
+        // that is not a node of the network is refused.  A client of the
+        // overlay is known to the directory and to the other nodes.
+        client.add_node(server.identity.info.clone());
+        server.add_node(client.identity.info.clone());
         let handles = vec![client.clone(), server.clone()];
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             for node in &handles {
