@@ -152,6 +152,15 @@ the directory gets nothing.  The two shards of the index are compared with
 the commitment of their directory, which is a digest of it and hands out no
 keyword.
 
+A client that walks every bucket in turn can still rebuild the directory
+for itself.  Every one of those blind queries looks like any other blind
+query, so the operator does not learn which keyword the client was
+interested in — but it does learn how many queries the client made, and a
+client that asks for every bucket has told the operator that it took the
+whole catalogue.  The catalogue is therefore expensive to collect and not
+invisible while it is collected; the *interest* of a client that searches
+for one word stays hidden either way.
+
 The blind query hides the **keyword** and nothing else.  A shard is
 reached over TCP today, so the operator of a shard sees the address of the
 client, the size of the query and the time of the query.  The keyword stays
