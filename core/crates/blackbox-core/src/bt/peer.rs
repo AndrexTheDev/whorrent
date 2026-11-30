@@ -668,10 +668,10 @@ mod tests {
         // change it: a piece that arrives does not unchoke a peer.
         let mut state = PeerState::default();
         state.apply(&PeerMessage::Unchoke);
-        state.apply(&PeerMessage::Bitfield(vec![0xff]));
+        state.apply(&PeerMessage::Bitfield { bits: vec![0xff] });
         assert!(!state.peer_choking);
         state.apply(&PeerMessage::Choke);
-        state.apply(&PeerMessage::Have(0));
+        state.apply(&PeerMessage::Have { index: 0 });
         assert!(state.peer_choking);
     }
 

@@ -30,7 +30,7 @@ use std::sync::Mutex;
 
 /// The state of a torrent of the standard protocol, as the interface shows
 /// it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StandardTorrentStatus {
     /// The identifier of the content, written as hexadecimal.
     pub info_hash: String,

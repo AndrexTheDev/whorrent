@@ -84,7 +84,8 @@ pub struct PeerConnection {
 }
 
 /// The result of an attempt to open a connection.
-type ConnectResult = std::sync::mpsc::Receiver<Result<TcpStream, std::io::Error>>;
+type ConnectResult =
+    std::sync::mpsc::Receiver<std::result::Result<TcpStream, std::io::Error>>;
 
 impl PeerConnection {
     /// Start opening a connection to a peer.

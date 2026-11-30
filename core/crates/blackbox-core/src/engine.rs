@@ -715,6 +715,9 @@ impl Engine {
         });
 
         let background_threads = config.background_threads;
+        // The directory of the standard mode is read before the
+        // configuration is moved into the engine.
+        let standard_dir = std::path::Path::new(&config.data_dir).join("standard");
         let engine = Arc::new(Engine {
             config,
             node: client.clone(),
@@ -727,9 +730,7 @@ impl Engine {
             stop,
             audit: Mutex::new(None),
             audit_runs: AtomicU64::new(0),
-            standard: crate::engine_standard::StandardSession::new(
-                std::path::Path::new(&config.data_dir).join("standard"),
-            ),
+            standard: crate::engine_standard::StandardSession::new(standard_dir),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the

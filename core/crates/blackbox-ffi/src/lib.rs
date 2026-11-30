@@ -6,8 +6,8 @@
 //!
 //! The Kotlin counterpart is `org.blackbox.core.BlackBoxNative`.
 
-use jni::objects::{JClass, JString};
-use jni::sys::{jbyteArray, jlong, jstring};
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -381,7 +381,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeStandardAddFi
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
-    document: jbyteArray,
+    document: JByteArray,
 ) -> jstring {
     guarded(&mut env, |env| {
         let bytes = match env.convert_byte_array(&document) {
