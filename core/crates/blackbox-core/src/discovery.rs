@@ -1597,10 +1597,11 @@ mod tests {
             }
         }
         let db = demo_db();
-        let shard = Arc::new(OtherLayout { db: db.clone() });
+        let honest = Arc::new(InProcessShard::new(db.clone()));
+        let other = Arc::new(OtherLayout { db: db.clone() });
         let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
-            vec![shard.clone(), shard],
+            vec![honest, other],
             [5u8; 32],
         ) {
             Ok(_) => panic!("the shards do not hold the same index"),
