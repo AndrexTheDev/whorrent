@@ -1720,10 +1720,29 @@ mod tests {
         // The client has the whole content, and the file on the disk
         // holds exactly the bytes of the content.
         let progress = client.progress(&hash).unwrap();
+        let mut state = String::new();
+        if let Some(torrent) = client.torrents.get(&hash) {
+            if let Some(swarm) = torrent.swarm.as_ref() {
+                for peer in swarm.peers() {
+                    state.push_str(&format!(
+                        "\n  peer {} available={:?} choking={} peer_choking={} interested={} peer_interested={} outstanding={:?}",
+                        peer.address,
+                        peer.available.to_bytes(),
+                        peer.choking,
+                        peer.peer_choking,
+                        peer.interested,
+                        peer.peer_interested,
+                        peer.outstanding,
+                    ));
+                }
+                state.push_str(&format!("\n  pending={:?}", swarm.pending_count()));
+            }
+        }
         assert_eq!(
             progress.downloaded, total,
-            "the client did not download the whole content: {:?}",
-            progress
+            "the client did not download the whole content: {:?}{}",
+            progress,
+            state
         );
         let path = client_directory
             .join(hex::encode(&hash[..]))
