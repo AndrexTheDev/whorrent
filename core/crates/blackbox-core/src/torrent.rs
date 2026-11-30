@@ -653,6 +653,10 @@ mod tests {
 
         // A field that the client does not understand is ignored: a magnet
         // link of the world carries fields that are none of its business.
+        // The `tr` field names the trackers of a public swarm, and it is
+        // dropped with the rest: the client never asks a tracker of the
+        // public network, so a link of that network does not carry the
+        // client to one.
         let uri = format!("magnet:?xt={whr}&tr=udp%3A%2F%2Ftracker.example");
         assert!(Magnet::parse(&uri).is_ok());
     }
