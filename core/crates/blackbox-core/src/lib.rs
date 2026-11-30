@@ -7,7 +7,7 @@
 //! | layer | module | guarantee |
 //! |---|---|---|
 //! | 1 - zero knowledge discovery | [`discovery`] | the index operator cannot learn which keyword was searched (information theoretic, split PIR) |
-//! | 2 - embedded private transport | [`node`], [`transport`], [`net`] | sender and receiver anonymity through safety and private routes, per hop key agreement, no relay knows the complete path |
+//! | 2 - embedded private transport | [`node`], [`transport`], [`net`] | the receiver does not learn the address of the sender, and no relay of the route knows the complete path: per hop key agreement |
 //! | 3 - plausible deniability storage | [`storage`] | every byte on disk is XOR blinded, no file name and no chunk is readable |
 //! | 4 - adaptive mid latency mode | [`transport`] | constant frame and packet sizes plus Poisson shaped delays |
 //!
@@ -25,6 +25,17 @@
 //! mode: the link is mapped onto a content id of the overlay and it is
 //! resolved inside the overlay, without a tracker of the public network
 //! ever learning what was looked for.  See [`torrent`].
+//!
+//! # What the layers do not hide
+//!
+//! The table above names one guarantee per layer, and every one of them
+//! has a limit that the README of the project names next to it.  The
+//! route does not hide the receiver from the sender: the sender knows the
+//! provider it downloads from, and the directory knows the receiver of
+//! every route it hands out.  The operator of the first hop of a route
+//! sees the address of the client.  The operator of an index shard sees
+//! the address of the client, the size of the query and the time of it;
+//! only the keyword is hidden.
 //!
 //! The crate has no runtime specific dependencies, so the same code runs on
 //! Android (through the JNI bridge in `blackbox-ffi`), on the command line and
