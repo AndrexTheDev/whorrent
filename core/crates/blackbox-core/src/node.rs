@@ -417,6 +417,15 @@ pub struct NodeStats {
     /// Answers that fell back to the JSON document of the first protocol
     /// version.
     pub answers_legacy: u64,
+    /// Requests that were refused because the first hop of their reply path
+    /// is not a node of the network.
+    ///
+    /// The reply path is chosen by the peer, and the first hop of it is
+    /// the only hop that the receiver sends a packet to.  A hop that is
+    /// not in the routing table of the receiver is refused, so that the
+    /// receiver cannot be used to reach a host of the choice of the peer.
+    #[serde(default)]
+    pub reply_paths_refused: u64,
 }
 
 impl NodeStats {
@@ -1227,6 +1236,19 @@ impl Node {
                         MAX_REPLY_PATH
                     )));
                 }
+                // The first hop of the reply path is where the answer
+                // starts, and it is the only hop of it that this node sends
+                // a packet to.  The peer on the other side chooses it, so a
+                // peer that announces a host that is not a node of the
+                // network would use this node to send a packet to an
+                // arbitrary address.
+                //
+                // The hop is therefore looked up in the routing table of
+                // this node, and the address of the table is the one that
+                // is used: the table is written by the directory, the
+                // message is written by the peer.  A hop that is not in the
+                // table is refused with a reason.
+                let reply_path = self.resolve_reply_path(reply_path)?;
                 // A peer that announces the compact format gets a compact
                 // answer, a peer of the first protocol version gets the
                 // JSON document it understands.
@@ -1248,6 +1270,47 @@ impl Node {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Check the reply path of a request and return the path to answer over.
+    ///
+    /// The first hop of the reply path is the only hop that this node
+    /// sends a packet to, and the peer on the other side chooses it.  A
+    /// peer that announces a host that is not a node of the network would
+    /// use this node to send a packet to an arbitrary address.
+    ///
+    /// The first hop is therefore looked up in the routing table of this
+    /// node, and the address of the table is the one that is used: the
+    /// table is written by the directory, the message is written by the
+    /// peer.  A hop that is not in the table is refused with a reason and
+    /// counted, so that the refusal does not disappear without a trace.
+    fn resolve_reply_path(&self, mut reply_path: Vec<NodeInfo>) -> Result<Vec<NodeInfo>> {
+        let first = match reply_path.first() {
+            Some(hop) => hop.node_id,
+            None => return Err(Error::Protocol("the reply path is empty".into())),
+        };
+        let known = {
+            let routing = crate::guard::lock(&self.routing);
+            routing
+                .iter()
+                .find(|info| info.node_id == first)
+                .map(|info| info.addr.clone())
+        };
+        match known {
+            Some(addr) => {
+                reply_path[0].addr = addr;
+                Ok(reply_path)
+            }
+            None => {
+                {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.reply_paths_refused += 1;
+                }
+                Err(Error::Protocol(format!(
+                    "the first hop of the reply path is not a node of the network: {first}"
+                )))
+            }
         }
     }
 
@@ -1917,6 +1980,29 @@ mod tests {
             .collect()
     }
 
+    /// A reply path that starts at a node the receiver knows.
+    ///
+    /// The first hop of a reply path is the only hop that the receiver
+    /// sends a packet to, so it has to be a node of the network.
+    fn reply_path_starting_at(first: &NodeInfo, hops: usize) -> Vec<NodeInfo> {
+        let mut path = Vec::new();
+        if hops == 0 {
+            return path;
+        }
+        path.push(first.clone());
+        for index in 1..hops {
+            let mut public = [0u8; 32];
+            public[0] = index as u8;
+            public[1] = (index >> 8) as u8;
+            path.push(NodeInfo {
+                node_id: NodeId::from_public_key(&public),
+                public_key: public,
+                addr: NodeAddr::new("127.0.0.1", (3000 + (index % 1000)) as u16),
+            });
+        }
+        path
+    }
+
     /// A request of a peer with the given reply path.
     fn request_frame(peer: &Node, reply_path: Vec<NodeInfo>) -> Frame {
         let message = Message::Request {
@@ -1960,13 +2046,69 @@ mod tests {
         );
 
         // A reply path that is still inside the bounds is answered as
-        // usual.
-        let frame = request_frame(&peer, reply_path(MAX_REPLY_PATH));
+        // usual.  Its first hop is a node that the receiver knows.
+        node.add_node(peer.identity.info.clone());
+        let frame = request_frame(
+            &peer,
+            reply_path_starting_at(&peer.identity.info, MAX_REPLY_PATH),
+        );
         node.handle_frame(&frame)
             .expect("a reply path inside the bounds is answered");
         assert!(
             node.stats().packets_sent > before,
             "the node has to answer a request with a valid reply path"
+        );
+    }
+
+    #[test]
+    fn a_request_whose_reply_path_starts_at_a_stranger_is_refused() {
+        // The first hop of the reply path is the only hop that the receiver
+        // sends a packet to, and the peer chooses it.  A hop that is not a
+        // node of the network would turn the receiver into a launcher of
+        // packets for the peer.
+        let network = SimNetwork::new([26u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        node.set_directory(node.identity.info.clone());
+        // The peer is a node of the network, the stranger is not.
+        node.add_node(peer.identity.info.clone());
+
+        let before = node.stats().packets_sent;
+        let refused_before = node.stats().reply_paths_refused;
+        let stranger = NodeInfo {
+            node_id: NodeId::from_public_key(&[0xC7u8; 32]),
+            public_key: [0xC7u8; 32],
+            addr: NodeAddr::new("127.0.0.1", 9),
+        };
+        let frame = request_frame(&peer, vec![stranger]);
+        let error = node
+            .handle_frame(&frame)
+            .expect_err("the request is refused");
+        assert!(
+            error.to_string().contains("reply path"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            node.stats().packets_sent,
+            before,
+            "the node must not send a packet to a host that is not a node of the network"
+        );
+        assert_eq!(
+            node.stats().reply_paths_refused,
+            refused_before + 1,
+            "the refusal has to be counted"
+        );
+
+        // A reply path that starts at a node of the network is answered.
+        let frame = request_frame(
+            &peer,
+            reply_path_starting_at(&peer.identity.info, 2),
+        );
+        node.handle_frame(&frame)
+            .expect("a reply path that starts at a known node is answered");
+        assert!(
+            node.stats().packets_sent > before,
+            "the node has to answer a request with a known first hop"
         );
     }
 
@@ -2245,6 +2387,10 @@ mod tests {
         wire_version: u8,
         payload: RequestPayload,
     ) -> usize {
+        // The server has to know the client: the first hop of the reply
+        // path is the only hop that the server sends a packet to, and a hop
+        // that is not a node of the network is refused.
+        server.add_node(client.identity.info.clone());
         let message = Message::Request {
             session_pub: client.identity.keys.public(),
             reply_path: vec![client.identity.info.clone()],

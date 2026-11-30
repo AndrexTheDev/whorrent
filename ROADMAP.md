@@ -135,20 +135,31 @@ the network — and the relay drops it: no packet of the overlay reaches
 the host of the attacker, the drop is counted, and the overlay still
 serves its content.
 
-### 1.4 The first hop of the reply path is not checked
+### 1.4 The first hop of the reply path is checked against the routing table
 
 The reply path is part of the request, so the peer decides where the
-answer starts.  The receiver cannot verify that the peer really owns that
-host, so a request can be used to make the node emit a packet to an
+answer starts.  The receiver could not verify that the peer really owns
+that host, so a request could be used to make the node emit a packet to an
 arbitrary address.
 
-**What it needs.**  The first hop of the reply path is checked against the
-routing table of the node, and a hop that is not in the table is refused
-with a reason.
+**What it is now.**  The gap is closed.  The first hop of the reply path
+is looked up in the routing table of the receiver, and the address of the
+table is the one that is used: the table is written by the directory, the
+message is written by the peer.  A hop that is not in the table is refused
+with a reason, the request is not answered, and the refusal is counted so
+that it does not disappear without a trace.
 
-**How it is proved.**  A new scenario next to `reply_path_flood`: a reply
-path whose first hop is a host that is not a node of the network is
-refused.
+**What it costs.**  Availability and not privacy: a receiver whose routing
+table is stale refuses the requests whose first hop it has not heard of
+yet, and the client retries over another route.
+
+**How it is proved.**  The `reply_path_to_a_stranger` scenario builds the
+reply path that an attacker builds — the first hop is a host that is not a
+node of the network — and the provider refuses it: it sends no packet to
+the host of the attacker, it counts the refusal, and the overlay still
+serves its content.  The unit test
+`a_request_whose_reply_path_starts_at_a_stranger_is_refused` proves the
+same rule on a single node.
 
 ### 1.5 The blinded store protects the disk and not the memory
 

@@ -135,6 +135,40 @@ FORBIDDEN_IN_SOURCES_BY_FILE = {
     ],
 }
 
+# The boundaries of the overlay.  The texts of the project promise that a
+# relay forwards to the nodes of its own routing table, and that the
+# receiver of a request answers over a hop that it knows.  A text that
+# promises a boundary that the code does not keep is a lie, so the code is
+# read as well, and the regressions that prove the boundaries have to
+# exist.
+REQUIRED_BOUNDARIES = {
+    "core/crates/blackbox-core/src/node.rs": [
+        # The relay looks the next hop of a layer up in its own table.
+        "table_addr",
+        # The receiver looks the first hop of the reply path up in its own
+        # table.
+        "resolve_reply_path",
+        "reply_paths_refused",
+    ],
+    "core/crates/blackbox-core/src/sim.rs": [
+        "scenario_relay_to_a_stranger",
+        "scenario_reply_path_to_a_stranger",
+    ],
+}
+
+# The address of the header of a layer is written by the sender.  It may
+# never be the address that a packet is sent to.
+FORBIDDEN_TARGETS = {
+    "core/crates/blackbox-core/src/node.rs": [
+        (
+            r"net\.send\(\s*&(next_addr|header_addr)\b",
+            "a packet is sent to the address of the header of a layer, but the "
+            "header is written by the sender: a node of the overlay could be "
+            "used to reach a host that is not part of the network",
+        ),
+    ],
+}
+
 # The texts that the user reads.  A forbidden phrase in one of them is a
 # promise that the client does not keep.
 TEXT_FILES = [
@@ -281,6 +315,12 @@ def main():
         ]
         for relative, entries in FORBIDDEN_IN_SOURCES_BY_FILE.items()
     }
+    targets = {
+        relative: [
+            (re.compile(pattern), reason) for pattern, reason in entries
+        ]
+        for relative, entries in FORBIDDEN_TARGETS.items()
+    }
     scanned = 0
     for path in source_files():
         scanned += 1
@@ -333,6 +373,20 @@ def main():
                     f"{relative} carries {reason} ({match.group(0)}): the blind query "
                     "of the client travels through the overlay"
                 )
+        # The boundaries of the overlay are kept by the code and not only
+        # by the texts.
+        for needle in REQUIRED_BOUNDARIES.get(relative, []):
+            if needle not in text:
+                failures.append(
+                    f"{relative} does not carry '{needle}': a relay forwards to the "
+                    "nodes of its own routing table, the receiver of a request "
+                    "answers over a hop that it knows, and the regressions that "
+                    "prove both have to exist"
+                )
+        for pattern, reason in targets.get(relative, []):
+            match = pattern.search(code)
+            if match:
+                failures.append(f"{relative} carries {reason} ({match.group(0)})")
 
     # The texts do not offer a mode that does not exist.
     for relative in TEXT_FILES:

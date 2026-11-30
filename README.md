@@ -474,7 +474,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the nine adversarial scenarios
+# the ten adversarial scenarios
 cargo run -p blackbox-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -616,7 +616,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `cargo fmt --all -- --check` | the formatter would not change a single line of the sources (the step is advisory: the sources carry the shape of an older version of the formatter, and the report names the places where the two differ) |
-| `blackbox-node selftest` | the nine adversarial scenarios hold |
+| `blackbox-node selftest` | the ten adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |
 | `cargo ndk … build -p blackbox-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
@@ -747,7 +747,7 @@ describes the bytes that the engine has written.
 
 ### The adversarial self test
 
-`blackbox-node selftest` runs nine deterministic scenarios inside the
+`blackbox-node selftest` runs ten deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -761,6 +761,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 | `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
+| `reply_path_to_a_stranger` | a reply path names a host that is not a node of the network | the request is refused and counted, the provider sends no packet to the host of the attacker and keeps serving the overlay |
 
 ### The throughput regressions
 
@@ -788,6 +789,10 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
 | `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
 | `node::tests::a_packet_that_cannot_be_understood_is_counted` | a malformed packet is dropped without an answer, but it is counted: a packet that disappears without a trace is a failure nobody can see |
+| `node::tests::a_relay_drops_a_packet_that_names_a_node_it_does_not_know` | a relay forwards to the nodes of its own routing table: a packet that names a node it does not know is dropped and counted, and nothing reaches the host of the attacker |
+| `node::tests::a_relay_forwards_to_a_node_of_its_own_routing_table` | the other side of the same rule: a relay that knows the next hop forwards the packet to it |
+| `node::tests::a_request_whose_reply_path_starts_at_a_stranger_is_refused` | the receiver of a request answers over a hop that it knows: a reply path that starts at a host of the choice of the peer is refused, counted and not answered |
+| `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
@@ -1000,13 +1005,16 @@ These are not footnotes, they are the most important part of this document.
    secret (`discoverable: false`) is not exposed that way: only a holder
    of the magnet link may ask for its chunks.
 14. **The receiver of a request sends the first packet of the answer to a
-    host of the choice of the sender.**  The reply path is part of the
-    request, so the peer decides where the answer starts.  The receiver
-    cannot verify that the peer really owns that host, so a request can be
-    used to make the node emit a packet to an arbitrary address.  The
-    number of hops is bounded (at most 16) and a path that is longer is
-    dropped, so the work stays finite — but the first hop of the reply
-    path is not checked against the routing table.
+    node of the network and to nothing else.**  The reply path is part of
+    the request, so the peer decides where the answer starts.  The first
+    hop of the reply path is therefore looked up in the routing table of
+    the receiver, and the address of the table is the one that is used: a
+    hop that is not a node of the network is refused with a reason and
+    counted.  The number of hops is bounded (at most 16) and a path that
+    is longer is dropped, so the work stays finite.  The cost is
+    availability and not privacy: a receiver whose table is stale refuses
+    the requests whose first hop it has not heard of yet, and the client
+    retries over another route.
 15. **A relay forwards to the nodes of its own routing table.**  The next
     hop of a layer travels inside the header of the onion, and everybody
     may build a layer for a node whose public key is known, so a relay
@@ -1083,7 +1091,6 @@ project:
 |---|---|---|
 | **1. The promise of the overlay stays true** | the receiver of a route is hidden behind a rendezvous point | the directory, the index and every sender know the receiver today |
 | | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
-| | the first hop of the reply path is checked | a peer can make a node emit a packet to an arbitrary address today |
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
 | | an independent review of the protocol | nobody outside the project has read it |
@@ -1119,7 +1126,7 @@ text claims something that the client does not do.
 | No readable names or plaintext on disk | XOR blinding + shared mask pool + per chunk keystream | a memory dump is not protected |
 | The files of a content cannot be found with its content id | the store key is derived from the magnet secret | the holder of the secret can read the store, of course |
 | No traffic analysis by packet size | fixed size frames + a compact wire format | the number of packets still leaks the number of chunks |
-| A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
+| A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | a receiver whose routing table is stale refuses the requests whose first hop it does not know |
 | A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
 
 The table above is about the **overlay**.  The public network of
