@@ -260,6 +260,43 @@ fn read_bytes(entries: &[bencode::Entry], key: &[u8]) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::Protocol(format!("the {} of the torrent is not a string", String::from_utf8_lossy(key))))
 }
 
+/// Read the path of a file of a torrent.
+///
+/// The path is a list of the parts of the path, as the protocol asks
+/// for, or one string whose parts are separated by a slash, as the
+/// older clients write it.  The parts of the path are the parts that
+/// the client puts on the disk: a path that leaves the directory of the
+/// content is refused.
+fn read_path(fields: &[bencode::Entry]) -> Result<Vec<Vec<u8>>> {
+    let entry = fields
+        .iter()
+        .find(|entry| entry.has_key(b"path"))
+        .ok_or_else(|| Error::Protocol("the file of the torrent has no path".into()))?;
+    if let Some(list) = entry.value.as_list() {
+        let mut parts = Vec::with_capacity(list.len());
+        for item in list {
+            let bytes = item.as_bytes().ok_or_else(|| {
+                Error::Protocol("the path of a file of the torrent is not a list of strings".into())
+            })?;
+            parts.push(bytes.to_vec());
+        }
+        if parts.is_empty() {
+            return Err(Error::Protocol(
+                "the path of a file of the torrent is empty".into(),
+            ));
+        }
+        return Ok(parts);
+    }
+    let bytes = entry.value.as_bytes().ok_or_else(|| {
+        Error::Protocol("the path of a file of the torrent is not a string".into())
+    })?;
+    let mut parts = Vec::new();
+    for part in bytes.split(|byte| *byte == b'/') {
+        parts.push(part.to_vec());
+    }
+    Ok(parts)
+}
+
 /// Read the files of a torrent.
 ///
 /// A torrent names either one file with a length or a list of files.  The
@@ -294,10 +331,14 @@ fn read_files(entries: &[bencode::Entry]) -> Result<Vec<FileEntry>> {
         if length < 0 {
             return Err(Error::Protocol("the length of a file is negative".into()));
         }
-        let parts = read_bytes(fields, b"path")?;
+        // The path of a file is a list of the parts of the path (BEP 3)
+        // or, in the older form, one string with the parts separated by
+        // a slash.  Both forms are read: a torrent of another client
+        // must not be refused because of the form of its path.
+        let parts = read_path(fields)?;
         let mut path = Vec::new();
         let mut total = 0usize;
-        for part in parts.split(|byte| *byte == b'/') {
+        for part in parts {
             if part.is_empty() {
                 return Err(Error::Protocol(
                     "the path of a file of the torrent has an empty part".into(),
@@ -309,7 +350,7 @@ fn read_files(entries: &[bencode::Entry]) -> Result<Vec<FileEntry>> {
                     "the path of a file of the torrent is too long".into(),
                 ));
             }
-            path.push(String::from_utf8_lossy(part).into_owned());
+            path.push(String::from_utf8_lossy(&part).into_owned());
         }
         files.push(FileEntry {
             path,
@@ -525,6 +566,61 @@ mod tests {
         document.extend_from_slice(&info);
         document.push(b'e');
         document
+    }
+
+    /// A metainfo of a content of two files with a path of two parts.
+    fn several_files() -> Vec<u8> {
+        let mut info = Vec::new();
+        info.push(b'd');
+        bencode_key(&mut info, "files");
+        info.push(b'l');
+        info.push(b'd');
+        bencode_key(&mut info, "length");
+        bencode_int(&mut info, 100);
+        bencode_key(&mut info, "path");
+        bencode_bytes(&mut info, b"a.bin");
+        info.push(b'e');
+        info.push(b'd');
+        bencode_key(&mut info, "length");
+        bencode_int(&mut info, 60);
+        bencode_key(&mut info, "path");
+        // The path of a file is a list of the parts of the path.
+        info.push(b'l');
+        bencode_bytes(&mut info, b"sub");
+        bencode_bytes(&mut info, b"b.bin");
+        info.push(b'e');
+        info.push(b'e');
+        info.push(b'e');
+        bencode_key(&mut info, "name");
+        bencode_bytes(&mut info, b"several");
+        bencode_key(&mut info, "piece length");
+        bencode_int(&mut info, 64);
+        bencode_key(&mut info, "pieces");
+        bencode_bytes(&mut info, &[0u8; 60]);
+        info.push(b'e');
+
+        let mut document = Vec::new();
+        document.push(b'd');
+        bencode_key(&mut document, "info");
+        document.extend_from_slice(&info);
+        document.push(b'e');
+        document
+    }
+
+    #[test]
+    fn a_torrent_of_several_files_is_read() {
+        // The path of a file of a torrent of several files is a list of
+        // the parts of the path: a client that only reads a string
+        // refuses every torrent of more than one file.
+        let metainfo = parse(&several_files()).unwrap();
+        assert_eq!(metainfo.files.len(), 2);
+        assert_eq!(metainfo.files[0].path, vec!["a.bin".to_string()]);
+        assert_eq!(
+            metainfo.files[1].path,
+            vec!["sub".to_string(), "b.bin".to_string()]
+        );
+        assert_eq!(metainfo.total_length, 160);
+        assert_eq!(metainfo.piece_count(), 3);
     }
 
     #[test]

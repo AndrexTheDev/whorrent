@@ -480,7 +480,9 @@ mod tests {
         info.push(b'd');
         info.extend_from_slice(b"5:filesl");
         info.extend_from_slice(b"d6:lengthi100e4:path5:a.bine");
-        info.extend_from_slice(b"d6:lengthi60e10:path3:sub4:b.bine");
+        // The path of the second file is a list of the parts of the
+        // path, as the protocol asks for.
+        info.extend_from_slice(b"d6:lengthi60e4:pathl3:sub4:b.bine");
         info.extend_from_slice(b"e");
         info.extend_from_slice(b"4:name6:sample");
         info.extend_from_slice(b"12:piece lengthi64e");

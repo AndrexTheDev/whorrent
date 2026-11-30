@@ -42,7 +42,14 @@ FAILURE = 70
 CARGO_WARNING = 20
 SUMMARY = 10
 
-cargo_pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE)
+# A diagnostic of cargo starts the line or follows the place of the
+# file and the line: "error[E0308]: ..." or "src/main.rs:12:5: error:
+# ...".  The keyword has to be at the beginning of the line or behind a
+# colon and a space: a path that ends in "error::Error" is not a
+# diagnostic of the compiler.
+cargo_pattern = re.compile(
+    r"(?:^|:\s)(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE
+)
 kotlin_pattern = re.compile(r"^([ew]): (\S+?):([0-9]+):([0-9]+)?\s*(.*)$")
 gradle_marker = "What went wrong:"
 failed_pattern = re.compile(r"(FAILED|failures:|panicked|\[FAIL\])", re.IGNORECASE)
@@ -58,6 +65,11 @@ CONTINUATION = (
     "w: ",
     "Expected",
     "Received",
+    "called `Result::",
+    "on an `Err` value",
+    "assertion",
+    "left:",
+    "right:",
     "Locator:",
     "Call log",
     "- unexpected value",
@@ -137,7 +149,7 @@ for index, line in enumerate(lines):
 blocks = []
 for weight, index, head in diagnostics:
     block = [head]
-    if weight in (CARGO, CARGO_WARNING, KOTLIN):
+    if weight in (CARGO, CARGO_WARNING, KOTLIN, FAILURE):
         block.extend(block_at(index))
     blocks.append((weight, index, " | ".join(block)))
 
