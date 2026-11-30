@@ -537,7 +537,13 @@ mod tests {
             }
         }
 
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), rand::Error> {
+        // The alias of the crate takes one parameter, the signature of the
+        // trait takes the error of the generator: the standard result is
+        // named here.
+        fn try_fill_bytes(
+            &mut self,
+            dst: &mut [u8],
+        ) -> std::result::Result<(), rand::Error> {
             self.fill_bytes(dst);
             Ok(())
         }
