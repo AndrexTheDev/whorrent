@@ -243,17 +243,50 @@ impl SeededRng {
 
     /// Uniform random value in `0..bound` (`bound` must be non zero).
     pub fn below(&mut self, bound: usize) -> usize {
-        use rand::RngCore;
-        if bound == 0 {
-            return 0;
-        }
-        (self.inner.next_u64() % bound as u64) as usize
+        draw_below(&mut self.inner, bound as u64) as usize
     }
 
     /// Randomly shuffle a slice.
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         use rand::seq::SliceRandom;
         items.shuffle(&mut self.inner);
+    }
+}
+
+/// The size of the largest block of draws that holds whole values of a range.
+///
+/// The generator draws 64 bit numbers.  A reduction of a draw to a bound
+/// is only fair when the number of the draws that are used is a multiple of
+/// the bound: the draws that are left over at the end would give their
+/// values a larger probability than the others.  The function returns the
+/// size of the largest such block that the generator can reach.
+fn unbiased_limit(bound: u64) -> u64 {
+    debug_assert!(bound > 0, "the bound of a random value must not be zero");
+    u64::MAX - (u64::MAX % bound)
+}
+
+/// Draw a value in `0..bound` with a uniform distribution.
+///
+/// The draws of the tail of the generator are thrown away and the generator
+/// is asked again.  A plain reduction of a draw to the bound would give the
+/// first values of the range a slightly larger probability than the last
+/// ones: the number of the draws is not a multiple of the bound, and the
+/// remainder of the division lands on the first values every time.
+///
+/// The shards of a split PIR query are drawn with this function, and a
+/// biased choice would let an operator that counts the queries favour a
+/// shard.  The bias of a reduction of a 64 bit number is tiny, but it costs
+/// nothing to remove it.
+fn draw_below<R: rand::RngCore>(rng: &mut R, bound: u64) -> u64 {
+    if bound == 0 {
+        return 0;
+    }
+    let limit = unbiased_limit(bound);
+    loop {
+        let value = rng.next_u64();
+        if value < limit {
+            return value % bound;
+        }
     }
 }
 
@@ -476,5 +509,100 @@ mod tests {
         let mut again = SeededRng::from_seed([42u8; 32]);
         let mut replay = again.derive(b"node-1");
         assert_eq!(one, replay.bytes(32));
+    }
+
+    /// A generator that hands out a fixed list of values and counts how
+    /// many of them were taken.
+    struct ScriptedRng {
+        values: Vec<u64>,
+        taken: usize,
+    }
+
+    impl rand::RngCore for ScriptedRng {
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let value = self.values[self.taken % self.values.len()];
+            self.taken += 1;
+            value
+        }
+
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                let bytes = self.next_u64().to_le_bytes();
+                let len = chunk.len();
+                chunk.copy_from_slice(&bytes[..len]);
+            }
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), rand::Error> {
+            self.fill_bytes(dst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_tail_of_the_generator_is_rejected() {
+        // A reduction of a draw to the bound is only fair when the number
+        // of the draws that are used is a multiple of the bound.  The
+        // draws of the tail are therefore thrown away and the generator is
+        // asked again.  A reduction that keeps the tail would give the
+        // first values of the range a larger probability than the last
+        // ones, and the shards of a split PIR query would not be drawn
+        // uniformly.
+        let mut scripted = ScriptedRng {
+            values: vec![u64::MAX, u64::MAX, 5],
+            taken: 0,
+        };
+        let value = draw_below(&mut scripted, 3);
+        assert_eq!(value, 5 % 3, "the value of the accepted draw is used");
+        assert_eq!(
+            scripted.taken, 3,
+            "the draws of the tail of the generator must be rejected"
+        );
+    }
+
+    #[test]
+    fn the_limit_of_the_rejection_holds_whole_blocks() {
+        for bound in [1u64, 2, 3, 7, 16, 1000, u64::MAX] {
+            let limit = unbiased_limit(bound);
+            assert_eq!(
+                limit % bound,
+                0,
+                "the limit must hold whole blocks of the bound"
+            );
+            assert!(limit > 0, "the limit must not be empty");
+        }
+    }
+
+    #[test]
+    fn a_bounded_draw_stays_inside_its_range() {
+        let mut rng = SeededRng::from_seed([9u8; 32]);
+        for bound in [1usize, 2, 3, 7, 16, 100, 1000] {
+            for _ in 0..200 {
+                let value = rng.below(bound);
+                assert!(
+                    value < bound,
+                    "the value {} is outside of 0..{}",
+                    value,
+                    bound
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_value_of_a_range_can_be_drawn() {
+        let mut rng = SeededRng::from_seed([3u8; 32]);
+        let mut seen = [false; 8];
+        for _ in 0..1000 {
+            seen[rng.below(8)] = true;
+        }
+        assert!(
+            seen.iter().all(|drawn| *drawn),
+            "a value of the range cannot be drawn"
+        );
     }
 }

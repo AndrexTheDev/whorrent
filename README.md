@@ -584,6 +584,16 @@ the order of the vector: it reveals nothing about the slots, and it lets
 the client see that the shards hold the same index before it asks for
 anything.
 
+The two shards of a split PIR query are drawn at random for every query,
+so that the operator cannot correlate the queries by the shard that was
+chosen.  The draw is a reduction of a 64 bit number of the generator, and
+a reduction is only fair when the number of the draws that are used is a
+multiple of the bound: the remainder of the division would land on the
+first values of the range every time and give them a slightly larger
+probability.  The draws of the tail of the generator are therefore thrown
+away and the generator is asked again.  The bias of a reduction of a 64 bit
+number is tiny, but it costs nothing to remove it.
+
 ### The forensic audit is not repeated for the same bytes
 
 The forensic audit reads **every** file of the store, hashes it and searches
@@ -657,6 +667,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::a_configuration_with_one_index_shard_is_refused` | a single operator sees the whole query: a configuration that asks for one shard is refused instead of being raised to two in silence |
 | `engine::tests::the_cache_of_the_search_results_is_bounded` | the cache holds the provider of every content that was found: a client that searches a million keywords does not fill the memory of the process with the answers |
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
+| `crypto::tests::the_tail_of_the_generator_is_rejected` | a bounded draw throws the draws of the tail of the generator away instead of reducing them: a reduction would give the first values of the range a larger probability, and the shards of a split PIR query would not be drawn uniformly |
 | `torrent::tests::a_magnet_that_names_two_contents_is_refused` | a magnet link names one content: a link that names two of them is refused instead of pairing the secret of one content with the content id of the other |
 | `torrent::tests::a_magnet_with_a_broken_provider_field_is_refused` | the fields of a magnet that the client understands are read strictly: a provider that is dropped in silence leaves a magnet without a provider, and the transfer fails later with a reason that does not name the field that was broken |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
