@@ -1088,13 +1088,17 @@ impl Node {
     }
 
     fn handle_packet(&self, from: &NodeAddr, data: &[u8]) -> Result<()> {
-        let (next_addr, inner, is_final) =
+        // The address of the header is not used to forward the packet: it
+        // is written by the sender.  It is read here only to be dropped,
+        // because the node id of the header is the part that a relay has
+        // to check.
+        let (_header_addr, next_node_id, inner, is_final) =
             match unwrap_onion(&self.identity.keys.secret_bytes(), self.identity.node_id, data) {
-                Ok((addr, payload)) => {
+                Ok((addr, next_id, payload)) => {
                     // A layer that still contains another onion means that we
                     // are a relay.
                     let is_final = payload.len() < 4 || &payload[0..4] != crate::transport::ONION_MAGIC;
-                    (addr, payload, is_final)
+                    (addr, next_id, payload, is_final)
                 }
                 Err(_) => {
                     // The packet is not for this node, or it is broken.  It
@@ -1107,6 +1111,38 @@ impl Node {
                 }
             };
         if !is_final {
+            // A relay forwards to the nodes of its own routing table and to
+            // nothing else.
+            //
+            // The next hop of a layer travels inside the header of the
+            // onion, and everybody may build a layer for a node whose
+            // public key is known.  A relay that forwarded to the address
+            // of the header could therefore be used to reach a host that is
+            // not a node of the network: the relay would send a packet to
+            // a host of the choice of the attacker.
+            //
+            // The address of the routing table is the one that is used and
+            // not the one of the header: the table is written by the
+            // directory, the header is written by the sender.
+            let known = {
+                let routing = crate::guard::lock(&self.routing);
+                routing
+                    .iter()
+                    .find(|info| info.node_id == next_node_id)
+                    .map(|info| info.addr.clone())
+            };
+            let table_addr = match known {
+                Some(addr) => addr,
+                None => {
+                    // The next hop is not a node of the network.  The packet
+                    // cannot be handed over, so it is dropped without an
+                    // answer and counted like every other packet that
+                    // disappears without a trace.
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.packets_dropped += 1;
+                    return Ok(());
+                }
+            };
             // Relay: forward the inner layer unchanged to the next hop.
             {
                 let mut stats = crate::guard::lock(&self.stats);
@@ -1115,7 +1151,7 @@ impl Node {
                 // measurement of the traffic of a transfer has to count it.
                 stats.bytes_sent += inner.len() as u64;
             }
-            self.net.send(&next_addr, &inner);
+            self.net.send(&table_addr, &inner);
             return Ok(());
         }
         // We are the destination: the payload is a frame.
@@ -2353,5 +2389,81 @@ mod tests {
             compact < 64 * 1024,
             "the answer of a chunk of 32 KiB must not cost {compact} bytes"
         );
+    }
+
+    #[test]
+    fn a_relay_drops_a_packet_that_names_a_node_it_does_not_know() {
+        // The next hop of a layer travels inside the header of the onion,
+        // and everybody may build a layer for a node whose public key is
+        // known.  A relay that forwarded to the address of the header
+        // could be used to reach a host that is not part of the network,
+        // so the relay forwards to the nodes of its own routing table and
+        // drops every packet that names a node it does not know.
+        let network = SimNetwork::new([59u8; 32]);
+        let relay = build_node(&network, 1);
+        // The host of the attacker: it is not a node of the network.
+        let stranger = NodeAddr::new("127.0.0.1", 9);
+        let stranger_id = NodeId::from_public_key(&[0xA5u8; 32]);
+        let hop = RouteHop::from(&relay.identity.info);
+        // The inner payload looks like an onion, so that the relay
+        // treats the packet as a packet that it has to forward.
+        let mut inner = crate::transport::ONION_MAGIC.to_vec();
+        inner.extend_from_slice(&[0u8; 64]);
+        let layer = crate::transport::wrap_layer(&hop, &stranger, stranger_id, &inner).unwrap();
+
+        let dropped_before = relay.stats().packets_dropped;
+        let sent_before = relay.stats().packets_sent;
+        relay.net.send(&relay.identity.info.addr, &layer);
+        for _ in 0..16 {
+            relay.poll_once();
+        }
+        let dropped = relay.stats().packets_dropped - dropped_before;
+        let sent = relay.stats().packets_sent - sent_before;
+        assert_eq!(dropped, 1, "the packet has to be dropped and counted");
+        assert_eq!(sent, 0, "the relay must not send the packet anywhere");
+        let to_the_stranger = network
+            .log()
+            .iter()
+            .filter(|record| record.to == stranger)
+            .count();
+        assert_eq!(
+            to_the_stranger, 0,
+            "no packet of the relay may reach the host of the attacker"
+        );
+    }
+
+    #[test]
+    fn a_relay_forwards_to_a_node_of_its_own_routing_table() {
+        // The other side of the rule: a relay that knows the next hop
+        // forwards the packet to it, and it uses the address of its own
+        // table.
+        let network = SimNetwork::new([61u8; 32]);
+        let relay = build_node(&network, 1);
+        let next = build_node(&network, 2);
+        // The relay knows the next hop: the directory told it.
+        relay.add_node(next.identity.info.clone());
+        let hop = RouteHop::from(&relay.identity.info);
+        let mut inner = crate::transport::ONION_MAGIC.to_vec();
+        inner.extend_from_slice(&[0u8; 64]);
+        let layer =
+            crate::transport::wrap_layer(&hop, &next.identity.info.addr, next.identity.node_id, &inner)
+                .unwrap();
+
+        let dropped_before = relay.stats().packets_dropped;
+        relay.net.send(&relay.identity.info.addr, &layer);
+        for _ in 0..16 {
+            relay.poll_once();
+        }
+        assert_eq!(
+            relay.stats().packets_dropped,
+            dropped_before,
+            "a packet for a node of the routing table must not be dropped"
+        );
+        let delivered = network
+            .log()
+            .iter()
+            .filter(|record| record.to == next.identity.info.addr)
+            .count();
+        assert_eq!(delivered, 1, "the packet has to reach the next hop");
     }
 }

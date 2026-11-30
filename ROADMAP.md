@@ -69,7 +69,9 @@ something that the client does not do.
 
 These are the places where the overlay is not yet what it says it is.
 Every one of them is a hole in the promise of the project, and every one
-of them is closed before anything is made more capable.
+of them is closed before anything is made more capable.  An item whose
+hole is closed stays in the list with its state written down, so that the
+numbering of the items does not move under the references of the texts.
 
 ### 1.1 The receiver of a route is not hidden
 
@@ -106,7 +108,7 @@ costs the attacker more than the honest publisher.
 that the honest publishers keep their places under a flood that is
 authenticated as well.
 
-### 1.3 A relay can be used to reach an arbitrary address
+### 1.3 A relay forwards to the nodes of its own routing table
 
 The next hop of a layer travels inside the header of the onion, and every
 node publishes its public key, so anybody can build a layer that makes a
@@ -115,12 +117,23 @@ of such a packet is bounded by the size of a datagram, so there is no
 amplification — but a node that forwards to addresses it does not know can
 be used to reach hosts that are not part of the network.
 
-**What it needs.**  A relay that only forwards to the nodes of its own
-routing table.
+**What it is now.**  The gap is closed.  A relay forwards to the nodes of
+its own routing table and to nothing else: it uses the address of the
+table and not the address of the header, because the table is written by
+the directory and the header is written by the sender.  A packet that
+names a node the relay does not know is dropped, and the drop is counted
+like every other packet that cannot be handed over.
 
-**How it is proved.**  A new scenario: a packet whose next hop is not a
-node of the network is dropped, and the drop is counted like every other
-packet that cannot be handed over.
+**What it costs.**  Availability and not privacy: a relay whose routing
+table is stale drops the packets of the nodes it has not heard of yet, and
+the client retries over another route.  The directory hands out the node
+list again.
+
+**How it is proved.**  The `relay_to_a_stranger` scenario builds the layer
+that an attacker builds — the header names a host that is not a node of
+the network — and the relay drops it: no packet of the overlay reaches
+the host of the attacker, the drop is counted, and the overlay still
+serves its content.
 
 ### 1.4 The first hop of the reply path is not checked
 

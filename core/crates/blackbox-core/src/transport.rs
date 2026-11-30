@@ -337,13 +337,6 @@ pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
     let mut current = payload.to_vec();
     for index in (0..hops.len()).rev() {
         let hop = &hops[index];
-        let ephemeral = KeyPair::generate()?;
-        let shared = ephemeral.diffie_hellman(&hop.public_key)?;
-        let mut label = b"blackbox-onion-v1".to_vec();
-        label.extend_from_slice(hop.node_id.as_bytes());
-        let key = derive_key(&shared, &label);
-        let aead = Aead::new(key);
-
         let (next_addr, next_node_id) = if index + 1 < hops.len() {
             (
                 hops[index + 1].addr.clone(),
@@ -352,39 +345,70 @@ pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
         } else {
             (hop.addr.clone(), hop.node_id)
         };
-        // The address of the next hop travels inside the header of the
-        // onion, and the header has a constant size.  An address that does
-        // not fit would be cut off silently and the onion would be sent to
-        // the wrong host, so it is refused here.
-        if next_addr.host.len() > ONION_HOST_LEN {
-            return Err(Error::InvalidArgument(
-                "the address of the next hop does not fit into the onion header".into(),
-            ));
-        }
-        let mut salt = [0u8; 16];
-        fill_random(&mut salt)?;
-        let header = OnionHeader {
-            next_addr,
-            next_node_id,
-            ephemeral_public: ephemeral.public(),
-            salt,
-        };
-        let aad = header.to_bytes();
-        let ciphertext = aead.seal(&current, &aad)?;
-        let mut layer = Vec::with_capacity(aad.len() + ciphertext.len() + 4);
-        layer.extend_from_slice(ONION_MAGIC);
-        layer.extend_from_slice(&aad);
-        layer.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
-        layer.extend_from_slice(&ciphertext);
-        current = layer;
+        current = wrap_layer(hop, &next_addr, next_node_id, &current)?;
     }
     Ok(current)
 }
 
+/// Build one layer of an onion.
+///
+/// The layer is sealed for the hop and it names the next hop.  Everybody
+/// may build a layer for a node whose public key is known, and the next
+/// hop of the header is written by the sender: that is how a relay of the
+/// overlay can be used to reach a host that is not a node of the network.
+/// A relay therefore forwards to the nodes of its own routing table and
+/// to nothing else, and this function is how the self test builds the
+/// packet that a relay has to refuse.
+pub fn wrap_layer(
+    hop: &RouteHop,
+    next_addr: &NodeAddr,
+    next_node_id: NodeId,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let ephemeral = KeyPair::generate()?;
+    let shared = ephemeral.diffie_hellman(&hop.public_key)?;
+    let mut label = b"blackbox-onion-v1".to_vec();
+    label.extend_from_slice(hop.node_id.as_bytes());
+    let key = derive_key(&shared, &label);
+    let aead = Aead::new(key);
+
+    // The address of the next hop travels inside the header of the
+    // onion, and the header has a constant size.  An address that does
+    // not fit would be cut off silently and the onion would be sent to
+    // the wrong host, so it is refused here.
+    if next_addr.host.len() > ONION_HOST_LEN {
+        return Err(Error::InvalidArgument(
+            "the address of the next hop does not fit into the onion header".into(),
+        ));
+    }
+    let mut salt = [0u8; 16];
+    fill_random(&mut salt)?;
+    let header = OnionHeader {
+        next_addr: next_addr.clone(),
+        next_node_id,
+        ephemeral_public: ephemeral.public(),
+        salt,
+    };
+    let aad = header.to_bytes();
+    let ciphertext = aead.seal(payload, &aad)?;
+    let mut layer = Vec::with_capacity(aad.len() + ciphertext.len() + 4);
+    layer.extend_from_slice(ONION_MAGIC);
+    layer.extend_from_slice(&aad);
+    layer.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+    layer.extend_from_slice(&ciphertext);
+    Ok(layer)
+}
+
 /// Unwrap one onion layer with the local node key.
 ///
-/// Returns the address of the next hop and the inner payload.
-pub fn unwrap_onion(secret: &[u8; 32], node_id: NodeId, layer: &[u8]) -> Result<(NodeAddr, Vec<u8>)> {
+/// Returns the address of the next hop, its node id and the inner payload.
+/// The node id is the one that a relay has to check: the address of the
+/// header is written by the sender and may name any host.
+pub fn unwrap_onion(
+    secret: &[u8; 32],
+    node_id: NodeId,
+    layer: &[u8],
+) -> Result<(NodeAddr, NodeId, Vec<u8>)> {
     if layer.len() < 8 || &layer[0..4] != ONION_MAGIC {
         return Err(Error::Protocol("not an onion layer".into()));
     }
@@ -409,7 +433,7 @@ pub fn unwrap_onion(secret: &[u8; 32], node_id: NodeId, layer: &[u8]) -> Result<
     let key = derive_key(&shared, &label);
     let aead = Aead::new(key);
     let plaintext = aead.open(ciphertext, &header.to_bytes())?;
-    Ok((header.next_addr, plaintext))
+    Ok((header.next_addr, header.next_node_id, plaintext))
 }
 
 /// Kind of a multiplexed frame.
@@ -994,10 +1018,31 @@ mod tests {
         let payload = b"hello onion".to_vec();
         let wrapped = wrap_onion(&[hop_a.clone(), hop_b.clone()], &payload).unwrap();
 
-        let (next_addr, layer) = unwrap_onion(&secret_a, hop_a.node_id, &wrapped).unwrap();
+        let (next_addr, next_id, layer) = unwrap_onion(&secret_a, hop_a.node_id, &wrapped).unwrap();
         assert_eq!(next_addr, hop_b.addr);
-        let (_, inner) = unwrap_onion(&secret_b, hop_b.node_id, &layer).unwrap();
+        assert_eq!(next_id, hop_b.node_id);
+        let (_, _, inner) = unwrap_onion(&secret_b, hop_b.node_id, &layer).unwrap();
         assert_eq!(inner, payload);
+    }
+
+    #[test]
+    fn a_layer_names_the_next_hop_of_the_choice_of_the_sender() {
+        // Everybody may build a layer for a node whose public key is
+        // known, and the header of the layer names the next hop.  This is
+        // the weapon of an attacker against a relay: a relay that
+        // forwarded to the address of the header could be used to reach a
+        // host that is not a node of the network.  A relay therefore
+        // forwards to the nodes of its own routing table and to nothing
+        // else, and the self test builds this packet to prove it.
+        let (hop_a, secret_a) = hop([7u8; 32]);
+        let stranger = NodeAddr::new("127.0.0.1", 9);
+        let stranger_id = NodeId::from_public_key(&[0xA5u8; 32]);
+        let layer = wrap_layer(&hop_a, &stranger, stranger_id, b"payload").unwrap();
+        let (next_addr, next_id, inner) =
+            unwrap_onion(&secret_a, hop_a.node_id, &layer).unwrap();
+        assert_eq!(next_addr, stranger);
+        assert_eq!(next_id, stranger_id);
+        assert_eq!(inner, b"payload");
     }
 
     #[test]
