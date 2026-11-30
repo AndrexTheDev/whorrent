@@ -28,6 +28,21 @@
 //! privacy is **information theoretic** and holds against every single shard
 //! operator, not only against a curious one.
 //!
+//! # What the operator of a shard does learn
+//!
+//! The keyword stays hidden, and the rest does not.  A shard that is
+//! reached over TCP — and that is how a shard is reached today, see
+//! [`TcpShard`] — sees the **address** of the client, the size of the
+//! query and the time of the query.  The address is the strongest of the
+//! three: an operator that keeps it can link every query of the same
+//! client together, and it knows which client asked for what size of
+//! query at what time.
+//!
+//! The blind query therefore has to travel **inside** the overlay, the way
+//! the chunks travel: the operator of a shard would then see the address
+//! of a relay and not the address of the client.  That is not implemented
+//! yet, and the roadmap of the project names it.
+//!
 //! A single server PIR cannot achieve information theoretic privacy without
 //! server side preprocessing (see the literature on FrodoPIR / InsPIRe), so
 //! the scheme is deliberately split over two operators.  The [`PirBackend`]

@@ -52,7 +52,11 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
 
         SectionCard(
             title = "Discovery",
-            subtitle = "Metadata lookups are information theoretically blind against every single shard."
+            // The blind query hides the keyword and nothing else: the
+            // operator of a shard still sees the address of the client,
+            // the size of the query and the time of it.
+            subtitle = "Metadata lookups are information theoretically blind against every " +
+                "single shard - the keyword stays hidden, the address of the client does not."
         ) {
             LabelValue("Mode", value?.discoveryMode ?: "-")
             LabelValue("Index shards", "${value?.indexShards ?: 0}")

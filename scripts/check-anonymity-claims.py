@@ -133,6 +133,20 @@ REQUIRED_IN_TEXTS = {
     "core/crates/blackbox-core/src/lib.rs": ["public protocol of BitTorrent"],
 }
 
+# The facts that the README has to name.  A document that forgets the
+# observer that it does not hide stops being honest, and the honesty of
+# the document is the promise that the user reads.
+REQUIRED_FACTS = {
+    "README.md": [
+        # The operator of an index shard sees the address of the client.
+        "learns the address of the client",
+        # The operator of the local network sees the first hop.
+        "first hop",
+        # Nobody outside the project has read the protocol.
+        "not been audited",
+    ],
+}
+
 # The surfaces that carry the name of the product.
 PRODUCT_SURFACES = [
     "README.md",
@@ -148,6 +162,18 @@ PRODUCT_SURFACES = [
 def read(relative):
     """The text of a file of the project."""
     return (ROOT / relative).read_text(encoding="utf-8")
+
+
+def plain(text):
+    """The text without its markup.
+
+    The texts carry markdown emphasis.  A phrase is read the way the
+    reader reads it, so the emphasis is removed before the phrases are
+    looked for.
+    """
+    text = text.replace("**", "").replace("__", "")
+    text = text.replace("*", "").replace("`", "")
+    return re.sub(r"\s+", " ", text)
 
 
 def source_files():
@@ -219,7 +245,7 @@ def main():
     # Every surface that the user reads carries the statement of the
     # promise.
     for relative, phrases in REQUIRED_IN_TEXTS.items():
-        text = read(relative)
+        text = plain(read(relative))
         for phrase in phrases:
             if phrase.lower() not in text.lower():
                 failures.append(
@@ -227,10 +253,20 @@ def main():
                     "that the public network of BitTorrent is never contacted"
                 )
 
+    # The README names the observers that it does not hide.
+    for relative, phrases in REQUIRED_FACTS.items():
+        text = plain(read(relative))
+        for phrase in phrases:
+            if phrase.lower() not in text.lower():
+                failures.append(
+                    f"{relative} does not name '{phrase}': the document has to name "
+                    "the observer that the client does not hide"
+                )
+
     # Every surface that carries the product carries the name of the
     # product.
     for relative in PRODUCT_SURFACES:
-        if PRODUCT not in read(relative):
+        if PRODUCT not in plain(read(relative)):
             failures.append(f"{relative} does not carry the name of the product")
 
     if failures:
@@ -241,7 +277,9 @@ def main():
     print(
         f"the product speaks one network: {scanned} sources carry no path to the "
         f"public network, {len(TEXT_FILES)} texts do not offer a mode that does not "
-        f"exist, and {len(PRODUCT_SURFACES)} surfaces carry the name of the product"
+        f"exist, {len(REQUIRED_FACTS)} documents name the observers that the client "
+        f"does not hide, and {len(PRODUCT_SURFACES)} surfaces carry the name of the "
+        "product"
     )
     return 0
 

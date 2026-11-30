@@ -139,7 +139,13 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     "${hits.size} hit(s) of the last search that answered - " +
                         "the search that failed did not answer, the reason is above."
                 } else {
-                    "${hits.size} hit(s) - the index operator only saw random vectors."
+                    // The keyword stays hidden from the operator of a
+                    // shard, and the operator still sees the address of
+                    // the client, the size of the query and the time of
+                    // the query.  A screen that says "only" would be
+                    // wrong.
+                    "${hits.size} hit(s) - the shards never saw the keyword, but they " +
+                        "saw your address and the size of the query."
                 }
             ) {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {

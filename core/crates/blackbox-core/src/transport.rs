@@ -2,8 +2,12 @@
 //!
 //! The transport implements the *dual sided private routing* model of Veilid:
 //!
-//! * a **safety route** is allocated by the sender and hides the sender,
-//! * a **private route** is published by the receiver and hides the receiver,
+//! * a **safety route** is allocated by the sender and hides the sender
+//!   from the receiver of the traffic,
+//! * a **private route** is published by the receiver and hides it from the
+//!   clients of the network; the directory that hands the route out and the
+//!   sender that downloads from it learn the receiver of the route, and
+//!   that is a limit of this implementation, not a property of the model,
 //! * both are combined into a **compiled route** that is used for the actual
 //!   traffic.
 //!
