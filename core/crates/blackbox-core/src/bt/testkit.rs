@@ -30,6 +30,18 @@ pub struct Tracker {
     events: Arc<Mutex<Vec<String>>>,
     /// The number of the announcements that the tracker received.
     announcements: Arc<Mutex<u64>>,
+    /// The identifiers that the clients sent back.
+    ///
+    /// The tracker gives an identifier with its answer, and the client
+    /// sends it back with the next announcement: the tracker uses it
+    /// to know that the client that comes back is the client that was
+    /// there before.
+    tracker_ids: Arc<Mutex<Vec<String>>>,
+    /// The numbers of the bytes that the clients still need.
+    ///
+    /// The tracker uses the number to know whether the client is a seed
+    /// or a leecher: a client that needs nothing is a seed.
+    lefts: Arc<Mutex<Vec<u64>>>,
     /// The number of the seconds that the tracker asks the client to
     /// wait.
     interval: u64,
@@ -37,6 +49,53 @@ pub struct Tracker {
     requested: Arc<std::sync::atomic::AtomicBool>,
     /// The flag that releases a tracker that hangs.
     release: Arc<std::sync::atomic::AtomicBool>,
+    /// The smallest number of the seconds between two announcements.
+    min_interval: Option<u64>,
+    /// The identifier that the tracker gives to the clients.
+    tracker_id: Option<String>,
+}
+
+/// The behaviour of a tracker of the tests.
+///
+/// The tracker of the tests can refuse the clients, can hang, can warn
+/// them, can say how often the client has to come back and can say how
+/// often the client must not come back.  The behaviour is written in
+/// one place so that every tracker of the tests is built the same way.
+struct Behaviour {
+    /// The number of the seconds that the tracker asks the clients to
+    /// wait.
+    interval: u64,
+    /// Whether the tracker answers with an error instead of with peers.
+    refuse: bool,
+    /// Whether the tracker keeps the connection open without answering.
+    hang: bool,
+    /// The warning that the tracker gives to the clients.
+    warning: Option<String>,
+    /// The number of the peers that have the whole content.
+    complete: u64,
+    /// The number of the peers that have a part of the content.
+    incomplete: u64,
+    /// The smallest number of the seconds between two announcements.
+    min_interval: Option<u64>,
+    /// The identifier that the tracker gives to the clients.
+    tracker_id: Option<String>,
+}
+
+impl Behaviour {
+    /// The behaviour of a tracker that works the way the trackers of the
+    /// network work.
+    fn ordinary(interval: u64) -> Behaviour {
+        Behaviour {
+            interval,
+            refuse: false,
+            hang: false,
+            warning: None,
+            complete: 0,
+            incomplete: 0,
+            min_interval: None,
+            tracker_id: None,
+        }
+    }
 }
 
 impl Tracker {
@@ -51,7 +110,30 @@ impl Tracker {
     /// Start a tracker that asks the clients to come back after the
     /// given number of seconds.
     pub fn start_with_interval(interval: u64) -> Tracker {
-        Tracker::start_inner(interval, false, false, None, 0, 0)
+        Tracker::start_inner(Behaviour::ordinary(interval))
+    }
+
+    /// Start a tracker that says how often the client must not come
+    /// back.
+    ///
+    /// The tracker says how often the client has to come back, and it
+    /// may say how often the client must **not** come back: a client
+    /// that comes back too often is a client that the tracker refuses.
+    pub fn with_min_interval(interval: u64, min_interval: u64) -> Tracker {
+        let mut behaviour = Behaviour::ordinary(interval);
+        behaviour.min_interval = Some(min_interval);
+        Tracker::start_inner(behaviour)
+    }
+
+    /// Start a tracker that gives an identifier to the clients.
+    ///
+    /// The identifier is sent back with the next announcement: the
+    /// tracker uses it to know that the client that comes back is the
+    /// client that was there before.
+    pub fn with_tracker_id(identifier: &str) -> Tracker {
+        let mut behaviour = Behaviour::ordinary(1800);
+        behaviour.tracker_id = Some(identifier.to_string());
+        Tracker::start_inner(behaviour)
     }
 
     /// Start a tracker that refuses every client.
@@ -60,7 +142,9 @@ impl Tracker {
     /// that wants to know that the client fails over to the next tier
     /// of the trackers puts one of these in the first tier.
     pub fn refusing() -> Tracker {
-        Tracker::start_inner(1800, true, false, None, 0, 0)
+        let mut behaviour = Behaviour::ordinary(1800);
+        behaviour.refuse = true;
+        Tracker::start_inner(behaviour)
     }
 
     /// Start a tracker that never answers.
@@ -70,7 +154,9 @@ impl Tracker {
     /// that a slow tracker does not hold the rest of the client back
     /// uses one of these.
     pub fn hanging() -> Tracker {
-        Tracker::start_inner(1800, false, true, None, 0, 0)
+        let mut behaviour = Behaviour::ordinary(1800);
+        behaviour.hang = true;
+        Tracker::start_inner(behaviour)
     }
 
     /// Start a tracker that warns the clients and names the size of the
@@ -80,25 +166,25 @@ impl Tracker {
     /// when the tracker is not happy with the client, and the size of
     /// the swarm is what the tracker knows about it.
     pub fn warning(message: &str, seeders: u64, leechers: u64) -> Tracker {
-        Tracker::start_inner(
-            1800,
-            false,
-            false,
-            Some(message.to_string()),
-            seeders,
-            leechers,
-        )
+        let mut behaviour = Behaviour::ordinary(1800);
+        behaviour.warning = Some(message.to_string());
+        behaviour.complete = seeders;
+        behaviour.incomplete = leechers;
+        Tracker::start_inner(behaviour)
     }
 
     /// Start the tracker with the given behaviour.
-    fn start_inner(
-        interval: u64,
-        refuse: bool,
-        hang: bool,
-        warning: Option<String>,
-        complete: u64,
-        incomplete: u64,
-    ) -> Tracker {
+    fn start_inner(behaviour: Behaviour) -> Tracker {
+        let Behaviour {
+            interval,
+            refuse,
+            hang,
+            warning,
+            complete,
+            incomplete,
+            min_interval,
+            tracker_id,
+        } = behaviour;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -106,17 +192,25 @@ impl Tracker {
         let thread_stop = std::sync::Arc::clone(&stop);
         let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let announcements: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+        let tracker_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lefts: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
         let requested: Arc<std::sync::atomic::AtomicBool> =
             Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release: Arc<std::sync::atomic::AtomicBool> =
             Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_events = Arc::clone(&events);
         let thread_announcements = Arc::clone(&announcements);
+        let thread_tracker_ids = Arc::clone(&tracker_ids);
+        let thread_lefts = Arc::clone(&lefts);
         let thread_complete = complete;
         let thread_incomplete = incomplete;
         let thread_requested = Arc::clone(&requested);
         let thread_release = Arc::clone(&release);
         let thread_warning = warning;
+        let thread_min_interval = min_interval;
+        // The identifier is a text: the thread that answers and the
+        // tracker that the test holds keep one each.
+        let thread_tracker_id = tracker_id.clone();
         let handle = std::thread::spawn(move || {
             // The peers that announced themselves, by their address.
             let mut peers: Vec<[u8; 6]> = Vec::new();
@@ -163,6 +257,20 @@ impl Tracker {
                 if let Ok(mut events) = thread_events.lock() {
                     events.push(event_of_the_request(&text));
                 }
+                // The identifier that the client sends back: the
+                // tracker gave it with the answer of the last
+                // announcement.
+                if let Some(id) = tracker_id_of_the_request(&text) {
+                    if let Ok(mut ids) = thread_tracker_ids.lock() {
+                        ids.push(id);
+                    }
+                }
+                // The number of the bytes that the client still needs.
+                if let Some(left) = left_of_the_request(&text) {
+                    if let Ok(mut numbers) = thread_lefts.lock() {
+                        numbers.push(left);
+                    }
+                }
                 if let Ok(mut count) = thread_announcements.lock() {
                     *count += 1;
                 }
@@ -208,9 +316,25 @@ impl Tracker {
                     );
                 }
                 body.extend_from_slice(format!("8:intervali{interval}e").as_bytes());
+                // The smallest number of the seconds between two
+                // announcements: the tracker says how often the client
+                // must not come back.
+                if let Some(minimum) = thread_min_interval {
+                    body.extend_from_slice(
+                        format!("12:min intervali{minimum}e").as_bytes(),
+                    );
+                }
                 body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
                 for known in &others {
                     body.extend_from_slice(known);
+                }
+                // The identifier that the tracker gives to the client:
+                // the client sends it back with the next announcement.
+                if let Some(identifier) = &thread_tracker_id {
+                    body.extend_from_slice(
+                        format!("10:tracker id{}:", identifier.len()).as_bytes(),
+                    );
+                    body.extend_from_slice(identifier.as_bytes());
                 }
                 // The warning of the tracker: the client has to show it
                 // to the user.
@@ -234,9 +358,13 @@ impl Tracker {
             handle: Some(handle),
             events,
             announcements,
+            tracker_ids,
+            lefts,
             interval,
             requested,
             release,
+            min_interval,
+            tracker_id,
         }
     }
 
@@ -262,6 +390,39 @@ impl Tracker {
             Ok(count) => *count,
             Err(_) => 0,
         }
+    }
+
+    /// The identifiers that the clients sent back.
+    ///
+    /// The first announcement carries no identifier: the client does
+    /// not know it before the tracker gives it.
+    pub fn tracker_ids(&self) -> Vec<String> {
+        self.tracker_ids
+            .lock()
+            .map(|ids| ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// The numbers of the bytes that the clients still need.
+    pub fn lefts(&self) -> Vec<u64> {
+        self.lefts
+            .lock()
+            .map(|numbers| numbers.clone())
+            .unwrap_or_default()
+    }
+
+    /// The smallest number of the seconds between two announcements.
+    ///
+    /// The tracker says how often the client must not come back: a
+    /// client that comes back too often is a client that the tracker
+    /// refuses.
+    pub fn min_interval(&self) -> Option<u64> {
+        self.min_interval
+    }
+
+    /// The identifier that the tracker gives to the clients.
+    pub fn tracker_id(&self) -> Option<String> {
+        self.tracker_id.clone()
     }
 
     /// Wait for the request of a client.
@@ -332,6 +493,39 @@ fn event_of_the_request(request: &str) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "none".to_string())
+}
+
+/// The number of the bytes that the client still needs.
+///
+/// The tracker uses the number to know whether the client is a seed: a
+/// client that needs nothing is a seed.
+fn left_of_the_request(request: &str) -> Option<u64> {
+    request
+        .split("&left=")
+        .nth(1)
+        .and_then(|value| {
+            value
+                .split(|character: char| character == '&' || character.is_whitespace())
+                .next()
+        })
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// The identifier that the client sent back.
+///
+/// The tracker gave the identifier with its answer, and the client
+/// sends it back with the next announcement.
+fn tracker_id_of_the_request(request: &str) -> Option<String> {
+    request
+        .split("&trackerid=")
+        .nth(1)
+        .map(|value| {
+            value
+                .split(|character: char| character == '&' || character.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
 }
 
 /// The document of a torrent of one file with the given pieces.
