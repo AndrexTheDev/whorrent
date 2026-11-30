@@ -770,20 +770,20 @@ impl Engine {
         // has no threads, there the caller drives the transfers with
         // [`Engine::tick`].
         if background_threads {
-            let engine = engine.clone();
+            let transfers = engine.clone();
             std::thread::spawn(move || {
-                while !engine.stop.load(Ordering::Relaxed) {
+                while !transfers.stop.load(Ordering::Relaxed) {
                     // The worker survives a panic: the transfers carry on
                     // and the reason is shown to the user.
                     let survived = worker_step(|| {
-                        engine.pump();
+                        transfers.pump();
                     });
                     if !survived {
-                        engine.note_failure(
+                        transfers.note_failure(
                             "the transfer worker stopped unexpectedly, resume the transfer",
                         );
                     }
-                    engine.transfer_rounds.fetch_add(1, Ordering::Relaxed);
+                    transfers.transfer_rounds.fetch_add(1, Ordering::Relaxed);
                     crate::net::sleep(WORKER_PERIOD);
                 }
             });
@@ -793,17 +793,17 @@ impl Engine {
             // the length of its timeout: the transfers of the private
             // overlay must not wait for a tracker of the public
             // network.
-            let engine = engine.clone();
+            let standard = engine.clone();
             std::thread::spawn(move || {
-                while !engine.stop.load(Ordering::Relaxed) {
+                while !standard.stop.load(Ordering::Relaxed) {
                     // The worker survives a panic: the session carries on
                     // and the reason is shown to the user.
-                    engine.standard_rounds.fetch_add(1, Ordering::Relaxed);
+                    standard.standard_rounds.fetch_add(1, Ordering::Relaxed);
                     let survived = worker_step(|| {
-                        engine.standard.tick();
+                        standard.standard.tick();
                     });
                     if !survived {
-                        engine.note_failure(
+                        standard.note_failure(
                             "the worker of the standard mode stopped unexpectedly, resume the transfer",
                         );
                     }
