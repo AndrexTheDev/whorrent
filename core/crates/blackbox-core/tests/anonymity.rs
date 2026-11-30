@@ -432,11 +432,12 @@ fn the_answer_of_one_shard_is_not_the_block_of_the_bucket() {
     }
     // The combination of the two answers holds the keyword that was asked
     // for.
+    let hash_len = blackbox_core::discovery::KEYWORD_HASH_LEN;
     let mut found = false;
     for entry in 0..db.bucket_capacity() {
         let start = entry * KEYWORD_ENTRY_LEN;
         let mut candidate = [0u8; blackbox_core::discovery::KEYWORD_HASH_LEN];
-        candidate.copy_from_slice(&combined[start..start + candidate.len()]);
+        candidate.copy_from_slice(&combined[start..start + hash_len]);
         if candidate == hash {
             found = true;
         }
@@ -447,7 +448,7 @@ fn the_answer_of_one_shard_is_not_the_block_of_the_bucket() {
     for entry in 0..db.bucket_capacity() {
         let start = entry * KEYWORD_ENTRY_LEN;
         let mut candidate = [0u8; blackbox_core::discovery::KEYWORD_HASH_LEN];
-        candidate.copy_from_slice(&answer_a[start..start + candidate.len()]);
+        candidate.copy_from_slice(&answer_a[start..start + hash_len]);
         if candidate == hash {
             leaked = true;
         }
@@ -474,8 +475,14 @@ fn a_shard_that_holds_another_index_is_refused_over_the_overlay() {
         .expect("the routing table is refreshed");
     let first = overlay_backend(&client, &shard_nodes[0], &db);
     let second = overlay_backend(&client, &shard_nodes[1], &other);
-    let error = DiscoveryClient::new(DiscoveryMode::SplitPir, vec![first, second], [5u8; 32])
-        .expect_err("the shards do not hold the same index");
+    let error = match DiscoveryClient::new(
+        DiscoveryMode::SplitPir,
+        vec![first, second],
+        [5u8; 32],
+    ) {
+        Ok(_) => panic!("the shards do not hold the same index"),
+        Err(error) => error,
+    };
     assert!(
         error.to_string().contains("directory"),
         "unexpected error: {error}"
@@ -554,8 +561,9 @@ fn the_client_refuses_to_ask_a_shard_without_a_relay() {
     backend.set_route(private);
     // The query is refused: it would reach the operator of the shard
     // directly and the operator would learn the address of the client.
+    let scalars = vec![7u8; db.bucket_count()];
     let error = backend
-        .blind_keyword_query(&vec![7u8; db.bucket_count()])
+        .blind_keyword_query(&scalars)
         .expect_err("the client does not ask a shard without a relay");
     assert!(
         error.to_string().contains("relay"),
