@@ -211,6 +211,29 @@ impl Swarm {
         true
     }
 
+    /// Tell the swarm the identifier of a peer.
+    ///
+    /// The tracker does not always name the peer: the identifier that
+    /// the peer announced in its handshake is the one that the swarm
+    /// knows.
+    pub fn set_peer_id(&mut self, address: &str, peer_id: [u8; 20]) {
+        if let Some(peer) = self.peers.get_mut(address) {
+            peer.peer_id = Some(peer_id);
+        }
+    }
+
+    /// Whether the swarm knows a peer with this identifier.
+    ///
+    /// The peer that opens the connection and the peer that the client
+    /// connected to are often the same one: the client counts a piece
+    /// twice when it does not know that, and it asks the same peer for
+    /// the same block twice.
+    pub fn knows_peer_id(&self, peer_id: &[u8; 20]) -> bool {
+        self.peers
+            .values()
+            .any(|peer| peer.peer_id.as_ref() == Some(peer_id))
+    }
+
     /// Remove a peer from the swarm.
     ///
     /// The blocks that the peer owed are given back, so that another peer

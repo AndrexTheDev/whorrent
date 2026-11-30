@@ -68,6 +68,13 @@ pub struct TorrentProgress {
 /// The number of the connections that the client takes in one round.
 pub const MAX_ACCEPTED_PEERS: usize = 8;
 
+/// The number of the messages of a peer that the client holds while it
+/// waits for the plan of the content.
+///
+/// The bound keeps a peer that floods the client from filling the
+/// memory of the client.
+pub const MAX_WAITING_MESSAGES: usize = 64;
+
 /// One torrent of the session.
 struct Torrent {
     info_hash: [u8; 20],
@@ -89,13 +96,22 @@ struct Torrent {
     connections: Vec<PeerConnection>,
     /// The identifier of the extension of the metadata of every peer.
     metadata_extension: BTreeMap<String, u8>,
-    /// The number of the ticks that have to pass before the client
-    /// announces itself to the trackers again.
+    /// The messages of the peers that arrived before the plan of the
+    /// content.
+    ///
+    /// A client that got a magnet link does not know the pieces of the
+    /// peers before the plan of the content arrives.  The messages that
+    /// arrive in the meantime are kept: a peer that sends its bitfield
+    /// once and whose bitfield is thrown away is a peer whose pieces the
+    /// client never learns about.
+    waiting: BTreeMap<String, Vec<PeerMessage>>,
     /// Whether the client has announced itself already.
     ///
     /// The first announcement says that the client starts; the ones
     /// that follow say that the client is alive.
     announced: bool,
+    /// The number of the ticks that have to pass before the client
+    /// announces itself to the trackers again.
     next_announce: u32,
     /// The number of the ticks that have to pass before the client tries
     /// a peer again.
@@ -276,6 +292,7 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                waiting: BTreeMap::new(),
                 announced: false,
                 next_announce: 0,
                 next_connect: 0,
@@ -311,6 +328,7 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                waiting: BTreeMap::new(),
                 announced: false,
                 next_announce: 0,
                 next_connect: 0,
@@ -638,6 +656,54 @@ impl Session {
                 }
             }
         });
+        // The swarm learns the identifier of the peers when their
+        // handshake was read: the tracker does not always name them.
+        if torrent.swarm.is_some() {
+            let learned: Vec<(String, [u8; 20])> = torrent
+                .connections
+                .iter()
+                .filter_map(|connection| {
+                    connection
+                        .peer_id
+                        .map(|peer_id| (connection.address.to_string(), peer_id))
+                })
+                .collect();
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for (address, peer_id) in learned {
+                    swarm.set_peer_id(&address, peer_id);
+                }
+            }
+        }
+        // The peer that opens the connection and the peer that the
+        // client connected to are often the same one: the swarm counts
+        // a piece twice when it does not know that, and it asks the
+        // same peer for the same block twice.
+        let mut duplicates: Vec<String> = Vec::new();
+        let mut seen: Vec<[u8; 20]> = Vec::new();
+        for connection in &torrent.connections {
+            let peer_id = match connection.peer_id {
+                Some(peer_id) => peer_id,
+                None => continue,
+            };
+            // The first connection of a peer is the one that the client
+            // keeps: the peer that opens the connection and the peer
+            // that the client connected to are often the same one.
+            if seen.contains(&peer_id) {
+                duplicates.push(connection.address.to_string());
+            } else {
+                seen.push(peer_id);
+            }
+        }
+        if !duplicates.is_empty() {
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for address in &duplicates {
+                    swarm.remove_peer(address);
+                }
+            }
+            torrent.connections.retain(|connection| {
+                !duplicates.contains(&connection.address.to_string())
+            });
+        }
         // A peer that is gone leaves the swarm: a peer that is not there
         // cannot answer the requests of the client, and the blocks that
         // wait for it keep the client from asking anybody else.
@@ -802,16 +868,45 @@ impl Session {
         }
         // The swarm reads the messages of the peers.
         let mut finished: Vec<(u64, Vec<u8>)> = Vec::new();
-        if let Some(swarm) = torrent.swarm.as_mut() {
+        if torrent.swarm.is_some() {
+            // The messages that arrived before the plan of the content
+            // are read first: they carry the pieces that the peer has.
+            let mut waiting = std::mem::take(&mut torrent.waiting);
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for (address, messages) in &mut waiting {
+                    for message in messages.drain(..) {
+                        if let Ok(replies) = swarm.apply(address, &message) {
+                            requests
+                                .extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                        }
+                    }
+                }
+                for (address, message) in &answers {
+                    if matches!(message, PeerMessage::Extended { .. }) {
+                        continue;
+                    }
+                    if let Ok(replies) = swarm.apply(address, message) {
+                        requests
+                            .extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                    }
+                }
+                finished = swarm.take_finished_pieces();
+            }
+        } else {
+            // The plan of the content is not known yet: the messages of
+            // the peers are kept until it is.
             for (address, message) in &answers {
                 if matches!(message, PeerMessage::Extended { .. }) {
                     continue;
                 }
-                if let Ok(replies) = swarm.apply(address, message) {
-                    requests.extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                let held = torrent
+                    .waiting
+                    .entry(address.clone())
+                    .or_default();
+                if held.len() < MAX_WAITING_MESSAGES {
+                    held.push(message.clone());
                 }
             }
-            finished = swarm.take_finished_pieces();
         }
         // The pieces that are whole are written into the store.
         if !finished.is_empty() {
