@@ -527,7 +527,9 @@ mod tests {
         let mut out = Vec::new();
         out.push(b'd');
         out.extend_from_slice(b"8:intervali1800e");
-        out.extend_from_slice(b"5:peers6:");
+        // The peers are written in the compact form: six bytes for
+        // every peer, and the string holds both of them.
+        out.extend_from_slice(b"5:peers12:");
         out.extend_from_slice(&[192, 168, 1, 2, 0x1a, 0x0b]);
         out.extend_from_slice(&[10, 0, 0, 3, 0x00, 0x50]);
         out.extend_from_slice(b"8:completei3e");
@@ -574,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_tracker_that_refuses_says_why() {
-        let out = b"d14:failure reason27:content not availableee";
+        let out = b"d14:failure reason21:content not availablee";
         let error = parse_http_answer(out).unwrap_err();
         assert!(error.to_string().contains("content not available"));
     }

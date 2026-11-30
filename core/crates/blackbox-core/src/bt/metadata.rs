@@ -140,7 +140,9 @@ pub fn encode_data(piece: u32, total_size: u32, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"5:piecei");
     out.extend_from_slice(piece.to_string().as_bytes());
     out.push(b'e');
-    out.extend_from_slice(b"9:total_sizei");
+    // The key "total_size" is ten bytes long: a document that names it
+    // with nine is not a document of this format.
+    out.extend_from_slice(b"10:total_sizei");
     out.extend_from_slice(total_size.to_string().as_bytes());
     out.push(b'e');
     out.push(b'e');

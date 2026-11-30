@@ -649,13 +649,14 @@ mod tests {
         let info = metainfo_bytes(&document);
         assert_eq!(metainfo.info_hash, sha1::digest(&info));
         // A document whose info dictionary names another length gives
-        // another identifier.
+        // another identifier.  The length stays one that needs the same
+        // number of pieces, so that the document is still a document.
         let mut other = document.clone();
         let position = other
             .windows(9)
             .position(|window| window == b"6:lengthi")
             .unwrap();
-        other[position + 9] = b'9';
+        other[position + 14] = b'1';
         assert_ne!(metainfo.info_hash, parse(&other).unwrap().info_hash);
     }
 
@@ -671,7 +672,7 @@ mod tests {
     /// document, and the length that the document declares for it.
     fn pieces_field(document: &[u8]) -> (usize, usize) {
         let position = document
-            .windows(9)
+            .windows(8)
             .position(|window| window == b"6:pieces")
             .unwrap();
         // The document writes the length of the string right after the

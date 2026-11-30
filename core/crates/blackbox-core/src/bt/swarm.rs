@@ -191,6 +191,14 @@ impl Swarm {
     pub fn add_peer(&mut self, address: impl Into<String>, peer_id: Option<[u8; 20]>) -> bool {
         let address = address.into();
         if self.peers.contains_key(&address) {
+            // The identifier of a peer is learned when its handshake is
+            // read: a peer that was known by its address alone gets its
+            // identifier here.
+            if let Some(peer) = self.peers.get_mut(&address) {
+                if peer.peer_id.is_none() {
+                    peer.peer_id = peer_id;
+                }
+            }
             return false;
         }
         if self.peers.len() >= MAX_PEERS {
@@ -634,6 +642,21 @@ mod tests {
         assert_eq!(swarm.peer_count(), 1);
         assert!(swarm.remove_peer("127.0.0.1:6881").is_some());
         assert_eq!(swarm.peer_count(), 0);
+    }
+
+    #[test]
+    fn the_identifier_of_a_peer_arrives_with_its_handshake() {
+        let mut swarm = Swarm::new(sample());
+        // The tracker announces a peer by its address only.
+        assert!(swarm.add_peer("127.0.0.1:6881", None));
+        // The handshake of the peer names it.
+        assert!(!swarm.add_peer("127.0.0.1:6881", Some([7u8; 20])));
+        let peer = swarm.peers().next().unwrap();
+        assert_eq!(peer.peer_id, Some([7u8; 20]));
+        // The identifier of a peer is not replaced by another one.
+        assert!(!swarm.add_peer("127.0.0.1:6881", Some([9u8; 20])));
+        let peer = swarm.peers().next().unwrap();
+        assert_eq!(peer.peer_id, Some([7u8; 20]));
     }
 
     #[test]

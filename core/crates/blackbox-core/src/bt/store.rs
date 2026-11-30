@@ -482,7 +482,10 @@ mod tests {
         info.extend_from_slice(b"d6:lengthi100e4:path5:a.bine");
         // The path of the second file is a list of the parts of the
         // path, as the protocol asks for.
-        info.extend_from_slice(b"d6:lengthi60e4:pathl3:sub4:b.bine");
+        info.extend_from_slice(b"d6:lengthi60e4:pathl3:sub5:b.bine");
+        // The dictionary of the file is closed, and then the list of
+        // the files, before the keys that follow.
+        info.extend_from_slice(b"e");
         info.extend_from_slice(b"e");
         info.extend_from_slice(b"4:name6:sample");
         info.extend_from_slice(b"12:piece lengthi64e");
@@ -614,7 +617,7 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(5)
+            .windows(4)
             .position(|window| window == b"120:")
             .unwrap()
             + 4;
@@ -679,7 +682,7 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(5)
+            .windows(4)
             .position(|window| window == b"120:")
             .unwrap()
             + 4;

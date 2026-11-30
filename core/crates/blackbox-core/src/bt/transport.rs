@@ -143,6 +143,17 @@ pub struct PeerConnection {
     /// The identifier of the content that the peer named in its
     /// handshake.
     remote_info_hash: Option<[u8; 20]>,
+    /// Whether the peer speaks the extension protocol (BEP 10).
+    ///
+    /// The peer announces it in the reserved bytes of its handshake: a
+    /// peer that does not speak it must not be sent the extended
+    /// handshake of the client.
+    remote_extensions: bool,
+    /// Whether the client already sent its extended handshake.
+    ///
+    /// The handshake is sent once for every peer: a peer that receives
+    /// it twice does not answer twice.
+    extended_sent: bool,
     /// The attempt to open the socket.
     connector: Option<ConnectResult>,
     /// The number of the polls that the connection may take before it is
@@ -213,6 +224,8 @@ impl PeerConnection {
             local_peer_id: peer_id,
             expected_hash: Some(info_hash),
             remote_info_hash: None,
+            remote_extensions: false,
+            extended_sent: false,
             polls: 0,
             connector: Some(receiver),
         })
@@ -245,6 +258,8 @@ impl PeerConnection {
             local_peer_id: peer_id,
             expected_hash: None,
             remote_info_hash: None,
+            remote_extensions: false,
+            extended_sent: false,
             polls: 0,
             connector: None,
         })
@@ -260,6 +275,19 @@ impl PeerConnection {
         self.remote_info_hash
     }
 
+    /// Whether the peer speaks the extension protocol (BEP 10).
+    pub fn remote_supports_extensions(&self) -> bool {
+        self.remote_extensions
+    }
+
+    /// Whether the client still has to send its extended handshake.
+    ///
+    /// The handshake is only sent to a peer that speaks the extension
+    /// protocol, and it is only sent once.
+    pub fn needs_extended_handshake(&self) -> bool {
+        self.remote_extensions && !self.extended_sent
+    }
+
     /// The messages that the peer sent and that were not taken yet.
     pub fn take_messages(&mut self) -> Vec<PeerMessage> {
         self.messages.drain(..).collect()
@@ -267,6 +295,13 @@ impl PeerConnection {
 
     /// Write a message to the peer.
     pub fn send(&mut self, message: &PeerMessage) -> Result<()> {
+        if let PeerMessage::Extended { id, .. } = message {
+            if *id == peer::EXTENDED_HANDSHAKE_ID {
+                // The extended handshake is sent once: a peer that
+                // receives it twice does not answer twice.
+                self.extended_sent = true;
+            }
+        }
         self.outgoing.push_back(message.encode());
         Ok(())
     }
@@ -422,6 +457,9 @@ impl PeerConnection {
             }
             self.peer_id = Some(handshake.peer_id);
             self.remote_info_hash = Some(handshake.info_hash);
+            // The peer announces the extensions that it speaks in the
+            // reserved bytes of its handshake.
+            self.remote_extensions = handshake.supports_extensions();
             self.incoming.drain(..peer::HANDSHAKE_LEN);
             // The client answers a peer that opened the connection: the
             // handshake is a dialogue, and a peer that waits for the
@@ -670,7 +708,7 @@ mod tests {
 
     #[test]
     fn the_answer_of_a_tracker_is_read() {
-        let body = b"d8:intervali1800e5:peers6:\x01\x02\x03\x04\x00\x50ee";
+        let body = b"d8:intervali1800e5:peers6:\x01\x02\x03\x04\x00\x50e";
         let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
         answer.extend_from_slice(body.len().to_string().as_bytes());
         answer.extend_from_slice(b"\r\n\r\n");
@@ -775,6 +813,89 @@ mod tests {
         let answer = peer.join().unwrap();
         assert_eq!(answer.info_hash, [7u8; 20]);
         assert_eq!(answer.peer_id, [9u8; 20]);
+    }
+
+    #[test]
+    fn a_peer_that_speaks_the_extensions_is_told_that_the_client_speaks_them_too() {
+        // A peer that announces the extension protocol expects the
+        // extended handshake of the client: a peer that does not get it
+        // does not send the plan of a magnet link.
+        let listener = PeerListener::bind(0).unwrap();
+        let port = listener.port();
+        let handle = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .write_all(
+                    &peer::Handshake::new([7u8; 20], [3u8; 20])
+                        .with_extensions()
+                        .encode(),
+                )
+                .unwrap();
+            let mut answer = [0u8; peer::HANDSHAKE_LEN];
+            socket.read_exact(&mut answer).unwrap();
+        });
+        let mut connection = None;
+        for _ in 0..100 {
+            if let Some((address, stream)) = listener.accept().unwrap() {
+                connection = Some(PeerConnection::accept(stream, address, [9u8; 20]).unwrap());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut connection = connection.expect("the peer was taken");
+        for _ in 0..100 {
+            if connection.poll().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The peer speaks the extension protocol, therefore the client
+        // has to send its extended handshake.
+        assert!(connection.remote_supports_extensions());
+        assert!(connection.needs_extended_handshake());
+        connection
+            .send(&peer::PeerMessage::Extended {
+                id: peer::EXTENDED_HANDSHAKE_ID,
+                payload: peer::encode_extended_handshake(None, peer::CLIENT_VERSION),
+            })
+            .unwrap();
+        // The handshake is sent once for every peer.
+        assert!(!connection.needs_extended_handshake());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_peer_that_does_not_speak_the_extensions_is_not_asked_for_them() {
+        // A peer that does not announce the extension protocol must not
+        // receive the extended handshake of the client.
+        let listener = PeerListener::bind(0).unwrap();
+        let port = listener.port();
+        let handle = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .write_all(&peer::Handshake::new([7u8; 20], [3u8; 20]).encode())
+                .unwrap();
+            let mut answer = [0u8; peer::HANDSHAKE_LEN];
+            socket.read_exact(&mut answer).unwrap();
+        });
+        let mut connection = None;
+        for _ in 0..100 {
+            if let Some((address, stream)) = listener.accept().unwrap() {
+                connection = Some(PeerConnection::accept(stream, address, [9u8; 20]).unwrap());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut connection = connection.expect("the peer was taken");
+        for _ in 0..100 {
+            if connection.poll().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!connection.remote_supports_extensions());
+        assert!(!connection.needs_extended_handshake());
+        handle.join().unwrap();
     }
 
     #[test]

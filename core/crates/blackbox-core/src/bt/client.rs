@@ -477,7 +477,9 @@ impl Session {
                     if let Some(torrent) = self.torrents.get_mut(&hash) {
                         if torrent.connections.len() < crate::bt::swarm::MAX_PEERS {
                             if let Some(swarm) = torrent.swarm.as_mut() {
-                                swarm.add_peer(address.to_string(), None);
+                                // The handshake was read: the peer has an
+                                // identifier, and the swarm keeps it.
+                                swarm.add_peer(address.to_string(), connection.peer_id);
                             }
                             torrent.connections.push(connection);
                         }
@@ -534,6 +536,20 @@ impl Session {
             }
         }
         let mut requests: Vec<(String, PeerMessage)> = Vec::new();
+        // The client sends its extended handshake to the peers that
+        // speak the extension protocol: a peer that does not read it
+        // does not know that the client speaks it, and a peer that does
+        // not know it does not send the plan of a magnet link.
+        let metadata_size = torrent.info_bytes.as_ref().map(|bytes| bytes.len() as u64);
+        for connection in &mut torrent.connections {
+            if connection.needs_extended_handshake() {
+                let payload = peer::encode_extended_handshake(metadata_size, peer::CLIENT_VERSION);
+                connection.send(&PeerMessage::Extended {
+                    id: peer::EXTENDED_HANDSHAKE_ID,
+                    payload,
+                })?;
+            }
+        }
         // The extended handshake names the extensions of the peer, and
         // the extension of the metadata carries the plan of a magnet
         // link.
@@ -688,17 +704,23 @@ impl Session {
                 connection.send(&message)?;
             }
         }
-        // The client asks a peer for the plan of a magnet link.
+        // The client asks a peer for the plan of a magnet link.  The
+        // message carries the identifier that the client announced in
+        // its extended handshake: the peer reads the identifier of the
+        // client in the handshake of the client, and not the one that
+        // the client reads in the handshake of the peer.
         if torrent.metainfo.is_none() {
             for connection in &mut torrent.connections {
                 let address = connection.address.to_string();
-                let extension = torrent.metadata_extension.get(&address).copied();
-                if let Some(extension) = extension {
+                // The peer has to speak the extension protocol, and the
+                // client has to have told it that it does.
+                let known = torrent.metadata_extension.contains_key(&address);
+                if known && connection.remote_supports_extensions() {
                     let next = torrent.collector.as_ref().and_then(|c| c.next_piece());
                     if let Some(piece) = next {
                         let payload = crate::bt::metadata::encode_request(piece);
                         connection.send(&PeerMessage::Extended {
-                            id: extension,
+                            id: peer::METADATA_EXTENSION_ID,
                             payload,
                         })?;
                     }
@@ -989,6 +1011,7 @@ fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::bt::bencode::Value;
+    use std::io::{Read, Write};
 
     /// The bytes of the info dictionary of the sample.
     fn info_bytes() -> Vec<u8> {
@@ -1073,6 +1096,65 @@ mod tests {
             .unwrap();
         session.torrents.insert(hash, torrent);
         assert!(session.torrents.get(&hash).unwrap().metainfo.is_some());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_peer_that_opens_a_connection_keeps_its_identifier_and_is_told_about_the_extensions() {
+        // The peer that opens the connection sends its handshake first:
+        // the client answers it, puts the peer into the swarm of the
+        // content that the peer named and tells it that the client
+        // speaks the extension protocol.
+        let directory = std::env::temp_dir().join("blackbox-client-accepted");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&sample()).unwrap();
+        let port = session.port();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(
+                &peer::Handshake::new(hash, [5u8; 20])
+                    .with_extensions()
+                    .encode(),
+            )
+            .unwrap();
+        // The client reads the handshake of the peer in its rounds.
+        for _ in 0..50 {
+            session.tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The peer is in the swarm of the content, with the identifier
+        // of its own handshake.
+        let torrent = session.torrents.get(&hash).unwrap();
+        let swarm = torrent.swarm.as_ref().unwrap();
+        let peers: Vec<&crate::bt::swarm::SwarmPeer> = swarm.peers().collect();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].peer_id, Some([5u8; 20]));
+        // The client answered the handshake of the peer.
+        let mut answer = [0u8; peer::HANDSHAKE_LEN];
+        socket.read_exact(&mut answer).unwrap();
+        let answer = peer::Handshake::decode(&answer).unwrap();
+        assert_eq!(answer.info_hash, hash);
+        // The client told the peer that it speaks the extension
+        // protocol: the message is the length, the identifier of the
+        // extension protocol and the body of the handshake.
+        let mut length = [0u8; 4];
+        socket.read_exact(&mut length).unwrap();
+        let length = u32::from_be_bytes(length) as usize;
+        assert!(length > 1);
+        let mut body = vec![0u8; length];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(body[0], peer::EXTENDED_HANDSHAKE_ID);
+        let handshake = peer::parse_extended_handshake(&body[1..]).unwrap();
+        assert_eq!(
+            handshake.extension("ut_metadata"),
+            Some(peer::METADATA_EXTENSION_ID)
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 

@@ -41,6 +41,16 @@ pub const MAX_MESSAGE_LEN: usize = 131_085;
 /// The identifier of the message that carries the extended handshake.
 pub const EXTENDED_HANDSHAKE_ID: u8 = 0;
 
+/// The identifier of the extension of the metadata of BEP 9.
+///
+/// The identifier is the one that every client of the protocol names
+/// the extension with: a peer that reads the handshake of the client
+/// learns the number from it and answers with that number.
+pub const METADATA_EXTENSION_ID: u8 = 1;
+
+/// The version of the client, as the extended handshake names it.
+pub const CLIENT_VERSION: &str = "BlackBox 1.0";
+
 /// The handshake of the peer protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handshake {
@@ -266,8 +276,9 @@ impl PeerMessage {
                 body.push(*id);
                 body.extend_from_slice(payload);
             }
-            PeerMessage::Unknown { id, payload } => {
-                body.push(*id);
+            PeerMessage::Unknown { payload, .. } => {
+                // The identifier of the message is written by the code
+                // below: the body of the message is the payload alone.
                 body.extend_from_slice(payload);
             }
         }
@@ -554,6 +565,49 @@ impl ExtendedHandshake {
     }
 }
 
+/// Build the extended handshake of BEP 10.
+///
+/// The body of the message is a bencoded dictionary that names the
+/// extensions that the client speaks, the size of the plan of the
+/// content and the version of the client.  A peer that does not read
+/// the handshake of the client does not know that the client speaks the
+/// protocol of the extensions, and a peer that does not know it sends
+/// nothing: the plan of a magnet link never arrives.
+///
+/// The size of the plan is only named when the client knows it: a
+/// client that is still collecting the plan does not know how many
+/// bytes it has.
+pub fn encode_extended_handshake(metadata_size: Option<u64>, version: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'd');
+    // The map of the extensions names the identifier that the client
+    // uses for the extension of the metadata.  The keys of a dictionary
+    // are written in the order of their bytes.
+    out.extend_from_slice(b"1:m");
+    out.push(b'd');
+    out.extend_from_slice(b"11:ut_metadata");
+    out.extend_from_slice(b"i");
+    out.extend_from_slice(METADATA_EXTENSION_ID.to_string().as_bytes());
+    out.push(b'e');
+    out.push(b'e');
+    if let Some(size) = metadata_size {
+        // The size of the plan is named on its own: a peer that has the
+        // plan sends it in pieces of that size.  The key
+        // "metadata_size" is thirteen bytes long.
+        out.extend_from_slice(b"13:metadata_size");
+        out.extend_from_slice(b"i");
+        out.extend_from_slice(size.to_string().as_bytes());
+        out.push(b'e');
+    }
+    // The version of the client.
+    out.extend_from_slice(b"1:v");
+    out.extend_from_slice(version.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(version.as_bytes());
+    out.push(b'e');
+    out
+}
+
 /// Read the extended handshake of BEP 10.
 ///
 /// The body of the message is a bencoded dictionary.  A peer that sends
@@ -761,11 +815,13 @@ mod tests {
 
     #[test]
     fn a_message_with_a_broken_body_is_refused() {
-        // The message of a piece index holds four bytes.
-        let broken = vec![0, 0, 0, 5, 4, 1, 2];
+        // The message of a piece index holds four bytes: the message
+        // below announces three of them.
+        let broken = vec![0, 0, 0, 4, 4, 1, 2, 3];
         assert!(decode(&broken).is_err());
-        // The message of a request holds twelve bytes.
-        let broken = vec![0, 0, 0, 5, 6, 1, 2];
+        // The message of a request holds twelve bytes: the message
+        // below announces eleven of them.
+        let broken = vec![0, 0, 0, 12, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         assert!(decode(&broken).is_err());
     }
 
@@ -792,11 +848,34 @@ mod tests {
     #[test]
     fn the_extended_handshake_names_the_extensions_of_the_peer() {
         // The handshake of a peer that speaks the metadata extension.
-        let payload = b"d1:m11:ut_metadatai2e12:metadata_sizei1000e1:v12:BlackBox 1.0ee";
+        let payload = b"d1:md11:ut_metadatai2ee13:metadata_sizei1000e1:v12:BlackBox 1.0e";
         let handshake = parse_extended_handshake(payload).unwrap();
         assert_eq!(handshake.extension("ut_metadata"), Some(2));
         assert_eq!(handshake.client.as_deref(), Some("BlackBox 1.0"));
         assert_eq!(handshake.metadata_size, Some(1000));
+    }
+
+    #[test]
+    fn the_extended_handshake_of_the_client_travels_and_is_read_back() {
+        // The handshake of the client names the extension of the
+        // metadata, the size of the plan and the version of the client.
+        let payload = encode_extended_handshake(Some(1000), CLIENT_VERSION);
+        let handshake = parse_extended_handshake(&payload).unwrap();
+        assert_eq!(
+            handshake.extension("ut_metadata"),
+            Some(METADATA_EXTENSION_ID)
+        );
+        assert_eq!(handshake.client.as_deref(), Some(CLIENT_VERSION));
+        assert_eq!(handshake.metadata_size, Some(1000));
+        // A client that does not know the size of the plan does not
+        // name it: the peer sends the plan anyway.
+        let payload = encode_extended_handshake(None, CLIENT_VERSION);
+        let handshake = parse_extended_handshake(&payload).unwrap();
+        assert_eq!(
+            handshake.extension("ut_metadata"),
+            Some(METADATA_EXTENSION_ID)
+        );
+        assert_eq!(handshake.metadata_size, None);
     }
 
     #[test]

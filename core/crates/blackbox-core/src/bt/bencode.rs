@@ -378,7 +378,10 @@ mod tests {
 
     #[test]
     fn every_type_of_the_format_is_read() {
-        let value = decode(b"i42e4:spaml6:abcdefli1ei2eee").unwrap();
+        // A document holds exactly one value: the document of the test
+        // is a list that holds a number, a string, another string and a
+        // list of numbers.
+        let value = decode(b"li42e4:spam6:abcdefli1ei2eee").unwrap();
         assert_eq!(
             value,
             Value::List(vec![
@@ -447,9 +450,11 @@ mod tests {
 
     #[test]
     fn a_document_that_is_nested_too_deeply_is_refused() {
-        let deep = format!("{}1:e{}", "l".repeat(MAX_DEPTH + 2), "e".repeat(MAX_DEPTH + 1));
+        // A list that holds a list that holds a list: the depth of the
+        // nesting is bounded.
+        let deep = format!("{}{}", "l".repeat(MAX_DEPTH + 2), "e".repeat(MAX_DEPTH + 2));
         assert!(decode(deep.as_bytes()).is_err());
-        let shallow = format!("{}1:e{}", "l".repeat(8), "e".repeat(7));
+        let shallow = format!("{}{}", "l".repeat(8), "e".repeat(8));
         assert!(decode(shallow.as_bytes()).is_ok());
     }
 
