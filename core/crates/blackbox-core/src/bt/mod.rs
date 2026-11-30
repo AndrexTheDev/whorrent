@@ -35,6 +35,8 @@ pub mod piece;
 pub mod sha1;
 pub mod store;
 pub mod swarm;
+#[cfg(test)]
+pub mod testkit;
 pub mod tracker;
 pub mod transport;
 
