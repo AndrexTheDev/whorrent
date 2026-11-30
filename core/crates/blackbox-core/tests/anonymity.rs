@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use blackbox_core::discovery::{
-    IndexSlot, OverlayShard, PirBackend, ShardDb, ShardHandler, KEYWORD_ENTRY_LEN,
+    DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, PirBackend, ShardDb, ShardHandler,
+    KEYWORD_ENTRY_LEN,
 };
 use blackbox_core::net::{Net, SimNetwork};
 use blackbox_core::node::{Node, NodeConfig};
@@ -207,8 +208,8 @@ fn the_discovery_plane_does_not_hand_out_the_catalogue() {
     }
 }
 
-/// Build a small overlay: a directory, a shard, a client and the relays.
-fn overlay_for_the_blind_query() -> (SimNetwork, Vec<Arc<Node>>, Arc<Node>, Arc<Node>) {
+/// Build a small overlay: a directory, the shards, a client and the relays.
+fn overlay_for_the_blind_query(shards: usize) -> (SimNetwork, Vec<Arc<Node>>, Vec<Arc<Node>>, Arc<Node>) {
     let network = SimNetwork::new([23u8; 32]);
     let config = NodeConfig {
         padding: PaddingPolicy::None,
@@ -217,7 +218,7 @@ fn overlay_for_the_blind_query() -> (SimNetwork, Vec<Arc<Node>>, Arc<Node>, Arc<
         private_hops: 1,
         request_timeout: Duration::from_secs(4),
     };
-    // Nine nodes: the directory, the shard, the client and six relays.
+    // Nine nodes: the directory, the shards, the client and the relays.
     // The relays are the ones that carry the blind query, so there is
     // always a spare one for the safety route and for the reply path.
     let mut nodes: Vec<Arc<Node>> = Vec::new();
@@ -236,7 +237,7 @@ fn overlay_for_the_blind_query() -> (SimNetwork, Vec<Arc<Node>>, Arc<Node>, Arc<
         nodes.push(Arc::new(node));
     }
     let directory = nodes[0].clone();
-    let shard = nodes[1].clone();
+    let shard_nodes: Vec<Arc<Node>> = (1..=shards).map(|index| nodes[index].clone()).collect();
     let client = nodes[8].clone();
     for node in &nodes {
         node.set_directory(directory.identity.info.clone());
@@ -260,22 +261,11 @@ fn overlay_for_the_blind_query() -> (SimNetwork, Vec<Arc<Node>>, Arc<Node>, Arc<
             node.set_pump(pump.clone());
         }
     }
-    (network, nodes, shard, client)
+    (network, nodes, shard_nodes, client)
 }
 
-#[test]
-fn the_blind_query_travels_through_the_overlay() {
-    // The operator of a shard must not learn the address of the client.
-    // It sees the address of a relay: the blind query travels over a
-    // compiled private route, exactly like the chunks of a content.
-    //
-    // The regression builds a small overlay, asks a shard for the block
-    // of a bucket and reads the log of the simulated network: the shard
-    // has to be reached by a relay, and the client must never talk to it
-    // directly.
-    let (network, nodes, shard_node, client) = overlay_for_the_blind_query();
-
-    // The shard holds a small index and answers the blind queries of it.
+/// A small index with eight slots and eight keywords.
+fn small_index() -> Arc<ShardDb> {
     let mut slots = Vec::new();
     let mut keywords = std::collections::HashMap::new();
     for index in 0..8u32 {
@@ -289,26 +279,49 @@ fn the_blind_query_travels_through_the_overlay() {
         ));
         keywords.insert(format!("file{index}"), index);
     }
-    let db = Arc::new(ShardDb::build(slots, &keywords));
-    shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
+    Arc::new(ShardDb::build(slots, &keywords))
+}
 
+/// Ask a shard over the overlay and return the backend of the client.
+fn overlay_backend(
+    client: &Arc<Node>,
+    shard_node: &Arc<Node>,
+    db: &Arc<ShardDb>,
+) -> Arc<OverlayShard> {
+    shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
     // The shard publishes a private route.  The blind query travels over
     // it, so the operator of the shard is reached by a relay.
     let route = shard_node
         .publish_private_route(1)
         .expect("the shard publishes its route");
-    client
-        .refresh_routing_table()
-        .expect("the routing table is refreshed");
     let private = client
         .fetch_private_route(route.route_id)
         .expect("the route of the shard is fetched");
-
     let backend = Arc::new(OverlayShard::new(
         client.clone(),
         shard_node.identity.info.clone(),
     ));
     backend.set_route(private);
+    backend
+}
+
+#[test]
+fn the_blind_query_travels_through_the_overlay() {
+    // The operator of a shard must not learn the address of the client.
+    // It sees the address of a relay: the blind query travels over a
+    // compiled private route, exactly like the chunks of a content.
+    //
+    // The regression builds a small overlay, asks a shard for the block
+    // of a bucket and reads the log of the simulated network: the shard
+    // has to be reached by a relay, and the client must never talk to it
+    // directly.
+    let (network, nodes, shard_nodes, client) = overlay_for_the_blind_query(1);
+    let shard_node = shard_nodes[0].clone();
+    let db = small_index();
+    client
+        .refresh_routing_table()
+        .expect("the routing table is refreshed");
+    let backend = overlay_backend(&client, &shard_node, &db);
 
     // Only the traffic of the query itself is of interest here.
     network.clear_log();
@@ -352,6 +365,32 @@ fn the_blind_query_travels_through_the_overlay() {
             "the shard is only reached by the nodes of the overlay"
         );
     }
+}
+
+#[test]
+fn the_split_pir_stays_split_over_the_overlay() {
+    // The transport of the query does not change the construction of the
+    // split PIR: the two shards answer blind, the client combines the two
+    // answers, and the keyword is found.  The two shards are independent
+    // operators - two nodes of the overlay with two routes of their own.
+    let (_network, _nodes, shard_nodes, client) = overlay_for_the_blind_query(2);
+    let db = small_index();
+    client
+        .refresh_routing_table()
+        .expect("the routing table is refreshed");
+    let mut backends: Vec<Arc<dyn PirBackend>> = Vec::new();
+    for shard_node in &shard_nodes {
+        let backend = overlay_backend(&client, shard_node, &db);
+        backends.push(backend);
+    }
+    let discovery = DiscoveryClient::new(DiscoveryMode::SplitPir, backends, [5u8; 32])
+        .expect("the client accepts the two shards");
+    let slot = discovery
+        .resolve_keyword("file3")
+        .expect("the keyword is found through the overlay");
+    assert_eq!(slot.magnet[0], 3, "the slot of the keyword is the one that was asked for");
+    // A keyword that is not in the index is not found.
+    assert!(discovery.resolve_keyword("unknown").is_err());
 }
 
 #[test]
