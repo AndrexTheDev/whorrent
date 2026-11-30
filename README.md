@@ -138,6 +138,14 @@ server* lattice PIR with client hints is **not** implemented; the code returns
 keyword hash sent to one operator) exists, is labelled as such in the user
 interface and is never used silently.
 
+The blind query hides the **keyword** and nothing else.  A shard is
+reached over TCP today, so the operator of a shard sees the address of the
+client, the size of the query and the time of the query.  The keyword stays
+hidden, but the address does not, and an operator that keeps it can link
+every query of the same client together.  The blind query has to travel
+inside the overlay, the way the chunks travel; the
+[roadmap](#roadmap) names that work.
+
 The operators are not trusted to be well behaved.  The size of the index is
 a number of the shard, and it decides the size of the blind query (one
 scalar per slot), so the client refuses an index that announces more than
@@ -878,8 +886,15 @@ These are not footnotes, they are the most important part of this document.
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-9. **The index operator learns the timing and the size of every query.**
-   Blind queries hide the keyword, not the traffic pattern.
+9. **The operator of an index shard learns the address of the client.**
+   The blind query hides the **keyword**: a shard sees a vector that is
+   distributed independently of what was asked for.  It sees everything
+   else.  A shard is reached over TCP today, so the operator sees the
+   address of the client, the size of the query and the time of the
+   query; the address is the strongest of the three, because an operator
+   that keeps it can link every query of the same client together.  The
+   blind query has to travel inside the overlay, the way the chunks
+   travel, and that is not implemented yet.
 10. **The content distribution of the overlay is not implemented.**
    There is no swarming, no piece selection and no incentive mechanism
    there; a single seeder serves the chunks.  A swarm is not only a
@@ -1018,7 +1033,7 @@ text claims something that the client does not do.
 
 | Property | How | Limit |
 |---|---|---|
-| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators |
+| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators, and the operator still sees the address of the client and the traffic pattern |
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
 | The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |

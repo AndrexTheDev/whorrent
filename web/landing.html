@@ -190,6 +190,15 @@
                 other classical anonymity network.
             </li>
             <li>
+                The operator of an index shard sees the <strong>address of
+                the client</strong>.  The blind query hides the keyword
+                and nothing else: the operator also sees the size of the
+                query and the time of it, and the address lets it link
+                every query of the same client together.  The blind query
+                has to travel inside the overlay, the way the chunks
+                travel, and that is not implemented yet.
+            </li>
+            <li>
                 It does <strong>not</strong> guarantee anonymity.  Privacy,
                 overhead and latency cannot all be low at the same time,
                 and even the overlay has limits that are written down
