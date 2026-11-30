@@ -1574,7 +1574,8 @@ mod tests {
         // The key that says that the torrent is private stands before
         // the end of the plan of the content.
         let end = private.len() - 2;
-        private[end..].copy_from_slice(b"7:privatei1eee");
+        private.truncate(end);
+        private.extend_from_slice(b"7:privatei1eee");
         let hash = session.add_metainfo(&private).unwrap();
         let torrent = session.torrents.get(&hash).unwrap();
         assert!(!uses_the_table(torrent));
