@@ -389,6 +389,16 @@ impl Swarm {
                 }
                 out.push(PeerMessage::NotInterested);
             }
+            // A client that does not want the pieces of a peer does not
+            // serve them: it chokes the peer, so that the blocks of the
+            // peer wait in the queue of the peer.
+            let peer = self.peers.get(address).expect("the peer is there");
+            if !peer.choking {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.choking = true;
+                }
+                out.push(PeerMessage::Choke);
+            }
         }
         // The client lets the peer download from it when the peer is
         // interested and the client has something to share.  A client
@@ -457,6 +467,13 @@ impl Swarm {
         for (address, peer) in self.peers.iter_mut() {
             if out.len() >= MAX_OUTSTANDING {
                 break;
+            }
+            // A client that chokes a peer does not answer the requests
+            // of that peer: the blocks of a choked peer stay in the
+            // queue of the peer, and they are answered when the client
+            // unchokes it.
+            if peer.choking {
+                continue;
             }
             // The requests that are not answered in this round stay in
             // the queue of the peer: a request that leaves the queue
@@ -936,6 +953,12 @@ mod tests {
     fn the_requests_of_a_peer_are_bounded() {
         let mut swarm = Swarm::new(sample());
         swarm.add_peer("127.0.0.1:6881", None);
+        // The peer wants to download: the client lets it, and it does
+        // not choke it any more.
+        swarm.completed.insert(0);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Interested)
+            .unwrap();
         // A peer that asks for a million blocks does not make the client
         // keep them all in the memory.
         for _ in 0..(MAX_PEER_REQUESTS * 4) {

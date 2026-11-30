@@ -534,12 +534,32 @@ impl Session {
         }
         // The peers that are already connected are read first: their
         // answers are what moves the download forward.
+        let mut gone: Vec<String> = Vec::new();
         torrent.connections.retain_mut(|connection| {
             match connection.poll() {
-                Ok(_) => connection.state != ConnectionState::Closed,
-                Err(_) => false,
+                Ok(_) => {
+                    if connection.state != ConnectionState::Closed {
+                        return true;
+                    }
+                    gone.push(connection.address.to_string());
+                    false
+                }
+                Err(_) => {
+                    gone.push(connection.address.to_string());
+                    false
+                }
             }
         });
+        // A peer that is gone leaves the swarm: a peer that is not there
+        // cannot answer the requests of the client, and the blocks that
+        // wait for it keep the client from asking anybody else.
+        if !gone.is_empty() {
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for address in &gone {
+                    swarm.remove_peer(address);
+                }
+            }
+        }
         let mut answers: Vec<(String, PeerMessage)> = Vec::new();
         for connection in &mut torrent.connections {
             let address = connection.address.to_string();
