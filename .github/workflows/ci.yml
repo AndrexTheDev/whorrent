@@ -22,6 +22,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check that the pipeline can start
+        run: |
+          set -o pipefail
+          # A workflow file that the pipeline cannot read is not run at
+          # all: the run shows no job and no reason.  The check of the
+          # expressions of the workflow files is therefore made before
+          # anything else runs, and it names the expression that the
+          # pipeline cannot read.
+          python3 scripts/check-workflow.py
+
       - name: Check the artefacts of the brand
         run: |
           set -o pipefail
@@ -91,9 +101,10 @@ jobs:
           # The versions of the dependencies are pinned in the file of the
           # lock: a build that resolves a new version of a dependency on
           # its own is a build whose bytes nobody audited.
-          cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log
-          status=${{PIPESTATUS[0]}}
-          if [ "$status" -ne 0 ]; then
+          # The condition of the "if" keeps the shell from leaving the
+          # step at the line that fails: the step has to publish the
+          # diagnostics of the build before it ends.
+          if ! cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log; then
             echo "::error title=cargo build failed::see the compiler diagnostics below"
             exit 1
           fi
@@ -127,9 +138,7 @@ jobs:
         run: |
           set -o pipefail
           # A test that deadlocks must not block the runner for hours.
-          timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log
-          status=${{PIPESTATUS[0]}}
-          if [ "$status" -ne 0 ]; then
+          if ! timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log; then
             echo "::error title=cargo test failed::see the test output below"
             exit 1
           fi
@@ -177,9 +186,7 @@ jobs:
           # the client and the WebAssembly bundle are built with it.  A
           # setting that only the release profile carries has to be proved
           # here, the development profile does not use it.
-          cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log
-          status=${{PIPESTATUS[0]}}
-          if [ "$status" -ne 0 ]; then
+          if ! cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log; then
             echo "::error title=the release build failed::see the compiler diagnostics below"
             exit 1
           fi
