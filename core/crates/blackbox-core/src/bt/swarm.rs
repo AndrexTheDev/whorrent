@@ -277,6 +277,13 @@ impl Swarm {
                 }
                 PeerMessage::Choke => {
                     peer.peer_choking = true;
+                    // The blocks that the client asked from the peer are
+                    // given back: a choked peer does not answer them,
+                    // and the blocks that wait for it keep the client
+                    // from asking anybody else.
+                    peer.outstanding.clear();
+                    self.pending
+                        .retain(|(pending, _, _, _)| pending != address);
                 }
                 PeerMessage::Interested => {
                     peer.peer_interested = true;
@@ -1009,6 +1016,27 @@ mod tests {
             answered += round.len();
         }
         assert_eq!(MAX_PEER_REQUESTS, answered);
+    }
+
+    #[test]
+    fn the_blocks_of_a_choked_peer_are_given_back() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 0 })
+            .unwrap();
+        // The client asks for the block of the piece.
+        assert_eq!(swarm.next_requests().len(), 1);
+        assert_eq!(swarm.pending_count(), 1);
+        // The peer chokes the client: the block is given back, so that
+        // another peer can answer it.
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Choke)
+            .unwrap();
+        assert_eq!(swarm.pending_count(), 0);
     }
 
     #[test]
