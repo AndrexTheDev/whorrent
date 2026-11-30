@@ -16,6 +16,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bt;
 pub mod crypto;
 pub mod discovery;
 pub mod engine;
