@@ -688,6 +688,16 @@ impl Session {
                 }
             }
             torrent.store = Some(store);
+            // The client tells the peers that it got the piece: a peer
+            // that does not know it does not know that it may ask for it
+            // from the client.
+            for (index, _) in &finished {
+                for connection in &mut torrent.connections {
+                    connection.send(&PeerMessage::Have {
+                        index: *index as u32,
+                    })?;
+                }
+            }
         }
         // The client answers the requests of the peers: a client that
         // never shares its pieces is a client that the swarm loses.
@@ -775,7 +785,18 @@ impl Session {
         } else {
             torrent.next_announce = config.announce_interval;
             let trackers = torrent.trackers.clone();
-            let peers = self.announce(torrent, &trackers, info_hash)?;
+            // The tracker wants to know how many bytes the client still
+            // needs: a client that announces that it needs nothing is a
+            // seed, and a tracker that is told otherwise counts the
+            // client as a leecher that it never becomes.
+            let (downloaded, left) = match torrent.swarm.as_ref() {
+                Some(swarm) => (
+                    swarm.downloaded,
+                    swarm.metainfo.total_length.saturating_sub(swarm.downloaded),
+                ),
+                None => (0, 0),
+            };
+            let peers = self.announce(torrent, &trackers, info_hash, downloaded, left)?;
             // A tracker names the peers that it knows with every
             // announcement.  The client keeps every peer once: a list
             // that grows with every announcement is a list that no
@@ -923,16 +944,18 @@ impl Session {
         torrent: &mut Torrent,
         trackers: &[String],
         info_hash: [u8; 20],
+        downloaded: u64,
+        left: u64,
     ) -> Result<Vec<tracker::Peer>> {
         let trackers = trackers.to_vec();
         let mut peers = Vec::new();
         for url in &trackers {
             match tracker::kind_of(url) {
                 Ok(TrackerKind::Udp) => {
-                    peers.extend(self.announce_udp(url, info_hash)?);
+                    peers.extend(self.announce_udp(url, info_hash, downloaded, left)?);
                 }
                 Ok(TrackerKind::Http) => {
-                    peers.extend(self.announce_http(url, info_hash)?);
+                    peers.extend(self.announce_http(url, info_hash, downloaded, left)?);
                 }
                 Ok(TrackerKind::Https) => {
                     // The client speaks plain HTTP.  A tracker that asks
@@ -952,7 +975,13 @@ impl Session {
     }
 
     /// Ask an HTTP tracker for the peers.
-    fn announce_http(&mut self, url: &str, info_hash: [u8; 20]) -> Result<Vec<tracker::Peer>> {
+    fn announce_http(
+        &mut self,
+        url: &str,
+        info_hash: [u8; 20],
+        downloaded: u64,
+        left: u64,
+    ) -> Result<Vec<tracker::Peer>> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
             return Ok(Vec::new());
@@ -962,8 +991,8 @@ impl Session {
             &self.config.peer_id,
             self.config.port,
             0,
-            0,
-            0,
+            downloaded,
+            left,
             true,
         );
         let request = transport::http_request(&host, &path, &query);
@@ -983,7 +1012,13 @@ impl Session {
     }
 
     /// Ask a UDP tracker for the peers.
-    fn announce_udp(&mut self, url: &str, info_hash: [u8; 20]) -> Result<Vec<tracker::Peer>> {
+    fn announce_udp(
+        &mut self,
+        url: &str,
+        info_hash: [u8; 20],
+        downloaded: u64,
+        left: u64,
+    ) -> Result<Vec<tracker::Peer>> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
         if kind != TrackerKind::Udp {
@@ -1004,8 +1039,8 @@ impl Session {
             info_hash,
             peer_id: self.config.peer_id,
             uploaded: 0,
-            downloaded: 0,
-            left: 0,
+            downloaded,
+            left,
             event: tracker::UdpEvent::Started,
             address: None,
             num_want: 50,

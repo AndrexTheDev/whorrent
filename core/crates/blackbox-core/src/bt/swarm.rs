@@ -377,6 +377,18 @@ impl Swarm {
                 }
                 out.push(PeerMessage::Interested);
             }
+        } else {
+            // The client tells the peer that it does not want its pieces
+            // any more: a peer that does not know that keeps sending
+            // them, and a peer that keeps sending pieces that nobody
+            // wants wastes the capacity of the swarm.
+            let peer = self.peers.get(address).expect("the peer is there");
+            if peer.interested {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.interested = false;
+                }
+                out.push(PeerMessage::NotInterested);
+            }
         }
         // The client lets the peer download from it when the peer is
         // interested and the client has something to share.  A client
@@ -708,6 +720,32 @@ mod tests {
             )
             .unwrap();
         assert!(!out.contains(&PeerMessage::Interested));
+    }
+
+    #[test]
+    fn the_client_tells_the_peer_that_it_does_not_want_its_pieces_any_more() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 0 })
+            .unwrap();
+        assert!(out.contains(&PeerMessage::Interested));
+        // The client has the piece now, and it does not want the pieces
+        // of the peer any more.  A peer that does not know that keeps
+        // sending them.
+        swarm.completed.insert(0);
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 1 })
+            .unwrap();
+        assert!(out.contains(&PeerMessage::NotInterested));
+        // The message is sent once.
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 2 })
+            .unwrap();
+        assert!(!out.contains(&PeerMessage::NotInterested));
     }
 
     #[test]
