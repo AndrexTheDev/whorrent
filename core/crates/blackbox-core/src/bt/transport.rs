@@ -1,0 +1,584 @@
+//! The connections of the standard protocol: the peers and the trackers.
+//!
+//! The connections are **not** blocking.  Every connection is a state
+//! machine that the caller drives: it is polled, it reports what it read
+//! and it takes what it has to write.  The client therefore never waits
+//! for a peer that does not answer, and the same code runs in the
+//! browser, where there are no threads and no sockets that work.
+//!
+//! The sockets of this module talk to the **public** internet.  A peer
+//! of the standard protocol sees the address of the client and the
+//! tracker sees it as well.  This is the reason why the standard
+//! protocol and the private overlay of BlackBox are two separate
+//! networks and why the client never mixes them.
+
+use crate::bt::bencode;
+use crate::bt::peer::{self, PeerMessage};
+use crate::bt::tracker::{self, TrackerKind};
+use crate::error::{Error, Result};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// The time that a connection waits for the other side.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The time that the client waits for the rest of a message.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest answer of an HTTP tracker that the client keeps.
+pub const MAX_HTTP_ANSWER: usize = 1024 * 1024;
+
+/// The largest header of an HTTP answer that the client keeps.
+pub const MAX_HTTP_HEADER: usize = 16 * 1024;
+
+/// The number of the polls that a handshake may take.
+///
+/// The handshake of a peer that does not answer is given up after this
+/// number of polls: a client that waits for ever on a peer that is gone
+/// would never try another one.
+pub const MAX_HANDSHAKE_POLLS: u32 = 600;
+
+/// The number of the polls that an attempt to open a socket may take.
+pub const MAX_CONNECT_POLLS: u32 = 600;
+
+/// The state of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// The connection is being opened.
+    Connecting,
+    /// The connection is open and the handshake is not finished.
+    Handshaking,
+    /// The connection is ready for the messages of the protocol.
+    Ready,
+    /// The connection is closed.
+    Closed,
+}
+
+/// A connection to a peer of the swarm.
+///
+/// The connection reads the messages of the peer protocol and writes the
+/// messages of the client.  It does not decide what the client asks
+/// for: that is the work of [`crate::bt::swarm`].
+pub struct PeerConnection {
+    /// The address of the peer.
+    pub address: SocketAddr,
+    /// The state of the connection.
+    pub state: ConnectionState,
+    /// The identifier of the peer, when the handshake was read.
+    pub peer_id: Option<[u8; 20]>,
+    stream: Option<TcpStream>,
+    incoming: Vec<u8>,
+    outgoing: VecDeque<Vec<u8>>,
+    messages: VecDeque<PeerMessage>,
+    handshake: Vec<u8>,
+    /// The attempt to open the socket.
+    connector: Option<ConnectResult>,
+    /// The number of the polls that the connection may take before it is
+    /// given up.
+    ///
+    /// The browser has no clock, therefore the deadline is a number of
+    /// polls and not a moment in the time.
+    polls: u32,
+}
+
+/// The result of an attempt to open a connection.
+type ConnectResult = std::sync::mpsc::Receiver<Result<TcpStream>>;
+
+impl PeerConnection {
+    /// Start opening a connection to a peer.
+    ///
+    /// The socket is opened **in the background**: a peer that does not
+    /// answer must not stop the client from talking to the other peers
+    /// of the swarm.  The connection is in the state
+    /// [`ConnectionState::Connecting`] and it becomes ready when it is
+    /// polled and the socket is there.
+    pub fn open(
+        address: SocketAddr,
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+    ) -> Result<PeerConnection> {
+        let handshake = peer::Handshake::new(info_hash, peer_id)
+            .with_extensions()
+            .with_dht()
+            .encode();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // The thread that opens the socket ends when the socket is
+            // open or when the attempt failed: it holds nothing else.
+            std::thread::spawn(move || {
+                let result = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+                    .and_then(|socket| {
+                        socket.set_nonblocking(true)?;
+                        socket.set_read_timeout(Some(READ_TIMEOUT))?;
+                        socket.set_write_timeout(Some(READ_TIMEOUT))?;
+                        Ok(socket)
+                    });
+                let _ = sender.send(result);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The browser has no threads and no sockets: the connection
+            // stays in the state of connecting and is given up.
+            let _ = sender.send(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the browser has no sockets",
+            )));
+        }
+        Ok(PeerConnection {
+            address,
+            state: ConnectionState::Connecting,
+            peer_id: None,
+            stream: None,
+            incoming: Vec::new(),
+            outgoing: VecDeque::new(),
+            messages: VecDeque::new(),
+            handshake,
+            polls: 0,
+            connector: Some(receiver),
+        })
+    }
+
+    /// The messages that the peer sent and that were not taken yet.
+    pub fn take_messages(&mut self) -> Vec<PeerMessage> {
+        self.messages.drain(..).collect()
+    }
+
+    /// Write a message to the peer.
+    pub fn send(&mut self, message: &PeerMessage) -> Result<()> {
+        self.outgoing.push_back(message.encode());
+        Ok(())
+    }
+
+    /// Write the bytes to the peer.
+    ///
+    /// The bytes that the socket did not take are kept: a socket that is
+    /// not ready throws them away otherwise.
+    fn flush(&mut self) -> Result<()> {
+        let stream = match self.stream.as_mut() {
+            Some(stream) => stream,
+            None => return Err(Error::Io(std::io::Error::from(ErrorKind::BrokenPipe))),
+        };
+        while let Some(bytes) = self.outgoing.front() {
+            match stream.write(bytes) {
+                Ok(0) => return Err(Error::Io(std::io::Error::from(ErrorKind::WriteZero))),
+                Ok(written) => {
+                    self.outgoing.pop_front();
+                    if written < bytes.len() {
+                        let rest = bytes[written..].to_vec();
+                        self.outgoing.push_front(rest);
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the bytes that the peer sent.
+    fn fill(&mut self) -> Result<()> {
+        let stream = match self.stream.as_mut() {
+            Some(stream) => stream,
+            None => return Err(Error::Io(std::io::Error::from(ErrorKind::BrokenPipe))),
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => {
+                    // The peer closed the connection.
+                    self.state = ConnectionState::Closed;
+                    return Ok(());
+                }
+                Ok(read) => {
+                    self.incoming.extend_from_slice(&buffer[..read]);
+                    if self.incoming.len() > peer::MAX_MESSAGE_LEN * 2 {
+                        return Err(Error::Protocol(
+                            "the peer sent more bytes than the protocol allows".into(),
+                        ));
+                    }
+                    if read < buffer.len() {
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+    }
+
+    /// Move the connection forward.
+    ///
+    /// The result is `Ok(true)` when the connection is ready and
+    /// `Ok(false)` when it is not yet.  An error means that the
+    /// connection is broken and that the peer has to be left.
+    pub fn poll(&mut self) -> Result<bool> {
+        if self.state == ConnectionState::Closed {
+            return Ok(false);
+        }
+        if self.state == ConnectionState::Connecting {
+            // The socket is not there yet: the thread that opens it is
+            // still at work.
+            if self.stream.is_none() {
+                let socket = match self.connector.as_ref() {
+                    Some(connector) => match connector.try_recv() {
+                        Ok(result) => result,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            self.polls += 1;
+                            if self.polls > MAX_CONNECT_POLLS {
+                                self.state = ConnectionState::Closed;
+                                return Err(Error::Protocol(
+                                    "the peer did not answer the connection in time".into(),
+                                ));
+                            }
+                            return Ok(false);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "the connection attempt ended",
+                            ))
+                        }
+                    },
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "the connection was not started",
+                    )),
+                };
+                let socket = socket?;
+                self.connector = None;
+                self.stream = Some(socket);
+                self.polls = 0;
+            }
+            // The socket is there: the handshake can be written.
+            self.state = ConnectionState::Handshaking;
+            return Ok(false);
+        }
+        if self.state == ConnectionState::Handshaking {
+            if self.stream.is_none() {
+                // The socket is not there yet.
+                return Ok(false);
+            }
+            if self.outgoing.is_empty() {
+                // The handshake has not been written yet.
+                self.outgoing.push_back(self.handshake.clone());
+            }
+            self.flush()?;
+            self.fill()?;
+            if self.incoming.len() < peer::HANDSHAKE_LEN {
+                self.check_deadline()?;
+                return Ok(false);
+            }
+            let handshake = peer::Handshake::decode(&self.incoming[..peer::HANDSHAKE_LEN])?;
+            self.peer_id = Some(handshake.peer_id);
+            self.incoming.drain(..peer::HANDSHAKE_LEN);
+            self.state = ConnectionState::Ready;
+        }
+        self.flush()?;
+        self.fill()?;
+        // The messages are read out of the buffer as long as there is a
+        // whole one in it.
+        while let Some((message, used)) = peer::decode(&self.incoming)? {
+            self.incoming.drain(..used);
+            self.messages.push_back(message);
+        }
+        Ok(self.state == ConnectionState::Ready)
+    }
+
+    /// Refuse the connection when it took too long.
+    fn check_deadline(&mut self) -> Result<()> {
+        self.polls += 1;
+        if self.polls > MAX_HANDSHAKE_POLLS {
+            self.state = ConnectionState::Closed;
+            return Err(Error::Protocol(
+                "the peer did not finish the handshake in time".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Close the connection.
+    pub fn close(&mut self) {
+        self.state = ConnectionState::Closed;
+        self.stream = None;
+    }
+
+    /// The number of the bytes that the peer sent and that were not read
+    /// as a message yet.
+    pub fn buffered(&self) -> usize {
+        self.incoming.len()
+    }
+}
+
+/// The answer of an HTTP tracker, read from the bytes of the answer.
+///
+/// The answer of a tracker is a message of HTTP whose body is a bencoded
+/// dictionary.  The reader takes the status of the answer and the body
+/// and refuses an answer that is not whole.
+pub fn parse_http_answer(bytes: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let header_end = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| Error::Protocol("the answer of the tracker has no header".into()))?;
+    let header = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|_| Error::Protocol("the header of the answer is not text".into()))?;
+    let mut lines = header.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| Error::Protocol("the answer of the tracker is empty".into()))?;
+    let mut parts = status_line.split_whitespace();
+    let _version = parts.next();
+    let status = parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| Error::Protocol("the answer of the tracker has no status".into()))?;
+    let mut length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let (name, value) = match line.split_once(':') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "content-length" {
+            length = value.parse::<usize>().ok();
+        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+    }
+    let body = &bytes[header_end + 4..];
+    if chunked {
+        return Err(Error::Protocol(
+            "the tracker answers with a chunked body that the client does not read".into(),
+        ));
+    }
+    match length {
+        Some(length) => {
+            if body.len() < length {
+                return Err(Error::Protocol(
+                    "the answer of the tracker is not whole yet".into(),
+                ));
+            }
+            Ok((status, body[..length].to_vec()))
+        }
+        None => Ok((status, body.to_vec())),
+    }
+}
+
+/// The bytes of the request of an HTTP tracker.
+///
+/// The tracker is asked with the address of the client in the query, so
+/// that it can answer with the peers that are reachable.
+pub fn http_request(host: &str, path: &str, query: &str) -> Vec<u8> {
+    let target = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: BlackBox/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    );
+    request.into_bytes()
+}
+
+/// The address of a tracker, read from its URL.
+///
+/// The URL of a tracker names the scheme, the host, the port and the
+/// path of the announcement.  The port has a default for every scheme.
+pub fn tracker_address(url: &str) -> Result<(TrackerKind, String, u16, String)> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| Error::InvalidArgument("the tracker has no scheme".into()))?;
+    let kind = match scheme.to_ascii_lowercase().as_str() {
+        "udp" => TrackerKind::Udp,
+        "http" => TrackerKind::Http,
+        "https" => TrackerKind::Http,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "the tracker speaks the unknown scheme {other}"
+            )))
+        }
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(position) => (&rest[..position], &rest[position..]),
+        None => (rest, "/"),
+    };
+    // The address of the tracker may hold a user name and a password,
+    // which the client does not send: they are dropped.
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let default_port = match kind {
+        TrackerKind::Udp => 80,
+        TrackerKind::Http => 80,
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| Error::InvalidArgument("the port of the tracker is not a number".into()))?;
+            (host.to_string(), port)
+        }
+        None => (authority.to_string(), default_port),
+    };
+    if host.is_empty() {
+        return Err(Error::InvalidArgument("the tracker has no host".into()));
+    }
+    Ok((kind, host, port, path.to_string()))
+}
+
+/// The address of a peer, read from the text of an address.
+pub fn peer_address(text: &str) -> Result<SocketAddr> {
+    let (host, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| Error::InvalidArgument("the address of the peer has no port".into()))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| Error::InvalidArgument("the port of the peer is not a number".into()))?;
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let address = crate::net::resolve(host)?;
+    Ok(SocketAddr::new(address, port))
+}
+
+/// The bytes of the answer of a peer, read as a bencoded dictionary.
+///
+/// The answer of the tracker is a dictionary; the reader is used by the
+/// tests and by the tools that read the answers of a tracker.
+pub fn decode_tracker_body(body: &[u8]) -> Result<bencode::Value> {
+    bencode::decode(body)
+}
+
+/// Read the peers of an HTTP tracker out of its answer.
+pub fn read_http_peers(body: &[u8]) -> Result<Vec<tracker::Peer>> {
+    Ok(tracker::parse_http_answer(body)?.peers)
+}
+
+/// The address of a host, with the port that the tracker named.
+pub fn resolve_with_port(host: &str, port: u16) -> Result<SocketAddr> {
+    let address = crate::net::resolve(host)?;
+    Ok(SocketAddr::new(address, port))
+}
+
+/// Connect to a host with a timeout.
+///
+/// The helper is used by the trackers and by the peers that are named by
+/// a name and not by an address.
+pub fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let mut last = Error::Io(std::io::Error::from(ErrorKind::AddrNotAvailable));
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Error::Io(error),
+        }
+    }
+    Err(last)
+}
+
+/// Read the bytes that a stream holds, until it is closed or the limit
+/// is reached.
+///
+/// The helper is used by the HTTP tracker: the answer of a tracker is
+/// small and the client reads it whole.
+pub fn read_to_end(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                out.extend_from_slice(&buffer[..read]);
+                if out.len() > limit {
+                    return Err(Error::Protocol(
+                        "the answer of the peer is longer than the bound".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_of_a_tracker_is_read() {
+        let body = b"d8:intervali1800e5:peers6:\x01\x02\x03\x04\x00\x50ee";
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+        answer.extend_from_slice(body.len().to_string().as_bytes());
+        answer.extend_from_slice(b"\r\n\r\n");
+        answer.extend_from_slice(body);
+        let (status, parsed) = parse_http_answer(&answer).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(parsed, body);
+        let peers = read_http_peers(&parsed).unwrap();
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_whole_is_refused() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort";
+        assert!(parse_http_answer(answer).is_err());
+        // An answer without a header is refused as well.
+        assert!(parse_http_answer(b"nothing").is_err());
+    }
+
+    #[test]
+    fn a_chunked_answer_is_refused() {
+        let answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert!(parse_http_answer(answer).is_err());
+    }
+
+    #[test]
+    fn the_request_of_a_tracker_is_written() {
+        let request = http_request("tracker.example", "/announce", "info_hash=aa");
+        let text = String::from_utf8(request).unwrap();
+        assert!(text.starts_with("GET /announce?info_hash=aa HTTP/1.1\r\n"));
+        assert!(text.contains("Host: tracker.example\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn the_address_of_a_tracker_is_read() {
+        let (kind, host, port, path) =
+            tracker_address("udp://tracker.example:1337/announce").unwrap();
+        assert_eq!(kind, TrackerKind::Udp);
+        assert_eq!(host, "tracker.example");
+        assert_eq!(port, 1337);
+        assert_eq!(path, "/announce");
+
+        let (kind, host, port, path) = tracker_address("http://tracker.example/ann").unwrap();
+        assert_eq!(kind, TrackerKind::Http);
+        assert_eq!(host, "tracker.example");
+        assert_eq!(port, 80);
+        assert_eq!(path, "/ann");
+
+        // A tracker without a path announces at the root.
+        let (_, _, _, path) = tracker_address("http://tracker.example").unwrap();
+        assert_eq!(path, "/");
+
+        // The scheme of a tracker that the client does not know is
+        // refused.
+        assert!(tracker_address("wss://tracker.example").is_err());
+        assert!(tracker_address("tracker.example").is_err());
+    }
+
+    #[test]
+    fn the_address_of_a_peer_is_read() {
+        let address = peer_address("127.0.0.1:6881").unwrap();
+        assert_eq!(address.port(), 6881);
+        assert!(peer_address("127.0.0.1").is_err());
+        assert!(peer_address("127.0.0.1:70000").is_err());
+    }
+}

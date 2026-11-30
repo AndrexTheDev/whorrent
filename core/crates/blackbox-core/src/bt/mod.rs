@@ -14,6 +14,9 @@
 //! | [`tracker`] | the directories of a swarm, over HTTP and over UDP |
 //! | [`store`] | the files of a torrent and the state of its pieces |
 //! | [`swarm`] | the peers of a swarm, the requests and the pieces |
+//! | [`transport`] | the connections to the peers and to the trackers |
+//! | [`dht`] | the distributed hash table of BEP 5 |
+//! | [`client`] | the session that holds the torrents of the client |
 //!
 //! The modules of the private overlay of BlackBox ([`crate::wire`],
 //! [`crate::transport`], [`crate::discovery`]) are **not** part of this
@@ -23,6 +26,8 @@
 //! on purpose.
 
 pub mod bencode;
+pub mod client;
+pub mod dht;
 pub mod metadata;
 pub mod metainfo;
 pub mod peer;
@@ -31,7 +36,9 @@ pub mod sha1;
 pub mod store;
 pub mod swarm;
 pub mod tracker;
+pub mod transport;
 
+pub use client::{Session, SessionConfig, TorrentProgress, TorrentState};
 pub use metadata::MetadataCollector;
 pub use metainfo::{MagnetLink, Metainfo};
 pub use peer::{PeerMessage, PeerState};

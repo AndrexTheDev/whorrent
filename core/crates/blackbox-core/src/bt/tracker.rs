@@ -395,7 +395,7 @@ pub fn parse_udp_announce(data: &[u8], transaction_id: u32) -> Result<UdpRespons
         peers.truncate(MAX_PEERS);
     }
     Ok(UdpResponse {
-        interval: (interval as u64).clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
+        interval: interval.clamp(MIN_INTERVAL_SECS as u32, MAX_INTERVAL_SECS as u32),
         leechers,
         seeders,
         peers,

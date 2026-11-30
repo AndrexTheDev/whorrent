@@ -126,7 +126,7 @@ impl PieceStore {
     ) -> Result<PieceStore> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        let store = PieceStore {
+        let mut store = PieceStore {
             root,
             files: metainfo.files.clone(),
             piece_length: metainfo.piece_length,
@@ -285,13 +285,14 @@ impl PieceStore {
                 broken.push(index);
             }
         }
+        let count = broken.len() as u64;
         for index in broken {
             self.completed.remove(&index);
         }
-        if !broken.is_empty() {
+        if count > 0 {
             self.write_state()?;
         }
-        Ok(broken.len() as u64)
+        Ok(count)
     }
 
     /// The path of the file with the given number.
@@ -403,7 +404,6 @@ fn torrent_file(info_bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bt::metainfo::FileEntry;
 
     /// The bytes of an info dictionary of two files of 100 and 60 bytes
     /// with pieces of 64 bytes.

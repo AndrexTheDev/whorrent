@@ -33,7 +33,7 @@ pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
 pub const MAX_METADATA_LEN: usize = 16 * 1024 * 1024;
 
 /// The kind of a message of the extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataMessage {
     /// The client asks for a piece of the metadata.
     Request {

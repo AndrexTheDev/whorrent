@@ -452,7 +452,7 @@ impl Swarm {
             .partial
             .iter()
             .filter(|(index, blocks)| {
-                !self.completed.contains(index) && self.piece_is_whole(*index, blocks)
+                !self.completed.contains(index) && self.piece_is_whole(**index, blocks)
             })
             .map(|(index, _)| *index)
             .collect();
