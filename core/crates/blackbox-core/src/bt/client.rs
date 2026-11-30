@@ -778,7 +778,7 @@ impl Session {
                         .collector
                         .get_or_insert_with(|| MetadataCollector::new(total_size));
                     collector.accept(piece, total_size, &data)?;
-                    if collector.is_complete() {
+                    if collector.is_complete() && torrent.metainfo.is_none() {
                         let bytes = collector.assemble().unwrap_or_default();
                         let metainfo = crate::bt::metainfo::parse_info(&bytes)?;
                         // The plan that a peer sends must be the plan of
