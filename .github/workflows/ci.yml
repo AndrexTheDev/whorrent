@@ -91,22 +91,72 @@ jobs:
           # The versions of the dependencies are pinned in the file of the
           # lock: a build that resolves a new version of a dependency on
           # its own is a build whose bytes nobody audited.
-          cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log || {
+          cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log
+          status=${{PIPESTATUS[0]}}
+          if [ "$status" -ne 0 ]; then
             echo "::error title=cargo build failed::see the compiler diagnostics below"
-            python3 ../scripts/emit-annotations.py /tmp/build.log compiler
             exit 1
-          }
+          fi
+
+      - name: Publish the diagnostics of the build (1 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/build.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/build.log compiler --part 1 --parts 4
+
+      - name: Publish the diagnostics of the build (2 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/build.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/build.log compiler --part 2 --parts 4
+
+      - name: Publish the diagnostics of the build (3 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/build.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/build.log compiler --part 3 --parts 4
+
+      - name: Publish the diagnostics of the build (4 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/build.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/build.log compiler --part 4 --parts 4
 
       - name: Run the unit and integration tests
         working-directory: core
         run: |
           set -o pipefail
           # A test that deadlocks must not block the runner for hours.
-          timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log || {
+          timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log
+          status=${{PIPESTATUS[0]}}
+          if [ "$status" -ne 0 ]; then
             echo "::error title=cargo test failed::see the test output below"
-            python3 ../scripts/emit-annotations.py /tmp/test.log test
             exit 1
-          }
+          fi
+
+      - name: Publish the diagnostics of the tests (1 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/test.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/test.log test --part 1 --parts 4
+
+      - name: Publish the diagnostics of the tests (2 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/test.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/test.log test --part 2 --parts 4
+
+      - name: Publish the diagnostics of the tests (3 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/test.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/test.log test --part 3 --parts 4
+
+      - name: Publish the diagnostics of the tests (4 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/test.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/test.log test --part 4 --parts 4
 
       - name: Publish the lockfile of the build
         working-directory: core
@@ -127,11 +177,36 @@ jobs:
           # the client and the WebAssembly bundle are built with it.  A
           # setting that only the release profile carries has to be proved
           # here, the development profile does not use it.
-          cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log || {
+          cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log
+          status=${{PIPESTATUS[0]}}
+          if [ "$status" -ne 0 ]; then
             echo "::error title=the release build failed::see the compiler diagnostics below"
-            python3 ../scripts/emit-annotations.py /tmp/release.log compiler
             exit 1
-          }
+          fi
+
+      - name: Publish the diagnostics of the release build (1 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/release.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/release.log compiler --part 1 --parts 4
+
+      - name: Publish the diagnostics of the release build (2 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/release.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/release.log compiler --part 2 --parts 4
+
+      - name: Publish the diagnostics of the release build (3 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/release.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/release.log compiler --part 3 --parts 4
+
+      - name: Publish the diagnostics of the release build (4 of 4)
+        if: failure()
+        run: |
+          test -f /tmp/release.log || exit 0
+          python3 ../scripts/emit-annotations.py /tmp/release.log compiler --part 4 --parts 4
 
       - name: Prove that the release unwinds a panic
         working-directory: core

@@ -23,6 +23,21 @@ import sys
 log_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/build.log"
 title = sys.argv[2] if len(sys.argv) > 2 else "compiler"
 
+# The annotations of a step are limited: the runner keeps ten of them.
+# A log that holds more problems than that would lose the ones that
+# come last, and a reader that does not see them does not know what to
+# change.  The reader therefore emits the diagnostics in parts, and the
+# pipeline calls it once for every part.
+part = 1
+parts = 1
+for index, argument in enumerate(sys.argv):
+    if argument == "--part" and index + 1 < len(sys.argv):
+        part = int(sys.argv[index + 1])
+    if argument == "--parts" and index + 1 < len(sys.argv):
+        parts = int(sys.argv[index + 1])
+if part < 1 or parts < 1 or part > parts:
+    raise SystemExit("the part of the diagnostics is not a part of them")
+
 with open(log_path, "r", errors="replace") as handle:
     lines = handle.read().splitlines()
 
@@ -165,13 +180,23 @@ for weight, index, block in blocks:
 
 unique.sort(key=lambda entry: (-entry[0], entry[1]))
 
-for weight, index, block in unique[:12]:
+# Every part of the reader holds ten diagnostics: that is the number
+# that the runner keeps for one step.
+per_part = 10
+start = (part - 1) * per_part
+chosen = unique[start:start + per_part]
+
+for weight, index, block in chosen:
     safe = block.replace("%", "%25").replace("\r", "%0D")
     print(f"::error title={title}::{safe}")
 
-if not unique:
+if not unique and part == 1:
+    # The reader did not find a diagnostic: the last lines of the log
+    # are published instead, so that the reader of the run sees
+    # something.  Only the first part publishes them: the other parts
+    # would publish the same lines again.
     print(f"::error title={title}::no diagnostics found, see the log")
-    for line in lines[-12:]:
+    for line in lines[-10:]:
         stripped = line.strip()
         if stripped:
             print(f"::error title={title}::{stripped}")

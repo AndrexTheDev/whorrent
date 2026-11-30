@@ -47,13 +47,22 @@ EXPECTED = (
 )
 
 
-def read(log_text, title):
+def read(log_text, title, part=1, parts=1):
     """The annotations that the reader emits for the given log."""
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "build.log"
         path.write_text(log_text, encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, str(READER), str(path), title],
+            [
+                sys.executable,
+                str(READER),
+                str(path),
+                title,
+                "--part",
+                str(part),
+                "--parts",
+                str(parts),
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -61,6 +70,13 @@ def read(log_text, title):
     if result.returncode != 0:
         raise SystemExit(f"the reader failed: {result.stderr.strip()}")
     return result.stdout
+
+
+def read_all(log_text, title, parts):
+    """The annotations of every part of the given log."""
+    return "".join(
+        read(log_text, title, part, parts) for part in range(1, parts + 1)
+    )
 
 
 def main():
@@ -82,6 +98,35 @@ def main():
     if failures:
         raise SystemExit(1)
     print("the reader names the diagnostics of the three toolchains")
+
+    # The runner keeps ten annotations for one step.  A log with more
+    # problems than that must still show every one of them, in parts
+    # that the pipeline publishes as steps of their own.
+    many = "\n".join(
+        f"error[E0308]: mismatched types in case {index}#\n"
+        f"   --> core/crates/blackbox-core/src/bt/peer.rs:{index * 3}:9\n"
+        "    |     ^^^ expected `u8`, found `&str`"
+        for index in range(1, 26)
+    )
+    published = []
+    for part in range(1, 5):
+        annotations = [
+            line
+            for line in read(many, "compiler", part, 4).splitlines()
+            if line.startswith("::error")
+        ]
+        if len(annotations) > 10:
+            failures.append(f"part {part} holds {len(annotations)} annotations")
+        published.extend(annotations)
+    for index in range(1, 26):
+        named = sum(1 for line in published if f"case {index}#" in line)
+        if named != 1:
+            failures.append(f"case {index} is named {named} times, not once")
+    if failures:
+        for failure in failures:
+            print(f"the reader does not name: {failure}")
+        raise SystemExit(1)
+    print("the reader names every diagnostic of a log that has more than ten")
 
 
 if __name__ == "__main__":
