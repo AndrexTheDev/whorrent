@@ -23,16 +23,60 @@ before you rely on any of it.
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
   intro animation as the application.
+* A **standard mode** that speaks the ordinary, public protocol of
+  BitTorrent, so that the client can join a public swarm.  It is a second
+  mode next to the private one, and it is labelled honestly: see
+  [The two modes](#the-two-modes).
 
 ## What it is **not**
 
-* It is **not** a BitTorrent client.  The BitTorrent wire protocol is not
-  implemented; the container format is private as well.
+* The **private mode is not BitTorrent**.  Its container format, its
+  discovery and its transport are private; no other client can join it.
+* The **standard mode is not anonymous**.  It is the public protocol of
+  BitTorrent: the tracker and the peers of a swarm see the address of the
+  client, and the content of the swarm is public to everybody who knows
+  its identifier.  It is a separate mode and the interface says so next to
+  every transfer of it.
 * It does **not** use Tor, a VPN, a proxy or any other classical anonymity
   network.  There is no onion routing, no bridge and no exit node.
 * It does **not** guarantee anonymity.  See [Honest limitations](#honest-limitations).
 * It has **not** been audited by an independent party and it has **not** been
   reviewed for side channels beyond the deterministic self test.
+
+---
+
+## The two modes
+
+The client has two modes and they are **not** mixed.
+
+| | private mode | standard mode |
+|---|---|---|
+| network | the private overlay | the public swarm of BitTorrent |
+| container | private, blinded on the disk | ordinary, plain text on the disk |
+| discovery | blind search over two shards | tracker (BEP 3 / BEP 15) and the table (BEP 5) |
+| peers | compiled private route | ordinary peer protocol (BEP 3) |
+| metadata | the descriptor of the content | the info dictionary of the torrent (BEP 9) |
+| anonymity | the promise of the overlay | **none** |
+
+The standard mode is implemented in Rust, without a GPL library: a bounded
+bencode decoder, an own SHA-1, the parser of the `.torrent` file, the
+magnet links, the handshake and the messages of the peer protocol, the
+extended handshake of BEP 10, the HTTP and UDP trackers, the metadata
+extension of BEP 9, the distributed hash table of BEP 5, the swarm and the
+piece store.
+
+Two things about the standard mode are true at the same time and both of
+them are said on the screen of the client:
+
+* the **files of a standard torrent are plain text and not blinded**: the
+  peers of the swarm have to be able to read them, and the plan of the
+  content names them,
+* the **address of the client is visible** to the tracker and to the peers
+  of the swarm.
+
+The words of the warning are a constant of the core
+(`engine_standard::STANDARD_MODE_WARNING`), so that every interface says
+the same thing about what the public network gives away.
 
 ---
 
@@ -768,28 +812,48 @@ padded and the sender does not wait.
 
 These are not footnotes, they are the most important part of this document.
 
-1. **Absolute anonymity, low overhead and low latency cannot all be
+1. **The standard mode of BitTorrent is not anonymous.**  It is the public
+   protocol: the tracker of a swarm sees the address of the client and the
+   identifier of the content, and the peers of the swarm see the address of
+   the client.  The content of a public swarm is public to everybody who
+   knows its identifier.  The distributed hash table is not anonymous
+   either: every node that the client asks sees both.  The private overlay
+   of the client is a different network and keeps the promises of the
+   privacy level that the user chose; the two are never mixed, and the
+   interface shows the warning of the standard mode next to every transfer
+   of it.
+2. **The standard mode is a prototype.**  It speaks the ordinary protocol
+   of BitTorrent — the info dictionary of the torrent, the peer messages,
+   the HTTP and UDP trackers, the metadata extension and the distributed
+   hash table — but it is not finished: a tracker that asks for TLS is not
+   asked with a plaintext that it cannot read, the client opens the
+   connections to the peers but does not yet accept the connections of the
+   peers that want to reach it, and the interoperability with the clients
+   of other projects has not been proved by a test against a real swarm.
+   The pieces of a standard torrent are **plain text on the disk**: the
+   peers have to be able to read them.
+3. **Absolute anonymity, low overhead and low latency cannot all be
    guaranteed at the same time.**  BlackBox trades bandwidth (fixed size
    frames, multi hop routes) and latency (jitter, relay chains) for a smaller
    amount of metadata leakage.  A configuration that is fast is also more
    observable.  The privacy level in the settings (`standard`, `balanced`,
    `paranoid`) makes that trade-off explicit, it does not remove it.
-2. **This is not production ready anonymity.**  The protocol has never been
+4. **This is not production ready anonymity.**  The protocol has never been
    reviewed by an independent cryptographer, the implementation has only been
    tested against its own adversary model, and side channels (timing, memory
    access patterns, the behaviour of the operating system) are not covered.
-3. **The discovery plane is a split PIR, not a single server PIR.**  Two
+5. **The discovery plane is a split PIR, not a single server PIR.**  Two
    independent operators are required.  If they collude, the keyword is
    exposed.  The single operator fallback hashes the keyword, which protects
    the keyword but not the query pattern.  A configuration that asks for
    fewer than two shards is refused with a reason: a single operator sees
    the whole query, and a client that was raised to two shards in silence
    would believe in a privacy it does not have.
-4. **The network operator still sees the addresses of the first hop.**  A
+6. **The network operator still sees the addresses of the first hop.**  A
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
    local operator learns that *somebody* talked to *somebody*.
-5. **The receiver of a route is not hidden.**  The private route is sealed to
+7. **The receiver of a route is not hidden.**  The private route is sealed to
    the publisher and the directory, but the directory has to open it to hand
    it out to a sender, and the exit of the route *is* the receiver, with its
    address and its public key.  The slot of the index names the provider as
@@ -797,20 +861,22 @@ These are not footnotes, they are the most important part of this document.
    every sender knows whom it downloads from.  Hiding the receiver would
    need a rendezvous point instead of the exit of the route, that is not
    implemented.
-6. **The overlay in the demo and in the self test is simulated.**  The
+8. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-7. **The index operator learns the timing and the size of every query.**
+9. **The index operator learns the timing and the size of every query.**
    Blind queries hide the keyword, not the traffic pattern.
-8. **Content distribution is not implemented.**  There is no swarming, no
-   piece selection and no incentive mechanism.  A single seeder serves the
-   chunks.
-9. **The blinded store protects the metadata, not the running memory.**  A
+10. **The content distribution of the private overlay is not implemented.**
+   There is no swarming, no piece selection and no incentive mechanism
+   there; a single seeder serves the chunks.  The standard mode has a
+   swarm and a piece selection, but it has them in the public network and
+   without any anonymity.
+11. **The blinded store protects the metadata, not the running memory.**  A
    process dump of the running client contains the cleartext of the current
    transfer.
-10. **The directory can be spammed.**  A route is accepted from every
+12. **The directory can be spammed.**  A route is accepted from every
    publisher that can seal it, so an attacker may fill the registry with
    useless routes.  The registry is bounded (number of routes, number of
    routes per publisher, number of bytes), so the damage is bounded and the
@@ -818,7 +884,7 @@ These are not footnotes, they are the most important part of this document.
    many identities can still push legitimate routes out.  A directory that
    authenticates its publishers (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented.
-11. **A discoverable content is public to everybody who can reach the
+13. **A discoverable content is public to everybody who can reach the
    provider.**  A provider may hand out the secret of a content together
    with the descriptor, so that a client which found the content with a
    blind search is able to download it — that is the default of the demo
@@ -827,7 +893,7 @@ These are not footnotes, they are the most important part of this document.
    discoverable content as well.  A content whose provider keeps its
    secret (`discoverable: false`) is not exposed that way: only a holder
    of the magnet link may ask for its chunks.
-12. **The receiver of a request sends the first packet of the answer to a
+14. **The receiver of a request sends the first packet of the answer to a
     host of the choice of the sender.**  The reply path is part of the
     request, so the peer decides where the answer starts.  The receiver
     cannot verify that the peer really owns that host, so a request can be
@@ -835,7 +901,7 @@ These are not footnotes, they are the most important part of this document.
     number of hops is bounded (at most 16) and a path that is longer is
     dropped, so the work stays finite — but the first hop of the reply
     path is not checked against the routing table.
-13. **A relay can be used to send a packet to an arbitrary address.**  The
+15. **A relay can be used to send a packet to an arbitrary address.**  The
     next hop of a layer travels inside the header of the onion, and every
     node publishes its public key, so anybody can build a layer that makes
     a relay forward a packet to a host of the choice of the attacker.  The
@@ -844,12 +910,12 @@ These are not footnotes, they are the most important part of this document.
     know can be used to reach hosts that are not part of the network.  A
     relay that only forwards to the nodes of its own routing table would
     remove this, that is not implemented.
-14. **The blinded store has a format version now.**  The mask of a chunk is
+16. **The blinded store has a format version now.**  The mask of a chunk is
     derived from the secret of the content, so a store that was written by
     an older version of the client cannot be read any more: the content has
     to be downloaded again.  The hash of the descriptor keeps the mix-up
     from being silent.
-15. **The mid latency shaping is the ceiling of the throughput.**  The delay
+17. **The mid latency shaping is the ceiling of the throughput.**  The delay
     is applied per message, and a transfer now needs two messages per batch
     of chunks — but the rate (6 messages per second by default) still
     decides how long a transfer takes: a file of 4 GiB with chunks of
@@ -857,7 +923,7 @@ These are not footnotes, they are the most important part of this document.
     transfer needs about 8192 messages and therefore more than twenty
     minutes of shaping delay.  Raising `jitter_rate` trades the timing
     privacy of the transfer for its speed.
-16. **The forensic audit is a self-check, not a watchdog.**  The report is
+18. **The forensic audit is a self-check, not a watchdog.**  The report is
     computed again when the engine writes to the store or when the known
     contents change, and not before: a file that a third party changed on
     the disk behind the back of the engine is not seen by the report until
@@ -865,7 +931,7 @@ These are not footnotes, they are the most important part of this document.
     cached, so a store that becomes readable again is audited again.  The
     audit proves that the engine does not write readable bytes, it does not
     watch the disk against a tampering attacker.
-17. **The seed of a run comes from the entropy of the system, and there is
+19. **The seed of a run comes from the entropy of the system, and there is
     no fallback.**  The seed drives the blind queries of the discovery
     plane and the choice of the reply paths, so a seed that is known lets
     an operator link the queries of two runs to each other.  A client that
@@ -873,7 +939,7 @@ These are not footnotes, they are the most important part of this document.
     fixed one: the deterministic configuration (`EngineConfig::default`)
     keeps its fixed seed and is meant for the tests and for reproducible
     demonstrations only.
-18. **The two shards have to hold the same slots.**  The client combines
+20. **The two shards have to hold the same slots.**  The client combines
     the answers of the two shards, and the combination only describes the
     wanted slot if both of them hold the same copy of the index.  The
     client therefore compares the keyword directories of the shards when
@@ -907,6 +973,10 @@ These are not footnotes, they are the most important part of this document.
 | No traffic analysis by packet size | fixed size frames + a compact wire format | the number of packets still leaks the number of chunks |
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
 | A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
+
+The table above is about the **private mode**.  The standard mode has none
+of these properties: it is the public protocol of BitTorrent, and the
+only promise it makes is the promise of the protocol itself.
 
 ---
 

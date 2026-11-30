@@ -701,7 +701,7 @@ mod tests {
     fn the_client_of_the_table_opens_its_socket() {
         // The socket of the table is opened on a port that the system
         // chooses: the client of the table has an identifier of its own.
-        let client = DhtClient::new(0).unwrap();
+        let mut client = DhtClient::new(0).unwrap();
         assert_ne!([0u8; NODE_ID_LEN], client.node_id());
         assert_eq!(0, client.node_count());
         assert_eq!(0, client.peer_count(&[7u8; INFO_HASH_LEN]));

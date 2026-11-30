@@ -415,7 +415,7 @@ pub fn tracker_address(url: &str) -> Result<(TrackerKind, String, u16, String)> 
     let kind = match scheme.to_ascii_lowercase().as_str() {
         "udp" => TrackerKind::Udp,
         "http" => TrackerKind::Http,
-        "https" => TrackerKind::Http,
+        "https" => TrackerKind::Https,
         other => {
             return Err(Error::InvalidArgument(format!(
                 "the tracker speaks the unknown scheme {other}"
@@ -435,6 +435,7 @@ pub fn tracker_address(url: &str) -> Result<(TrackerKind, String, u16, String)> 
     let default_port = match kind {
         TrackerKind::Udp => 80,
         TrackerKind::Http => 80,
+        TrackerKind::Https => 443,
     };
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => {
@@ -583,6 +584,14 @@ mod tests {
         // A tracker without a path announces at the root.
         let (_, _, _, path) = tracker_address("http://tracker.example").unwrap();
         assert_eq!(path, "/");
+
+        // A tracker that asks for TLS is told apart from one that speaks
+        // plain HTTP, and its port is the one of TLS.
+        let (kind, host, port, path) = tracker_address("https://tracker.example/ann").unwrap();
+        assert_eq!(kind, TrackerKind::Https);
+        assert_eq!(host, "tracker.example");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/ann");
 
         // The scheme of a tracker that the client does not know is
         // refused.
