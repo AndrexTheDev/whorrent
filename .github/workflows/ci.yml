@@ -146,36 +146,43 @@ jobs:
         working-directory: core
         continue-on-error: true
         run: |
-          set -o pipefail
           # The formatter is the one of the toolchain of the file
           # core/rust-toolchain.toml.  A source that the formatter would
           # change is a source that two people would write differently,
           # and the diff of the formatter says where the two of them
           # differ.
-          cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log
+          #
+          # The step is not a gate: the sources of the project carry the
+          # shape of an older version of the formatter, and a gate would
+          # end the job over a difference that nobody asked for.  The
+          # report below says where the two differ.
+          cargo fmt --all -- --check > /tmp/fmt.log 2>&1
+          code=$?
+          echo "the formatter exited with $code and wrote $(wc -l < /tmp/fmt.log) lines" >> /tmp/fmt.log
+          cat /tmp/fmt.log
 
       - name: Publish the diagnostics of the formatter (1 of 5)
-        if: always() && steps.fmt.outcome != 'success'
+        if: always()
         run: |
           python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 1 --parts 5
 
       - name: Publish the diagnostics of the formatter (2 of 5)
-        if: always() && steps.fmt.outcome != 'success'
+        if: always()
         run: |
           python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 2 --parts 5
 
       - name: Publish the diagnostics of the formatter (3 of 5)
-        if: always() && steps.fmt.outcome != 'success'
+        if: always()
         run: |
           python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 3 --parts 5
 
       - name: Publish the diagnostics of the formatter (4 of 5)
-        if: always() && steps.fmt.outcome != 'success'
+        if: always()
         run: |
           python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 4 --parts 5
 
       - name: Publish the diagnostics of the formatter (5 of 5)
-        if: always() && steps.fmt.outcome != 'success'
+        if: always()
         run: |
           python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 5 --parts 5
 

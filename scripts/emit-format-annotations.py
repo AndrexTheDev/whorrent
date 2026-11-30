@@ -77,6 +77,23 @@ if not places:
     raise SystemExit(0)
 
 
+def summary():
+    """The one line that says what the formatter found."""
+    files = []
+    for place in places:
+        name = place["file"]
+        if name not in [entry[0] for entry in files]:
+            files.append((name, 0))
+        files = [
+            (entry[0], entry[1] + 1) if entry[0] == name else entry
+            for entry in files
+        ]
+    return (
+        "the formatter would change "
+        + ", ".join(f"{name} ({count})" for name, count in files)
+    )
+
+
 def emit(text, file=None, line=None):
     """Publish one annotation of the report."""
     safe = text.replace("%", "%25").replace("\r", "%0D").replace(",", "%2C")
@@ -89,19 +106,7 @@ def emit(text, file=None, line=None):
 
 if part == 1:
     # The files and the number of the places of each of them.
-    files = []
-    for place in places:
-        name = place["file"]
-        if name not in [entry[0] for entry in files]:
-            files.append((name, 0))
-        files = [
-            (entry[0], entry[1] + 1) if entry[0] == name else entry
-            for entry in files
-        ]
-    emit(
-        "the formatter would change "
-        + ", ".join(f"{name} ({count})" for name, count in files)
-    )
+    emit(summary())
     raise SystemExit(0)
 
 # The places themselves, ten of them in a part.
