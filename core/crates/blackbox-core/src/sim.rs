@@ -1116,6 +1116,8 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 9: a relay that is used to reach a host of the network.
+///
 /// A relay of the overlay forwards to the nodes of its own routing table.
 ///
 /// The attacker builds a layer for a relay of the overlay.  The header of
@@ -1197,7 +1199,7 @@ pub fn scenario_relay_to_a_stranger() -> Result<ScenarioResult> {
 /// them and the number of them is read from the same list, so that a
 /// scenario that is added cannot drift away from the count that is
 /// published.
-const SCENARIOS: [fn() -> Result<ScenarioResult>; 8] = [
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 9] = [
     scenario_sybil_eclipse,
     scenario_disk_forensics,
     scenario_liveness_leak,
