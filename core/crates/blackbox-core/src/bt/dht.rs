@@ -98,51 +98,44 @@ impl Query {
     /// The bytes of the query.
     pub fn encode(&self) -> Vec<u8> {
         let mut entries = Vec::new();
-        entries.push((b"t".to_vec(), Value::Bytes(self.transaction_id.to_string().into_bytes())));
-        entries.push((b"y".to_vec(), Value::Bytes(self.kind.name().as_bytes().to_vec())));
-        entries.push((b"q".to_vec(), Value::Bytes(self.kind.name().as_bytes().to_vec())));
+        entries.push(entry(b"t", Value::Bytes(self.transaction_id.to_string().into_bytes())));
+        entries.push(entry(b"y", Value::Bytes(self.kind.name().as_bytes().to_vec())));
+        entries.push(entry(b"q", Value::Bytes(self.kind.name().as_bytes().to_vec())));
         match self.kind {
             QueryKind::GetPeers | QueryKind::FindNode => {
                 let mut arguments = Vec::new();
-                arguments.push((
-                    b"info_hash".to_vec(),
-                    Value::Bytes(self.info_hash.to_vec()),
-                ));
-                arguments.push((b"node_id".to_vec(), Value::Bytes(self.node_id.to_vec())));
-                entries.push((b"a".to_vec(), Value::Dict(arguments)));
+                arguments.push(entry(b"info_hash", Value::Bytes(self.info_hash.to_vec())));
+                arguments.push(entry(b"node_id", Value::Bytes(self.node_id.to_vec())));
+                entries.push(entry(b"a", Value::Dict(arguments)));
             }
             QueryKind::AnnouncePeer => {
                 let mut arguments = Vec::new();
-                arguments.push((
-                    b"info_hash".to_vec(),
-                    Value::Bytes(self.info_hash.to_vec()),
+                arguments.push(entry(b"info_hash", Value::Bytes(self.info_hash.to_vec())));
+                arguments.push(entry(b"port", Value::Int(self.port as i64)));
+                arguments.push(entry(
+                    b"token",
+                    Value::Bytes(self.token.clone().unwrap_or_default().into_bytes()),
                 ));
-                arguments.push((b"port".to_vec(), Value::Int(self.port as i64)));
-                arguments.push((b"token".to_vec(), Value::Bytes(self.token.clone().unwrap_or_default().into_bytes())));
-                arguments.push((b"node_id".to_vec(), Value::Bytes(self.node_id.to_vec())));
-                arguments.push((
-                    b"implied_port".to_vec(),
-                    Value::Int(self.port as i64),
-                ));
-                entries.push((b"a".to_vec(), Value::Dict(arguments)));
+                arguments.push(entry(b"node_id", Value::Bytes(self.node_id.to_vec())));
+                arguments.push(entry(b"implied_port", Value::Int(self.port as i64)));
+                entries.push(entry(b"a", Value::Dict(arguments)));
             }
             QueryKind::Ping => {
                 let mut arguments = Vec::new();
-                arguments.push((b"id".to_vec(), Value::Bytes(self.node_id.to_vec())));
-                entries.push((b"a".to_vec(), Value::Dict(arguments)));
+                arguments.push(entry(b"id", Value::Bytes(self.node_id.to_vec())));
+                entries.push(entry(b"a", Value::Dict(arguments)));
             }
         }
-        let value = Value::Dict(
-            entries
-                .into_iter()
-                .map(|(key, value)| bencode::Entry {
-                    key,
-                    value,
-                    span: 0..0,
-                })
-                .collect(),
-        );
-        bencode::encode(&value)
+        bencode::encode(&Value::Dict(entries))
+    }
+}
+
+/// Build an entry of a dictionary.
+fn entry(key: &[u8], value: Value) -> bencode::Entry {
+    bencode::Entry {
+        key: key.to_vec(),
+        value,
+        span: 0..0,
     }
 }
 
@@ -265,24 +258,15 @@ pub fn parse_answer(data: &[u8]) -> Result<Answer> {
 /// The bytes of an error of the table.
 pub fn encode_error(code: u8, message: &str) -> Vec<u8> {
     let entries = vec![
-        bencode::Entry {
-            key: b"t".to_vec(),
-            value: Value::Bytes(b"".to_vec()),
-            span: 0..0,
-        },
-        bencode::Entry {
-            key: b"y".to_vec(),
-            value: Value::Bytes(b"e".to_vec()),
-            span: 0..0,
-        },
-        bencode::Entry {
-            key: b"e".to_vec(),
-            value: Value::List(vec![
+        entry(b"t", Value::Bytes(b"".to_vec())),
+        entry(b"y", Value::Bytes(b"e".to_vec())),
+        entry(
+            b"e",
+            Value::List(vec![
                 Value::Int(code as i64),
                 Value::Bytes(message.as_bytes().to_vec()),
             ]),
-            span: 0..0,
-        },
+        ),
     ];
     bencode::encode(&Value::Dict(entries))
 }

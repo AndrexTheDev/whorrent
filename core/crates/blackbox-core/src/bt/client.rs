@@ -153,6 +153,11 @@ impl Session {
         self.torrents.is_empty()
     }
 
+    /// Set the identifier of the client.
+    pub fn set_peer_id(&mut self, peer_id: [u8; 20]) {
+        self.config.peer_id = peer_id;
+    }
+
     /// Add a torrent that the user gave as a magnet link.
     ///
     /// The client does not know the plan of the content yet: it asks a
@@ -393,8 +398,10 @@ impl Session {
                     torrent.metadata_extension.insert(address.clone(), extension);
                 }
                 if let Some(size) = handshake.metadata_size {
-                    if torrent.collector.is_none() {
-                        torrent.collector = Some(MetadataCollector::new(size));
+                    if size <= u32::MAX as u64 {
+                        if torrent.collector.is_none() {
+                            torrent.collector = Some(MetadataCollector::new(size as u32));
+                        }
                     }
                 }
                 continue;
@@ -505,15 +512,21 @@ impl Session {
                 }
             }
         }
-        // The client looks for the peers.
-        if now >= torrent.next_announce {
-            torrent.next_announce = now + config.announce_interval;
+        // The client looks for the peers.  The tracker is asked every
+        // few ticks: a tracker that is asked too often refuses the
+        // client, and a client that asks too rarely finds nobody.
+        if torrent.next_announce > 0 {
+            torrent.next_announce -= 1;
+        } else {
+            torrent.next_announce = config.announce_interval;
             let peers = self.announce(info_hash)?;
             torrent.known_peers.extend(peers);
         }
         // The client connects to the peers that it does not know yet.
-        if now >= torrent.next_connect {
-            torrent.next_connect = now + config.connect_interval;
+        if torrent.next_connect > 0 {
+            torrent.next_connect -= 1;
+        } else {
+            torrent.next_connect = config.connect_interval;
             self.connect_peers(info_hash)?;
         }
         // The state of the torrent follows what happened.
@@ -605,6 +618,7 @@ impl Session {
             true,
         );
         let request = transport::http_request(&host, &path, &query);
+        use std::io::Write;
         let mut stream = transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
         stream.set_read_timeout(Some(transport::READ_TIMEOUT))?;
         stream.write_all(&request)?;
