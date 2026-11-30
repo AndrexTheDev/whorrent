@@ -147,7 +147,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log || true
+          cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log
 
       - name: Publish the diagnostics of the formatter (1 of 2)
         if: always() && steps.fmt.outcome != 'success'
