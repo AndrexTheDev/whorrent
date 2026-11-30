@@ -48,6 +48,59 @@ data class TorrentStatus(
         get() = if (chunkCount <= 0L) 0f else (completed.toFloat() / chunkCount.toFloat()).coerceIn(0f, 1f)
 }
 
+/**
+ * A torrent of the standard mode of BitTorrent.
+ *
+ * The standard mode is a **public** network: the tracker and the peers
+ * of the swarm see the address of the client.  The model carries the
+ * progress of the transfer and the reason of the last failure.
+ */
+data class StandardTorrentStatus(
+    /** The identifier of the content, written as hexadecimal. */
+    val infoHash: String,
+    /** The name of the content. */
+    val name: String,
+    /** The state of the transfer ("resolving", "downloading", ...). */
+    val state: String,
+    /** The number of the bytes of the content. */
+    val totalLength: Long,
+    /** The number of the bytes that the client has. */
+    val downloaded: Long,
+    /** The number of the pieces of the content. */
+    val pieceCount: Long,
+    /** The number of the pieces that the client has. */
+    val completed: Long,
+    /** The number of the peers that the client talks to. */
+    val peers: Int,
+    /** The reason of the last failure. */
+    val error: String?
+) {
+    /** Progress in percent. */
+    val progress: Float
+        get() = if (pieceCount <= 0L) {
+            0f
+        } else {
+            (completed.toFloat() / pieceCount.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+/** The state of the session of the standard mode. */
+data class StandardSessionInfo(
+    /** Whether the session is running. */
+    val running: Boolean,
+    /** The identifier of the client, written as hexadecimal. */
+    val peerId: String,
+    /** The port on which the client listens. */
+    val port: Int,
+    /**
+     * The warning that the interface has to show next to the mode.
+     *
+     * The words come from the core: the standard protocol of BitTorrent
+     * is not anonymous, and the client has to say so.
+     */
+    val warning: String
+)
+
 /** Result of the forensic audit of the blinded store. */
 data class AuditReport(
     val clean: Boolean,
@@ -256,6 +309,67 @@ object Parsers {
                 )
             )
         )
+    }
+
+    /** Parse the answer of `nativeStandardList`. */
+    fun parseStandardTorrents(raw: String): NativeResult<List<StandardTorrentStatus>> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the request failed")
+            )
+        }
+        val array = root.optJSONArray("torrents") ?: JSONArray()
+        return NativeResult.Success((0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            StandardTorrentStatus(
+                infoHash = item.optString("info_hash"),
+                name = item.optString("name"),
+                state = item.optString("state"),
+                totalLength = item.optLong("total_length"),
+                downloaded = item.optLong("downloaded"),
+                pieceCount = item.optLong("piece_count"),
+                completed = item.optLong("completed"),
+                peers = item.optInt("peers"),
+                error = if (item.isNull("error")) null else item.optString("error")
+            )
+        })
+    }
+
+    /** Parse the answer of `nativeStandardStart`. */
+    fun parseStandardSession(raw: String): NativeResult<StandardSessionInfo> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the standard mode did not start")
+            )
+        }
+        val item = root.optJSONObject("standard") ?: JSONObject()
+        return NativeResult.Success(
+            StandardSessionInfo(
+                running = item.optBoolean("running"),
+                peerId = item.optString("peer_id"),
+                port = item.optInt("port"),
+                warning = item.optString("warning")
+            )
+        )
+    }
+
+    /** Parse the answer of `nativeStandardWarning`. */
+    fun parseStandardWarning(raw: String): NativeResult<String> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the warning is not available")
+            )
+        }
+        return NativeResult.Success(root.optString("warning"))
     }
 
     /** Parse the answer of `nativeSelftest`. */
