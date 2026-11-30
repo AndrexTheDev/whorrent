@@ -211,13 +211,18 @@ fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
 ///
 /// A client that says nothing is a client that is alive, and the
 /// tracker remembers the events that it was told.
+///
+/// The event is the last parameter of the query, and the query is
+/// followed by the version of the protocol: the value of the parameter
+/// therefore ends at the first space as well as at the first sign of
+/// the next parameter.
 fn event_of_the_request(request: &str) -> String {
     request
         .split("&event=")
         .nth(1)
         .map(|value| {
             value
-                .split('&')
+                .split(|character: char| character == '&' || character.is_whitespace())
                 .next()
                 .unwrap_or("none")
                 .to_string()
