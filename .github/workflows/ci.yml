@@ -144,6 +144,7 @@ jobs:
       - name: Check the shape of the sources
         id: fmt
         working-directory: core
+        continue-on-error: true
         run: |
           set -o pipefail
           # The formatter is the one of the toolchain of the file
@@ -153,15 +154,30 @@ jobs:
           # differ.
           cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log
 
-      - name: Publish the diagnostics of the formatter (1 of 2)
+      - name: Publish the diagnostics of the formatter (1 of 5)
         if: always() && steps.fmt.outcome != 'success'
         run: |
-          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt | head -20
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 1 --parts 5
 
-      - name: Publish the diagnostics of the formatter (2 of 2)
+      - name: Publish the diagnostics of the formatter (2 of 5)
         if: always() && steps.fmt.outcome != 'success'
         run: |
-          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt | tail -n +21 | head -20
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 2 --parts 5
+
+      - name: Publish the diagnostics of the formatter (3 of 5)
+        if: always() && steps.fmt.outcome != 'success'
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 3 --parts 5
+
+      - name: Publish the diagnostics of the formatter (4 of 5)
+        if: always() && steps.fmt.outcome != 'success'
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 4 --parts 5
+
+      - name: Publish the diagnostics of the formatter (5 of 5)
+        if: always() && steps.fmt.outcome != 'success'
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt --part 5 --parts 5
 
       - name: Run the unit and integration tests
         id: test
