@@ -142,6 +142,7 @@ async function runSearch() {
         return;
     }
     state.hits = payload.value;
+    window.__blackboxHits = payload.value;
     renderSearch(state.hits, null);
     setEngineState('ready', 'ok');
 }
@@ -397,6 +398,26 @@ async function applySettings() {
     // The engine that is replaced knows nothing about the transfers of its
     // predecessor.  The screen must not show them any more and the user
     // has to know that the transfers were stopped.
+    //
+    // The results of the last search belong to the engine that is
+    // replaced as well: the magnet links of the old engine name the
+    // provider of the old overlay, and a download that is started from
+    // them would ask a provider that is not there any more.  They are
+    // removed from the screen instead of being left behind as the answer
+    // of the engine that runs now.
+    //
+    // The transfers and the diagnostics of the old engine are removed as
+    // well: a read of the new engine that fails must not show the
+    // numbers of the old one as if they were the state now.
+    state.hits = null;
+    state.torrents = null;
+    state.diagnostics = null;
+    window.__blackboxHits = null;
+    window.__blackboxTorrents = null;
+    window.__blackboxDiagnostics = null;
+    renderSearch(null, null);
+    renderTransfers(null, null);
+    renderPrivacy(null, null);
     if (notice) {
         notice.textContent =
             'The engine was restarted. The transfers were stopped and their blinded data ' +
@@ -552,6 +573,10 @@ async function boot() {
         // The rendering of the search results is exposed as well: a search
         // that the core refused has to show its reason.
         window.__blackboxRenderSearch = renderSearch;
+        // The results of the last search are exposed for the test suite:
+        // a restart removes them, because they belong to the engine that
+        // was replaced.
+        window.__blackboxHits = state.hits;
         // The state of the console is exposed for the test suite: the
         // engine that is replaced has to be released, and the test has to
         // be able to look at the engine that was replaced.

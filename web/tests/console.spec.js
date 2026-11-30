@@ -237,8 +237,28 @@ test.describe('BlackBox core in the browser', () => {
         expect(pageFailures.join(' | ')).toBe('');
     });
 
-    test('the engine that is replaced is released', async ({ page }) => {
-        // The engine of the console lives in the memory of the module of
+    test('a restart removes the results of the engine that was replaced', async ({ page }) => {
+        // The magnet links of the last search name the provider of the
+        // engine that answered it.  After a restart that engine is gone,
+        // so the results of the search are results of an engine that does
+        // not run any more: they have to leave the screen.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+
+        await page.locator('.tab[data-tab="search"]').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(0);
+        // The console does not claim that the index found nothing: it
+        // says that there is no result to show.
+        await expect(page.locator('#search-results')).toContainText('No result');
+        expect(await page.evaluate(() => window.__blackboxHits)).toBeNull();
+    });
+
+    test('the engine that is replaced is released', async ({ page }) => {        // The engine of the console lives in the memory of the module of
         // the browser.  An engine that is replaced but not released stays
         // there for the whole life of the tab.
         const released = await page.evaluate(async () => {
