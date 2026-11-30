@@ -299,7 +299,21 @@ impl Session {
                 error: None,
             },
         );
-        self.set_metainfo(info_hash, metainfo, document_info_bytes(document))?;
+        // The plan of the content is set right away: the torrent is
+        // taken out of the map for the length of the call, because the
+        // call needs the session and the torrent at the same time.
+        let mut torrent = self
+            .torrents
+            .remove(&info_hash)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        let result = self.set_metainfo(
+            &mut torrent,
+            info_hash,
+            metainfo,
+            document_info_bytes(document),
+        );
+        self.torrents.insert(info_hash, torrent);
+        result?;
         Ok(info_hash)
     }
 
@@ -441,7 +455,6 @@ impl Session {
             let connection = match crate::bt::transport::PeerConnection::accept(
                 stream,
                 address,
-                [0u8; 20],
                 self.config.peer_id,
             ) {
                 Ok(connection) => connection,
@@ -578,7 +591,7 @@ impl Session {
                         // store borrows the session.
                         let mut plan = Some((metainfo, Some(bytes)));
                         if let Some((metainfo, bytes)) = plan.take() {
-                            self.set_metainfo(info_hash, metainfo, bytes)?;
+                            self.set_metainfo(torrent, info_hash, metainfo, bytes)?;
                         }
                     }
                 }
@@ -699,7 +712,8 @@ impl Session {
             torrent.next_announce -= 1;
         } else {
             torrent.next_announce = config.announce_interval;
-            let peers = self.announce(info_hash)?;
+            let trackers = torrent.trackers.clone();
+            let peers = self.announce(torrent, &trackers, info_hash)?;
             torrent.known_peers.extend(peers);
         }
         // The client connects to the peers that it does not know yet.
@@ -707,7 +721,7 @@ impl Session {
             torrent.next_connect -= 1;
         } else {
             torrent.next_connect = config.connect_interval;
-            self.connect_peers(info_hash)?;
+            self.connect_peers(torrent, info_hash)?;
         }
         // The table of the distributed hash table is asked as well: a
         // torrent whose tracker is down is still found by the nodes that
@@ -771,8 +785,13 @@ impl Session {
     }
 
     /// Set the plan of a torrent and open its store.
+    ///
+    /// The torrent is given and not looked up: the torrent is out of the
+    /// map of the session while the step runs, and a method that looks
+    /// for it there does not find it.
     fn set_metainfo(
         &mut self,
+        torrent: &mut Torrent,
         info_hash: [u8; 20],
         metainfo: Metainfo,
         info_bytes: Option<Vec<u8>>,
@@ -793,28 +812,33 @@ impl Session {
                 swarm.completed.insert(index);
             }
         }
-        let torrent = self
-            .torrents
-            .get_mut(&info_hash)
-            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
         torrent.name = metainfo.name.clone();
         torrent.metainfo = Some(metainfo);
         torrent.info_bytes = info_bytes;
         torrent.store = Some(store);
+        // The peers that are already connected are the peers of the
+        // swarm: a client that loses them when the plan of a magnet
+        // link arrives talks to nobody.
+        for connection in &torrent.connections {
+            swarm.add_peer(connection.address.to_string(), connection.peer_id);
+        }
         torrent.swarm = Some(swarm);
         torrent.state = TorrentState::Downloading;
         Ok(())
     }
 
     /// Ask the trackers of a torrent for the peers.
-    fn announce(&mut self, info_hash: [u8; 20]) -> Result<Vec<tracker::Peer>> {
-        // The list of the trackers is taken out of the torrent first: the
-        // announcement borrows the session, and the torrent cannot be
-        // borrowed at the same time.
-        let trackers = match self.torrents.get(&info_hash) {
-            Some(torrent) => torrent.trackers.clone(),
-            None => return Ok(Vec::new()),
-        };
+    ///
+    /// The trackers are given and not looked up: the torrent is out of
+    /// the map of the session while the step runs, and a method that
+    /// looks for it there does not find it.
+    fn announce(
+        &mut self,
+        torrent: &mut Torrent,
+        trackers: &[String],
+        info_hash: [u8; 20],
+    ) -> Result<Vec<tracker::Peer>> {
+        let trackers = trackers.to_vec();
         let mut peers = Vec::new();
         for url in &trackers {
             match tracker::kind_of(url) {
@@ -832,9 +856,7 @@ impl Session {
                     let reason = format!(
                         "the tracker {url} asks for TLS, which the client does not speak yet"
                     );
-                    if let Some(torrent) = self.torrents.get_mut(&info_hash) {
-                        torrent.error = Some(reason);
-                    }
+                    torrent.error = Some(reason);
                     continue;
                 }
                 Err(_) => continue,
@@ -909,21 +931,20 @@ impl Session {
     }
 
     /// Open the connections to the peers that the client does not know.
-    fn connect_peers(&mut self, info_hash: [u8; 20]) -> Result<()> {
+    ///
+    /// The torrent is given and not looked up: the torrent is out of the
+    /// map of the session while the step runs, and a method that looks
+    /// for it there does not find it.
+    fn connect_peers(&mut self, torrent: &mut Torrent, info_hash: [u8; 20]) -> Result<()> {
         // The peers and the connections are taken out of the torrent
         // first: the connection borrows the session, and the torrent
         // cannot be borrowed at the same time.
-        let (peers, known) = match self.torrents.get(&info_hash) {
-            Some(torrent) => (
-                torrent.known_peers.clone(),
-                torrent
-                    .connections
-                    .iter()
-                    .map(|connection| connection.address.to_string())
-                    .collect::<Vec<String>>(),
-            ),
-            None => return Ok(()),
-        };
+        let peers = torrent.known_peers.clone();
+        let known: Vec<String> = torrent
+            .connections
+            .iter()
+            .map(|connection| connection.address.to_string())
+            .collect();
         let mut opened = 0usize;
         for peer in peers {
             if known.iter().any(|address| *address == peer.address.to_string()) {
@@ -932,11 +953,7 @@ impl Session {
             // The client talks to a bounded number of peers: a client
             // that talks to every peer of a swarm of ten thousand peers
             // would spend all of its time on the handshakes.
-            let connected = self
-                .torrents
-                .get(&info_hash)
-                .map(|torrent| torrent.connections.len())
-                .unwrap_or(0);
+            let connected = torrent.connections.len();
             if connected + opened >= crate::bt::swarm::MAX_PEERS {
                 break;
             }
@@ -948,11 +965,9 @@ impl Session {
                 Ok(connection) => connection,
                 Err(_) => continue,
             };
-            if let Some(torrent) = self.torrents.get_mut(&info_hash) {
-                torrent.connections.push(connection);
-                if let Some(swarm) = torrent.swarm.as_mut() {
-                    swarm.add_peer(peer.address.to_string(), peer.peer_id);
-                }
+            torrent.connections.push(connection);
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                swarm.add_peer(peer.address.to_string(), peer.peer_id);
             }
             opened += 1;
         }
@@ -974,6 +989,19 @@ fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::bt::bencode::Value;
+
+    /// The bytes of the info dictionary of the sample.
+    fn info_bytes() -> Vec<u8> {
+        let mut info = Vec::new();
+        info.push(b'd');
+        info.extend_from_slice(b"6:lengthi64e");
+        info.extend_from_slice(b"4:name1:a");
+        info.extend_from_slice(b"12:piece lengthi64e");
+        info.extend_from_slice(b"6:pieces20:");
+        info.extend_from_slice(&[0u8; 20]);
+        info.push(b'e');
+        info
+    }
 
     /// A document of a torrent of one file of 64 bytes.
     fn sample() -> Vec<u8> {
@@ -1007,6 +1035,45 @@ mod tests {
         assert!(session
             .add_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
             .is_err());
+    }
+
+    #[test]
+    fn a_torrent_that_is_stepped_is_still_known() {
+        // The step of a torrent takes it out of the map of the session:
+        // a method that looks for it there does not find it, and the
+        // tracker is never asked and the plan of a magnet link never
+        // arrives.
+        let mut session = Session::new(SessionConfig::default());
+        let hash = session
+            .add_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+            .unwrap();
+        session.tick();
+        // The torrent is still there after the step.
+        assert_eq!(session.len(), 1);
+        assert_eq!(session.progress(&hash).unwrap().state, TorrentState::Resolving);
+    }
+
+    #[test]
+    fn the_plan_of_a_magnet_link_is_taken_over() {
+        let bytes = info_bytes();
+        let metainfo = crate::bt::metainfo::parse_info(&bytes).unwrap();
+        let hash = hex::encode(&metainfo.info_hash[..]);
+        let directory = std::env::temp_dir().join("blackbox-client-plan");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        let mut session = Session::new(config);
+        let hash = session
+            .add_magnet(&format!("magnet:?xt=urn:btih:{hash}"))
+            .unwrap();
+        // The plan of the content arrives from a peer.
+        let mut torrent = session.torrents.remove(&hash).unwrap();
+        session
+            .set_metainfo(&mut torrent, hash, metainfo, Some(bytes))
+            .unwrap();
+        session.torrents.insert(hash, torrent);
+        assert!(session.torrents.get(&hash).unwrap().metainfo.is_some());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

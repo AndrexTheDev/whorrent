@@ -126,8 +126,20 @@ pub struct PeerConnection {
     /// Whether the peer opened the connection.
     ///
     /// A peer that opened the connection sends the handshake first: the
-    /// client waits for it and does not send one of its own.
+    /// client waits for it and answers it with a handshake of its own
+    /// once it knows the content that the peer asked for.
     accepted: bool,
+    /// The identifier of the client.
+    ///
+    /// The answer of a peer that opened the connection needs it: the
+    /// handshake of the client names the content and the peer.
+    local_peer_id: [u8; 20],
+    /// The content that the client asked for, when it opened the
+    /// connection.
+    ///
+    /// A peer that answers with another content is not a peer of this
+    /// content: the answer is refused.
+    expected_hash: Option<[u8; 20]>,
     /// The identifier of the content that the peer named in its
     /// handshake.
     remote_info_hash: Option<[u8; 20]>,
@@ -198,6 +210,8 @@ impl PeerConnection {
             messages: VecDeque::new(),
             handshake,
             accepted: false,
+            local_peer_id: peer_id,
+            expected_hash: Some(info_hash),
             remote_info_hash: None,
             polls: 0,
             connector: Some(receiver),
@@ -207,19 +221,17 @@ impl PeerConnection {
     /// Take over a connection that a peer opened.
     ///
     /// The peer sends the handshake first, therefore the client waits
-    /// for it instead of sending one of its own.  The socket is
-    /// non-blocking: the client reads it in the round of the swarm.
+    /// for it: the handshake of the client names the content that the
+    /// peer asked for, and the client does not know it before the peer
+    /// says it.  The answer is written as soon as the handshake of the
+    /// peer is read.  The socket is non-blocking: the client reads it in
+    /// the round of the swarm.
     pub fn accept(
         stream: TcpStream,
         address: SocketAddr,
-        info_hash: [u8; 20],
         peer_id: [u8; 20],
     ) -> Result<PeerConnection> {
         stream.set_nonblocking(true)?;
-        let handshake = peer::Handshake::new(info_hash, peer_id)
-            .with_extensions()
-            .with_dht()
-            .encode();
         Ok(PeerConnection {
             address,
             state: ConnectionState::Handshaking,
@@ -228,8 +240,10 @@ impl PeerConnection {
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
             messages: VecDeque::new(),
-            handshake,
+            handshake: Vec::new(),
             accepted: true,
+            local_peer_id: peer_id,
+            expected_hash: None,
             remote_info_hash: None,
             polls: 0,
             connector: None,
@@ -395,9 +409,30 @@ impl PeerConnection {
                 return Ok(false);
             }
             let handshake = peer::Handshake::decode(&self.incoming[..peer::HANDSHAKE_LEN])?;
+            // A peer that answers with another content is not a peer of
+            // this content: the client asked for one content and the
+            // peer names another one.
+            if let Some(expected) = self.expected_hash {
+                if handshake.info_hash != expected {
+                    self.state = ConnectionState::Closed;
+                    return Err(Error::Protocol(
+                        "the peer answered for another content".into(),
+                    ));
+                }
+            }
             self.peer_id = Some(handshake.peer_id);
             self.remote_info_hash = Some(handshake.info_hash);
             self.incoming.drain(..peer::HANDSHAKE_LEN);
+            // The client answers a peer that opened the connection: the
+            // handshake is a dialogue, and a peer that waits for the
+            // handshake of the client says nothing else.
+            if self.accepted {
+                let answer = peer::Handshake::new(handshake.info_hash, self.local_peer_id)
+                    .with_extensions()
+                    .with_dht()
+                    .encode();
+                self.outgoing.push_back(answer);
+            }
             self.state = ConnectionState::Ready;
         }
         self.flush()?;
@@ -697,6 +732,49 @@ mod tests {
         }
         assert!(taken);
         let _ = peer.join();
+    }
+
+    #[test]
+    fn a_peer_that_opens_a_connection_gets_a_handshake() {
+        // The handshake is a dialogue: a peer that opens the connection
+        // sends its handshake and waits for the one of the client.  A
+        // client that does not answer leaves the peer waiting for ever.
+        let listener = PeerListener::bind(0).unwrap();
+        let port = listener.port();
+        let peer = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .write_all(
+                    &peer::Handshake::new([7u8; 20], [3u8; 20])
+                        .encode(),
+                )
+                .unwrap();
+            // The client answers with a handshake of its own.
+            let mut answer = [0u8; peer::HANDSHAKE_LEN];
+            socket.read_exact(&mut answer).unwrap();
+            peer::Handshake::decode(&answer).unwrap()
+        });
+        let mut connection = None;
+        for _ in 0..100 {
+            if let Some((address, stream)) = listener.accept().unwrap() {
+                connection = Some(PeerConnection::accept(stream, address, [9u8; 20]).unwrap());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut connection = connection.expect("the peer was taken");
+        for _ in 0..100 {
+            if connection.poll().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The content that the peer asked for is the content of the
+        // answer.
+        assert_eq!(connection.remote_info_hash(), Some([7u8; 20]));
+        let answer = peer.join().unwrap();
+        assert_eq!(answer.info_hash, [7u8; 20]);
+        assert_eq!(answer.peer_id, [9u8; 20]);
     }
 
     #[test]
