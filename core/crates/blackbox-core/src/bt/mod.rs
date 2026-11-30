@@ -35,12 +35,14 @@ pub mod piece;
 pub mod sha1;
 pub mod store;
 pub mod swarm;
+#[cfg(test)]
+pub mod testkit;
 pub mod tracker;
 pub mod transport;
 
 pub use client::{Session, SessionConfig, TorrentProgress, TorrentState};
 pub use metadata::MetadataCollector;
-pub use metainfo::{MagnetLink, Metainfo};
+pub use metainfo::{MagnetLink, Metainfo, TrackerTiers};
 pub use peer::{PeerMessage, PeerState};
 pub use piece::{BLOCK_SIZE, MAX_PIECE_LEN};
 pub use store::PieceStore;

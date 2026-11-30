@@ -16,7 +16,7 @@
 //!    and written into the store.
 
 use crate::bt::metadata::{MetadataCollector, MetadataMessage};
-use crate::bt::metainfo::{MagnetLink, Metainfo};
+use crate::bt::metainfo::{MagnetLink, Metainfo, TrackerTiers};
 use crate::bt::peer::{self, PeerMessage, EXTENDED_HANDSHAKE_ID};
 use crate::bt::store::PieceStore;
 use crate::bt::swarm::Swarm;
@@ -87,8 +87,15 @@ struct Torrent {
     store: Option<PieceStore>,
     /// The plan of a magnet link, while it is being collected.
     collector: Option<MetadataCollector>,
-    /// The trackers that the torrent knows.
-    trackers: Vec<String>,
+    /// The trackers that the torrent knows, in the tiers of the protocol.
+    trackers: TrackerTiers,
+    /// The tier of the trackers that is in use.
+    ///
+    /// The client asks the trackers of this tier first.  The next tier
+    /// is used only when the trackers of this tier do not answer: a
+    /// tracker that is down does not keep the client from asking the
+    /// trackers of the next tier.
+    tier: usize,
     /// The peers that the trackers announced and that the client does not
     /// know yet.
     known_peers: Vec<tracker::Peer>,
@@ -113,6 +120,13 @@ struct Torrent {
     /// The number of the ticks that have to pass before the client
     /// announces itself to the trackers again.
     next_announce: u32,
+    /// The number of the seconds that the trackers asked the client to
+    /// wait before it announces itself again.
+    ///
+    /// The trackers of the protocol say how often the client has to
+    /// come back.  A client that ignores that number asks too often,
+    /// and a tracker that is asked too often refuses the client.
+    announce_interval: Option<u64>,
     /// The number of the ticks that have to pass before the client tries
     /// a peer again.
     next_connect: u32,
@@ -133,7 +147,19 @@ pub struct SessionConfig {
     /// The directory that holds the content of the torrents.
     pub data_dir: PathBuf,
     /// The number of the ticks between two announcements to a tracker.
+    ///
+    /// The number is used when the tracker does not say when the client
+    /// has to come back.  A tracker that says it is the one that is
+    /// obeyed: a client that announces itself too often is a client
+    /// that the tracker refuses.
     pub announce_interval: u32,
+    /// The time that one tick of the session lasts.
+    ///
+    /// The session has no clock of its own: the caller decides how
+    /// often it calls [`Session::tick`].  A tracker asks the client to
+    /// come back after a number of seconds, and the client turns that
+    /// number into ticks with the time of a tick.
+    pub tick_duration: Duration,
     /// The number of the ticks between two attempts to a peer.
     pub connect_interval: u32,
     /// The number of the ticks between two questions of the distributed
@@ -160,6 +186,7 @@ impl Default for SessionConfig {
             port: 0,
             data_dir: PathBuf::from("torrents"),
             announce_interval: 1800,
+            tick_duration: Duration::from_secs(1),
             connect_interval: 5,
             table_interval: 60,
             seed: true,
@@ -268,14 +295,11 @@ impl Session {
         if self.torrents.contains_key(&link.info_hash) {
             return Err(Error::InvalidArgument("the torrent is already known".into()));
         }
-        let mut trackers = link.trackers.clone();
-        if trackers.is_empty() {
-            // A magnet link without a tracker is only useful with the
-            // distributed hash table.  The client announces itself to
-            // the bootstrap nodes of the table, which is what the
-            // standard protocol asks for.
-            trackers.push(crate::bt::dht::BOOTSTRAP_URL.to_string());
-        }
+        // A magnet link without a tracker is only useful with the
+        // distributed hash table.  The table has its own bootstrap
+        // nodes: they are not trackers, and the client does not
+        // announce itself to them as if they were.
+        let trackers = TrackerTiers::from_flat(link.trackers.clone());
         let name = link.name.clone().unwrap_or_default();
         self.torrents.insert(
             link.info_hash,
@@ -289,12 +313,14 @@ impl Session {
                 store: None,
                 collector: None,
                 trackers,
+                tier: 0,
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
                 waiting: BTreeMap::new(),
                 announced: false,
                 next_announce: 0,
+                announce_interval: None,
                 next_connect: 0,
                 next_table: 0,
                 error: None,
@@ -325,12 +351,14 @@ impl Session {
                 store: None,
                 collector: None,
                 trackers: metainfo.trackers.clone(),
+                tier: 0,
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
                 waiting: BTreeMap::new(),
                 announced: false,
                 next_announce: 0,
+                announce_interval: None,
                 next_connect: 0,
                 next_table: 0,
                 error: None,
@@ -355,16 +383,35 @@ impl Session {
     }
 
     /// Pause a torrent of the session.
+    ///
+    /// The trackers are told that the client is gone: a tracker that is
+    /// not told keeps the client in the swarm as a peer that never
+    /// answers, and the peers that try to reach it wait for a
+    /// connection that never comes.
     pub fn pause(&mut self, info_hash: &[u8; 20]) -> Result<()> {
-        let torrent = self
+        // The torrent is taken out of the map for the length of the
+        // call: the trackers are told that the client is gone, and the
+        // call needs the session and the torrent at the same time.
+        let mut torrent = self
             .torrents
-            .get_mut(info_hash)
+            .remove(info_hash)
             .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
         torrent.state = TorrentState::Paused;
         for connection in &mut torrent.connections {
             connection.close();
         }
         torrent.connections.clear();
+        let trackers = torrent.trackers.clone();
+        let hash = torrent.info_hash;
+        if let Err(error) = self.announce_stopped(&trackers, hash) {
+            torrent.error = Some(error.to_string());
+        }
+        // The client starts again when the torrent is resumed: the
+        // trackers were told that the client is gone, therefore they
+        // have to be told that it is back.
+        torrent.announced = false;
+        torrent.next_announce = 0;
+        self.torrents.insert(*info_hash, torrent);
         Ok(())
     }
 
@@ -422,53 +469,75 @@ impl Session {
     }
 
     /// Tell the trackers of a torrent that the client is gone.
-    fn announce_stopped(&mut self, trackers: &[String], info_hash: [u8; 20]) -> Result<()> {
-        for url in trackers {
-            match tracker::kind_of(url) {
-                Ok(TrackerKind::Http) => {
-                    let (kind, host, port, path) = transport::tracker_address(url)?;
-                    if kind != TrackerKind::Http {
-                        continue;
-                    }
-                    let query = tracker::http_announce_query_stopped(
-                        &info_hash,
-                        &self.config.peer_id,
-                        self.config.port,
-                        0,
-                        0,
-                        0,
-                    );
-                    let request = transport::http_request(&host, &path, &query);
-                    use std::io::Write;
-                    let mut stream =
-                        transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
-                    // The client is on its way out: a tracker that does
-                    // not answer must not hold the client for long.
-                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    stream.write_all(&request)?;
-                    stream.flush()?;
-                    let answer = transport::read_to_end(&mut stream, transport::MAX_HTTP_ANSWER)?;
-                    let (status, _) = transport::parse_http_answer(&answer)?;
-                    if status != 200 {
-                        return Err(Error::Protocol(format!(
-                            "the tracker answered with the status {status}"
-                        )));
-                    }
-                }
+    ///
+    /// Every tracker of every tier is told: the client does not know
+    /// which of them saw it, and a tracker that is not told keeps the
+    /// client in the swarm until the peer times out.
+    ///
+    /// A tracker that does not answer does not keep the client from
+    /// telling the other trackers: the reason of the first failure is
+    /// given at the end, and the trackers that come after it are still
+    /// told.
+    fn announce_stopped(&mut self, trackers: &TrackerTiers, info_hash: [u8; 20]) -> Result<()> {
+        let mut failure: Option<Error> = None;
+        for url in trackers.iter() {
+            let result = match tracker::kind_of(url) {
+                Ok(TrackerKind::Http) => self.announce_stopped_http(url, info_hash),
                 Ok(TrackerKind::Udp) => {
                     // The tracker of the protocol without connection is
                     // told the same way.
-                    let _ = self.announce_udp(
+                    self.announce_udp(
                         url,
                         info_hash,
                         0,
                         0,
                         0,
                         tracker::AnnounceEvent::Stopped,
-                    );
+                    )
+                    .map(|_| ())
                 }
                 _ => continue,
+            };
+            if let Err(error) = result {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Tell one HTTP tracker that the client is gone.
+    fn announce_stopped_http(&mut self, url: &str, info_hash: [u8; 20]) -> Result<()> {
+        let (kind, host, port, path) = transport::tracker_address(url)?;
+        if kind != TrackerKind::Http {
+            return Ok(());
+        }
+        let query = tracker::http_announce_query_stopped(
+            &info_hash,
+            &self.config.peer_id,
+            self.config.port,
+            0,
+            0,
+            0,
+        );
+        let request = transport::http_request(&host, &path, &query);
+        use std::io::Write;
+        let mut stream = transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
+        // The client is on its way out: a tracker that does not answer
+        // must not hold the client for long.
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(&request)?;
+        stream.flush()?;
+        let answer = transport::read_to_end(&mut stream, transport::MAX_HTTP_ANSWER)?;
+        let (status, _) = transport::parse_http_answer(&answer)?;
+        if status != 200 {
+            return Err(Error::Protocol(format!(
+                "the tracker answered with the status {status}"
+            )));
         }
         Ok(())
     }
@@ -1000,7 +1069,6 @@ impl Session {
         if torrent.next_announce > 0 {
             torrent.next_announce -= 1;
         } else {
-            torrent.next_announce = config.announce_interval;
             let trackers = torrent.trackers.clone();
             // The tracker wants to know how many bytes the client still
             // needs: a client that announces that it needs nothing is a
@@ -1014,23 +1082,13 @@ impl Session {
                 ),
                 None => (0, 0, 0),
             };
-            // The first announcement says that the client starts; the
-            // ones that follow say that the client is alive.  A tracker
-            // that is told that the client starts again and again does
-            // not know whether the client is a new one.
+            // Whether the client has the whole content: the tracker is
+            // told about it in the event of the announcement.
             let complete = torrent
                 .swarm
                 .as_ref()
                 .map(|swarm| swarm.is_complete())
                 .unwrap_or(false);
-            let event = if !torrent.announced {
-                torrent.announced = true;
-                tracker::AnnounceEvent::Started
-            } else if complete {
-                tracker::AnnounceEvent::Completed
-            } else {
-                tracker::AnnounceEvent::None
-            };
             let peers = self.announce(
                 torrent,
                 &trackers,
@@ -1038,8 +1096,16 @@ impl Session {
                 uploaded,
                 downloaded,
                 left,
-                event,
-            )?;
+                complete,
+            );
+            // The trackers say how often the client has to come back.
+            // The client obeys the smallest number of seconds that they
+            // asked for, and falls back on the number of the ticks of
+            // the configuration when no tracker answered.
+            torrent.next_announce = match torrent.announce_interval {
+                Some(seconds) => ticks_of(seconds, config.tick_duration),
+                None => config.announce_interval,
+            };
             // A tracker names the peers that it knows with every
             // announcement.  The client keeps every peer once: a list
             // that grows with every announcement is a list that no
@@ -1183,48 +1249,139 @@ impl Session {
 
     /// Ask the trackers of a torrent for the peers.
     ///
+    /// The trackers are used in the tiers of the protocol: the trackers
+    /// of the tier that is in use are asked one after the other, and the
+    /// next tier is used only when the trackers of the tier that is in
+    /// use do not answer.  A tracker that answers with no peer is a
+    /// tracker that works: the client stays in its tier.
+    ///
     /// The trackers are given and not looked up: the torrent is out of
     /// the map of the session while the step runs, and a method that
     /// looks for it there does not find it.
+    ///
+    /// The number of seconds that the client has to wait before it
+    /// announces itself again is the one that the trackers asked for.
+    ///
+    /// The event of the announcement is chosen here and not by the
+    /// caller: a tier that does not know the client yet is told that
+    /// the client starts, and the client says that it has the whole
+    /// content only when it has it.
     fn announce(
         &mut self,
         torrent: &mut Torrent,
-        trackers: &[String],
+        trackers: &TrackerTiers,
+        info_hash: [u8; 20],
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        complete: bool,
+    ) -> Vec<tracker::Peer> {
+        let tiers = trackers.tiers();
+        if tiers.is_empty() {
+            return Vec::new();
+        }
+        let mut peers = Vec::new();
+        // The number of seconds that the trackers asked for: the
+        // smallest one of them is the one that the client obeys.
+        let mut interval: Option<u64> = None;
+        let mut failure: Option<String> = None;
+        let start = torrent.tier.min(tiers.len() - 1);
+        for step in 0..tiers.len() {
+            let index = (start + step) % tiers.len();
+            // The first announcement says that the client starts; the
+            // ones that follow say that the client is alive.  A tracker
+            // that is told that the client starts again and again does
+            // not know whether the client is a new one.  A tier that
+            // does not know the client yet is told that it starts.
+            let event = if !torrent.announced || torrent.tier != index {
+                tracker::AnnounceEvent::Started
+            } else if complete {
+                tracker::AnnounceEvent::Completed
+            } else {
+                tracker::AnnounceEvent::None
+            };
+            let mut answered = false;
+            for url in &tiers[index] {
+                match self.announce_one(url, info_hash, uploaded, downloaded, left, event) {
+                    Ok((found, seconds)) => {
+                        answered = true;
+                        peers.extend(found);
+                        // A tracker that does not say when the client
+                        // has to come back says nothing: the number of
+                        // the configuration is used instead.
+                        if seconds > 0 {
+                            interval = Some(match interval {
+                                Some(current) => current.min(seconds),
+                                None => seconds,
+                            });
+                        }
+                    }
+                    Err(reason) => {
+                        // A tracker that does not answer does not keep
+                        // the client from asking the other trackers.
+                        // The reason of the first failure is the one
+                        // that the user is shown.
+                        if failure.is_none() {
+                            failure = Some(reason.to_string());
+                        }
+                    }
+                }
+            }
+            if answered {
+                // The tier that answered is the tier that is in use, and
+                // the client has announced itself to it.
+                torrent.announced = true;
+                torrent.tier = index;
+                break;
+            }
+        }
+        if let Some(reason) = failure {
+            torrent.error = Some(reason);
+        }
+        // The number of the seconds that the client waits is kept with
+        // the torrent: the client asks the trackers again when it is
+        // time, and not before.
+        if let Some(seconds) = interval {
+            torrent.announce_interval = Some(seconds);
+        }
+        peers
+    }
+
+    /// Ask one tracker for the peers.
+    ///
+    /// The answer of the tracker carries the number of the seconds that
+    /// the client has to wait before it announces itself again.
+    fn announce_one(
+        &mut self,
+        url: &str,
         info_hash: [u8; 20],
         uploaded: u64,
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<Vec<tracker::Peer>> {
-        let trackers = trackers.to_vec();
-        let mut peers = Vec::new();
-        for url in &trackers {
-            match tracker::kind_of(url) {
-                Ok(TrackerKind::Udp) => {
-                    peers.extend(
-                        self.announce_udp(url, info_hash, uploaded, downloaded, left, event)?,
-                    );
-                }
-                Ok(TrackerKind::Http) => {
-                    peers.extend(
-                        self.announce_http(url, info_hash, uploaded, downloaded, left, event)?,
-                    );
-                }
-                Ok(TrackerKind::Https) => {
-                    // The client speaks plain HTTP.  A tracker that asks
-                    // for TLS is not asked with a plaintext that it
-                    // cannot read: the torrent carries the reason, so
-                    // that the user knows why this tracker is quiet.
-                    let reason = format!(
-                        "the tracker {url} asks for TLS, which the client does not speak yet"
-                    );
-                    torrent.error = Some(reason);
-                    continue;
-                }
-                Err(_) => continue,
+    ) -> Result<(Vec<tracker::Peer>, u64)> {
+        match tracker::kind_of(url) {
+            Ok(TrackerKind::Udp) => {
+                let (peers, seconds) =
+                    self.announce_udp(url, info_hash, uploaded, downloaded, left, event)?;
+                Ok((peers, seconds))
             }
+            Ok(TrackerKind::Http) => {
+                let (peers, seconds) =
+                    self.announce_http(url, info_hash, uploaded, downloaded, left, event)?;
+                Ok((peers, seconds))
+            }
+            Ok(TrackerKind::Https) => {
+                // The client speaks plain HTTP.  A tracker that asks for
+                // TLS is not asked with a plaintext that it cannot read:
+                // the torrent carries the reason, so that the user
+                // knows why this tracker is quiet.
+                Err(Error::Protocol(format!(
+                    "the tracker {url} asks for TLS, which the client does not speak yet"
+                )))
+            }
+            Err(error) => Err(error),
         }
-        Ok(peers)
     }
 
     /// Ask an HTTP tracker for the peers.
@@ -1236,10 +1393,10 @@ impl Session {
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<Vec<tracker::Peer>> {
+    ) -> Result<(Vec<tracker::Peer>, u64)> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let query = tracker::http_announce_query(
             &info_hash,
@@ -1264,7 +1421,8 @@ impl Session {
                 "the tracker answered with the status {status}"
             )));
         }
-        Ok(tracker::parse_http_answer(&body)?.peers)
+        let answer = tracker::parse_http_answer(&body)?;
+        Ok((answer.peers, answer.interval))
     }
 
     /// Ask a UDP tracker for the peers.
@@ -1276,11 +1434,11 @@ impl Session {
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<Vec<tracker::Peer>> {
+    ) -> Result<(Vec<tracker::Peer>, u64)> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
         if kind != TrackerKind::Udp {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -1306,7 +1464,8 @@ impl Session {
         };
         socket.send(&tracker::udp_announce_request(&request))?;
         let read = socket.recv(&mut buffer)?;
-        Ok(tracker::parse_udp_announce(&buffer[..read], transaction)?.peers)
+        let answer = tracker::parse_udp_announce(&buffer[..read], transaction)?;
+        Ok((answer.peers, u64::from(answer.interval)))
     }
 
     /// Open the connections to the peers that the client does not know.
@@ -1319,7 +1478,7 @@ impl Session {
         // first: the connection borrows the session, and the torrent
         // cannot be borrowed at the same time.
         let peers = torrent.known_peers.clone();
-        let known: Vec<String> = torrent
+        let mut known: Vec<String> = torrent
             .connections
             .iter()
             .map(|connection| connection.address.to_string())
@@ -1344,6 +1503,10 @@ impl Session {
                 Ok(connection) => connection,
                 Err(_) => continue,
             };
+            // The address of the peer is remembered right away: two
+            // trackers that name the same peer must not open two
+            // connections to it.
+            known.push(peer.address.to_string());
             torrent.connections.push(connection);
             if let Some(swarm) = torrent.swarm.as_mut() {
                 swarm.add_peer(peer.address.to_string(), peer.peer_id);
@@ -1369,8 +1532,28 @@ fn uses_the_table(torrent: &Torrent) -> bool {
         .unwrap_or(false)
 }
 
+/// The number of the ticks that the client waits before it announces
+/// itself again.
+///
+/// The trackers of the protocol ask the client to come back after a
+/// number of seconds.  The session has no clock of its own: the caller
+/// decides how often it calls [`Session::tick`], and the number of the
+/// seconds is turned into a number of ticks with the time of a tick.
+///
+/// The number is never zero: a client that announces itself in the very
+/// same tick asks the tracker as often as it ticks.
+fn ticks_of(seconds: u64, tick: Duration) -> u32 {
+    let millis = tick.as_millis().max(1) as u64;
+    let wanted = seconds.saturating_mul(1000);
+    let ticks = wanted.div_ceil(millis);
+    ticks.clamp(1, u64::from(u32::MAX)) as u32
+}
+
 /// The bytes of the info dictionary of a document.
-fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
+///
+/// The identifier of the content is the hash of these bytes, and the
+/// plan of the content is written again with them.
+pub fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
     let value = crate::bt::bencode::decode(document).ok()?;
     let entries = value.as_dict()?;
     let info = entries
@@ -1383,157 +1566,9 @@ fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::bt::bencode::Value;
+    use crate::bt::testkit::{document_with, Tracker};
     use std::io::{Read, Write};
 
-
-    /// A tracker that collects the peers that announce themselves.
-    ///
-    /// The tracker is a real HTTP server: the client asks it with a
-    /// request and it answers with the peers that announced themselves.
-    /// The test therefore walks the whole way that a user walks: the
-    /// tracker names the peer, the client connects to it, and the
-    /// pieces change hands.
-    struct Tracker {
-        port: u16,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl Tracker {
-        /// Start a tracker on a port of the local host.
-        fn start() -> Tracker {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            listener.set_nonblocking(true).unwrap();
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let thread_stop = std::sync::Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
-                // The peers that announced themselves, by their address.
-                let mut peers: Vec<[u8; 6]> = Vec::new();
-                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let accepted = match listener.accept() {
-                        Ok(accepted) => accepted,
-                        Err(ref error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock =>
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    let (mut stream, _) = accepted;
-                    // The socket that the listener takes over waits
-                    // like every other socket: the listener does not
-                    // wait, and the socket that it hands over does not
-                    // have to wait either.
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    // The request of the client is read until the end of
-                    // its header.
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 1024];
-                    while request.len() < 8192 {
-                        match stream.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(count) => {
-                                request.extend_from_slice(&buffer[..count]);
-                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    let peer = peer_of_the_request(&text);
-                    if let Some(peer) = peer {
-                        if !peers.contains(&peer) {
-                            peers.push(peer);
-                        }
-                    }
-                    // The answer names every peer but the one that asked.
-                    let others: Vec<[u8; 6]> = peers
-                        .iter()
-                        .copied()
-                        .filter(|known| Some(*known) != peer)
-                        .collect();
-                    let mut body = Vec::new();
-                    body.push(b'd');
-                    body.extend_from_slice(b"8:intervali1800e");
-                    body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
-                    for known in &others {
-                        body.extend_from_slice(known);
-                    }
-                    body.push(b'e');
-                    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
-                    answer.extend_from_slice(body.len().to_string().as_bytes());
-                    answer.extend_from_slice(b"\r\n\r\n");
-                    answer.extend_from_slice(&body);
-                    let _ = stream.write_all(&answer);
-                }
-            });
-            Tracker {
-                port,
-                stop,
-                handle: Some(handle),
-            }
-        }
-
-        /// The address of the tracker.
-        fn announce(&self) -> String {
-            format!("http://127.0.0.1:{}/announce", self.port)
-        }
-    }
-
-    impl Drop for Tracker {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    /// The address of the peer that sent the request.
-    ///
-    /// The peers of the test are on the local host, and the client
-    /// tells the tracker the port that it listens on.
-    fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
-        let port = request
-            .split("&port=")
-            .nth(1)?
-            .split('&')
-            .next()?
-            .parse::<u16>()
-            .ok()?;
-        Some([127, 0, 0, 1, (port >> 8) as u8, (port & 0xff) as u8])
-    }
-
-    /// The document of a torrent of one file with the given pieces.
-    fn document_with(announce: &str, pieces: &[Vec<u8>], piece_length: u32) -> Vec<u8> {
-        let mut info = Vec::new();
-        info.push(b'd');
-        info.extend_from_slice(b"6:lengthi");
-        info.extend_from_slice((pieces.len() as u64 * piece_length as u64).to_string().as_bytes());
-        info.push(b'e');
-        info.extend_from_slice(b"4:name11:content.bin");
-        info.extend_from_slice(b"12:piece lengthi");
-        info.extend_from_slice(piece_length.to_string().as_bytes());
-        info.push(b'e');
-        info.extend_from_slice(format!("6:pieces{}:", pieces.len() * 20).as_bytes());
-        for piece in pieces {
-            info.extend_from_slice(&crate::bt::sha1::digest(piece));
-        }
-        info.push(b'e');
-        let mut document = Vec::new();
-        document.push(b'd');
-        document.extend_from_slice(format!("8:announce{}:", announce.len()).as_bytes());
-        document.extend_from_slice(announce.as_bytes());
-        document.extend_from_slice(b"4:info");
-        document.extend_from_slice(&info);
-        document.push(b'e');
-        document
-    }
 
     /// The bytes of the info dictionary of the sample.
     fn info_bytes() -> Vec<u8> {
@@ -1573,7 +1608,9 @@ mod tests {
         let piece_length = 16 * 1024u32;
         let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
         let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
-        let tracker = Tracker::start();
+        // The tracker asks the clients to come back after two seconds:
+        // the tests do not wait for half an hour.
+        let tracker = Tracker::start_with_interval(2);
         let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
         let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
 
@@ -1657,7 +1694,9 @@ mod tests {
         let piece_length = 16 * 1024u32;
         let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
         let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
-        let tracker = Tracker::start();
+        // The tracker asks the clients to come back after two seconds:
+        // the tests do not wait for half an hour.
+        let tracker = Tracker::start_with_interval(2);
         let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
         let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
 
@@ -1957,6 +1996,227 @@ mod tests {
         session.remove(&hash).unwrap();
         assert!(session.is_empty());
         assert!(session.remove(&hash).is_err());
+    }
+
+    #[test]
+    fn a_tracker_that_does_not_answer_lets_the_client_ask_the_next_tier() {
+        // The trackers of a torrent are in tiers: the client asks the
+        // trackers of the tier that is in use, and it asks the next tier
+        // only when the trackers of that tier do not answer.  A client
+        // that asks every tracker of every tier at once never fails
+        // over, and a tracker that is down holds it back.
+        let (first, second) = crate::bt::testkit::sample_content();
+        let piece_length = crate::bt::testkit::SAMPLE_PIECE_LENGTH;
+        let broken = Tracker::refusing();
+        let working = Tracker::start_with_interval(2);
+        let tiers = vec![vec![broken.announce()], vec![working.announce()]];
+        let document = crate::bt::testkit::document_with_tiers(
+            &tiers,
+            &[first.clone(), second.clone()],
+            piece_length,
+        );
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content already.
+        let seed_directory = std::env::temp_dir().join("blackbox-tier-seed");
+        crate::bt::testkit::seed_with_content(&seed_directory, &document, &first, &second);
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that downloads asks the tracker of the first tier,
+        // and the tracker of the second tier after it.
+        let download_directory = std::env::temp_dir().join("blackbox-tier-download");
+        let _ = std::fs::remove_dir_all(&download_directory);
+        let download_config = SessionConfig {
+            data_dir: download_directory.clone(),
+            seed: false,
+            dht: false,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut download = Session::new(download_config);
+        download.add_metainfo(&document).unwrap();
+
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            download.tick();
+            let progress = download.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let progress = download.progress(&hash).unwrap();
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not find the peer in the second tier: {:?}",
+            progress
+        );
+        assert!(
+            broken.announcements() > 0,
+            "the tracker of the first tier was not asked"
+        );
+        assert!(
+            working.announcements() > 0,
+            "the tracker of the second tier was not asked"
+        );
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&download_directory);
+    }
+
+    #[test]
+    fn a_paused_torrent_tells_the_trackers_that_the_client_is_gone() {
+        // A tracker that is not told keeps the client in the swarm as a
+        // peer that never answers: the peers that try to reach it wait
+        // for a connection that never comes.
+        let tracker = Tracker::start_with_interval(2);
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-paused-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        assert!(
+            tracker.events().iter().any(|event| event == "started"),
+            "the client did not announce itself: {:?}",
+            tracker.events()
+        );
+        session.pause(&hash).unwrap();
+        assert!(
+            tracker.events().iter().any(|event| event == "stopped"),
+            "the tracker was not told that the client is gone: {:?}",
+            tracker.events()
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_tracker_that_does_not_answer_does_not_keep_the_others_from_being_told() {
+        // The client tells every tracker that it is gone.  A tracker
+        // that refuses the client does not keep the client from telling
+        // the trackers that come after it.
+        let broken = Tracker::refusing();
+        let working = Tracker::start_with_interval(2);
+        let tiers = vec![vec![broken.announce()], vec![working.announce()]];
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = crate::bt::testkit::document_with_tiers(
+            &tiers,
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-stopped-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        session.pause(&hash).unwrap();
+        assert!(
+            working.events().iter().any(|event| event == "stopped"),
+            "the tracker of the second tier was not told: {:?}",
+            working.events()
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_client_comes_back_when_the_tracker_says_so() {
+        // The tracker asks the client to come back after a number of
+        // seconds.  A client that asks too often is a client that the
+        // tracker refuses.
+        let tracker = Tracker::start_with_interval(900);
+        assert_eq!(tracker.interval(), 900);
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-interval-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        // One tick of the session lasts a second, therefore the nine
+        // hundred seconds of the tracker are nine hundred ticks.
+        config.tick_duration = Duration::from_secs(1);
+        let mut session = Session::new(config);
+        let _ = session.add_metainfo(&document).unwrap();
+        session.tick();
+        let announced = tracker.announcements();
+        assert!(announced > 0, "the client did not announce itself");
+        // The client does not come back before the tracker says so.
+        for _ in 0..100 {
+            session.tick();
+        }
+        assert_eq!(
+            tracker.announcements(),
+            announced,
+            "the client announced itself too early"
+        );
+        // The client comes back when the interval has passed.
+        for _ in 0..950 {
+            session.tick();
+        }
+        assert!(
+            tracker.announcements() > announced,
+            "the client did not come back when the tracker said so"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_resumed_torrent_announces_itself_again() {
+        // The tracker was told that the client is gone: the client has
+        // to say that it starts again when the torrent is resumed.
+        let tracker = Tracker::start_with_interval(2);
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-resumed-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        session.pause(&hash).unwrap();
+        session.resume(&hash).unwrap();
+        session.tick();
+        let events = tracker.events();
+        assert_eq!(
+            events.iter().filter(|event| *event == "started").count(),
+            2,
+            "the client did not announce itself again: {events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|event| *event == "stopped").count(),
+            1,
+            "the client did not tell the tracker that it is gone: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub struct StandardTorrentStatus {
 }
 
 /// The configuration of the standard mode.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StandardConfig {
     /// The port on which the client listens.
     ///
@@ -66,6 +66,37 @@ pub struct StandardConfig {
     /// A client that only downloads and never seeds is a client that
     /// the swarm loses when it stops.
     pub seed: bool,
+    /// Whether the client asks the table of the distributed hash table.
+    ///
+    /// The table is a public network: a node of it sees the address of
+    /// the client and the identifier of the content that it looks for.
+    /// A client that does not want that does not ask the table, and it
+    /// finds the peers with the trackers alone.
+    #[serde(default = "dht_by_default")]
+    pub dht: bool,
+}
+
+/// Whether the client asks the table of the peers by default.
+///
+/// The table is the second way to find the peers, and the client that
+/// does not want the public network does not use it.
+fn dht_by_default() -> bool {
+    true
+}
+
+impl Default for StandardConfig {
+    /// The configuration that the client uses when the caller names
+    /// nothing.
+    ///
+    /// The client asks the table of the peers: the table is the second
+    /// way to find the peers, and the trackers alone are not enough.
+    fn default() -> StandardConfig {
+        StandardConfig {
+            port: 0,
+            seed: false,
+            dht: dht_by_default(),
+        }
+    }
 }
 
 /// What the engine tells about the session of the standard protocol.
@@ -126,7 +157,7 @@ impl StandardSession {
     /// The identifier of the client is drawn from the entropy of the
     /// system: a fixed identifier would tell every tracker that it
     /// talks to the same client.
-    pub fn start(&self, port: u16, seed: bool) -> Result<u16> {
+    pub fn start(&self, port: u16, seed: bool, dht: bool) -> Result<u16> {
         let mut slot = guard::lock(&self.session);
         if let Some(session) = slot.as_ref() {
             return Ok(session.port());
@@ -144,6 +175,12 @@ impl StandardSession {
             port,
             data_dir: self.data_dir.clone(),
             seed,
+            dht,
+            // The session has no clock of its own: it counts the rounds
+            // of the worker of the engine, and it needs to know how long
+            // a round lasts to obey the number of the seconds that a
+            // tracker asks for.
+            tick_duration: crate::engine::WORKER_PERIOD,
             ..SessionConfig::default()
         };
         let session = Session::new(config);
@@ -330,7 +367,9 @@ mod tests {
             .is_err());
         // The port zero lets the system choose one: the session tells
         // the port that it waits on.
-        let port = session.start(0, true).unwrap();
+        // The table of the peers is a public network: the test does not
+        // ask it.
+        let port = session.start(0, true, false).unwrap();
         assert!(port > 0);
         assert_eq!(Some(port), session.port());
         assert!(session.is_started());
@@ -340,7 +379,7 @@ mod tests {
         assert_eq!(hex, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(session.list().len(), 1);
         // The session can be started twice without harm.
-        assert_eq!(port, session.start(0, true).unwrap());
+        assert_eq!(port, session.start(0, true, false).unwrap());
         session.pause(&hex).unwrap();
         session.resume(&hex).unwrap();
         session.remove(&hex).unwrap();

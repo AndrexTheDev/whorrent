@@ -170,6 +170,14 @@ pub const MAX_TRANSFER_FAILURES: u32 = 3;
 /// entries is bounded: a client that searches a million keywords must not
 /// fill the memory of the process with the answers.
 pub const MAX_SEARCH_CACHE: usize = 256;
+/// The time that the worker of the engine waits between two rounds.
+///
+/// The worker moves the transfers and the session of the standard
+/// protocol.  The session of the standard protocol has no clock of its
+/// own: it counts the rounds of the worker, and it needs to know how
+/// long a round lasts to turn the number of the seconds that a tracker
+/// asks for into a number of rounds.
+pub const WORKER_PERIOD: Duration = Duration::from_millis(25);
 
 impl EngineConfig {
     /// A configuration with a random seed.
@@ -757,13 +765,20 @@ impl Engine {
                 while !engine.stop.load(Ordering::Relaxed) {
                     // The worker survives a panic: the transfers carry on
                     // and the reason is shown to the user.
-                    let survived = worker_step(|| engine.pump_transfers());
+                    //
+                    // The worker moves the session of the standard
+                    // protocol as well: without it the trackers are
+                    // never asked, the peers are never connected and no
+                    // piece of the standard mode ever changes hands.
+                    let survived = worker_step(|| {
+                        engine.pump();
+                    });
                     if !survived {
                         engine.note_failure(
                             "the transfer worker stopped unexpectedly, resume the transfer",
                         );
                     }
-                    crate::net::sleep(Duration::from_millis(25));
+                    crate::net::sleep(WORKER_PERIOD);
                 }
             });
         }
@@ -785,12 +800,20 @@ impl Engine {
         for node in &self.overlay_nodes {
             progressed |= node.poll_once();
         }
-        self.pump_transfers();
-        // The session of the standard protocol moves with the engine: the
-        // trackers are asked, the peers are connected and the blocks are
-        // asked for.
-        progressed |= self.standard.tick();
+        progressed |= self.pump();
         progressed
+    }
+
+    /// Move the transfers and the session of the standard protocol.
+    ///
+    /// The step is what makes the connections move: the trackers are
+    /// asked, the peers are connected and the blocks are asked for.
+    /// The worker of the engine calls it, and the browser calls it
+    /// from its own loop.
+    fn pump(&self) -> bool {
+        self.pump_transfers();
+        // The session of the standard protocol moves with the engine.
+        self.standard.tick()
     }
 
     /// Search the index for a keyword.
@@ -996,7 +1019,7 @@ impl Engine {
         &self,
         config: crate::engine_standard::StandardConfig,
     ) -> Result<crate::engine_standard::StandardSessionInfo> {
-        let port = self.standard.start(config.port, config.seed)?;
+        let port = self.standard.start(config.port, config.seed, config.dht)?;
         Ok(crate::engine_standard::StandardSessionInfo {
             running: true,
             peer_id: hex::encode(
@@ -3186,6 +3209,74 @@ mod tests {
             error.to_string().contains("entropy"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn the_standard_mode_moves_with_the_worker_of_the_engine() {
+        use crate::bt::client::{Session, SessionConfig};
+        use crate::bt::testkit::{
+            document_with, sample_content, seed_with_content, Tracker, SAMPLE_PIECE_LENGTH,
+        };
+
+        // The tracker asks the clients to come back after a second: the
+        // test does not wait for half an hour.
+        let tracker = Tracker::start_with_interval(1);
+        let (first, second) = sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first.clone(), second.clone()],
+            SAMPLE_PIECE_LENGTH,
+        );
+        // The peer that has the content: it is a plain session of the
+        // protocol and not the engine.
+        let seed_directory = std::env::temp_dir().join("blackbox-engine-standard-seed");
+        seed_with_content(&seed_directory, &document, &first, &second);
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The engine with its worker: the worker moves the session of
+        // the standard protocol.
+        let mut config = temp_config("standard");
+        config.background_threads = true;
+        let engine = Engine::new(config).unwrap();
+        engine
+            .standard_start(crate::engine_standard::StandardConfig {
+                port: 0,
+                seed: false,
+                dht: false,
+            })
+            .unwrap();
+        engine.standard_add_metainfo(&document).unwrap();
+
+        // The content changes hands while the worker moves the session.
+        let total = (first.len() + second.len()) as u64;
+        let mut downloaded = 0;
+        for _ in 0..4000 {
+            seed.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            downloaded = engine
+                .standard_list()
+                .first()
+                .map(|item| item.downloaded)
+                .unwrap_or(0);
+            if downloaded >= total {
+                break;
+            }
+        }
+        assert_eq!(
+            downloaded, total,
+            "the standard mode of the engine did not move: {:?}",
+            engine.standard_list()
+        );
+        let _ = std::fs::remove_dir_all(&seed_directory);
     }
 
     #[test]
