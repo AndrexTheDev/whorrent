@@ -33,6 +33,10 @@ pub struct Tracker {
     /// The number of the seconds that the tracker asks the client to
     /// wait.
     interval: u64,
+    /// The flag that says that a request arrived.
+    requested: Arc<std::sync::atomic::AtomicBool>,
+    /// The flag that releases a tracker that hangs.
+    release: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tracker {
@@ -47,7 +51,7 @@ impl Tracker {
     /// Start a tracker that asks the clients to come back after the
     /// given number of seconds.
     pub fn start_with_interval(interval: u64) -> Tracker {
-        Tracker::start_inner(interval, false)
+        Tracker::start_inner(interval, false, false)
     }
 
     /// Start a tracker that refuses every client.
@@ -56,11 +60,21 @@ impl Tracker {
     /// that wants to know that the client fails over to the next tier
     /// of the trackers puts one of these in the first tier.
     pub fn refusing() -> Tracker {
-        Tracker::start_inner(1800, true)
+        Tracker::start_inner(1800, true, false)
+    }
+
+    /// Start a tracker that never answers.
+    ///
+    /// The tracker reads the request of the client and keeps the
+    /// connection open without answering it: a test that wants to know
+    /// that a slow tracker does not hold the rest of the client back
+    /// uses one of these.
+    pub fn hanging() -> Tracker {
+        Tracker::start_inner(1800, false, true)
     }
 
     /// Start the tracker with the given behaviour.
-    fn start_inner(interval: u64, refuse: bool) -> Tracker {
+    fn start_inner(interval: u64, refuse: bool, hang: bool) -> Tracker {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -68,8 +82,14 @@ impl Tracker {
         let thread_stop = std::sync::Arc::clone(&stop);
         let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let announcements: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+        let requested: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_events = Arc::clone(&events);
         let thread_announcements = Arc::clone(&announcements);
+        let thread_requested = Arc::clone(&requested);
+        let thread_release = Arc::clone(&release);
         let handle = std::thread::spawn(move || {
             // The peers that announced themselves, by their address.
             let mut peers: Vec<[u8; 6]> = Vec::new();
@@ -119,6 +139,16 @@ impl Tracker {
                 if let Ok(mut count) = thread_announcements.lock() {
                     *count += 1;
                 }
+                if hang {
+                    // The tracker keeps the connection open without
+                    // answering it: the client waits for the answer
+                    // until its own timeout.
+                    thread_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+                    while !thread_release.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    continue;
+                }
                 if refuse {
                     // The tracker refuses the client: the answer is an
                     // error and not a list of peers.
@@ -155,6 +185,8 @@ impl Tracker {
             events,
             announcements,
             interval,
+            requested,
+            release,
         }
     }
 
@@ -180,6 +212,28 @@ impl Tracker {
             Ok(count) => *count,
             Err(_) => 0,
         }
+    }
+
+    /// Wait for the request of a client.
+    ///
+    /// The wait gives up after the given time: a tracker that hangs
+    /// tells the test that the client asked it.
+    pub fn wait_for_a_request(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if self.requested.load(std::sync::atomic::Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// Let a tracker that hangs close the connection.
+    ///
+    /// The client reads the end of the connection and carries on.
+    pub fn release(&self) {
+        self.release.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
