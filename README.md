@@ -166,7 +166,10 @@ scalar per slot), so the client refuses an index that announces more than
 `2^20` slots — before anything is allocated.  The number of buckets of the
 keyword directory is bounded as well, because it decides the size of the
 blind keyword query, and a keyword that points outside of the slot vector is
-refused with a reason instead of taking the process down.
+refused with a reason instead of taking the process down.  The capacity of a
+bucket is announced together with the number of buckets: a directory whose
+buckets do not fit into the block of the protocol grows the capacity instead
+of losing a keyword.
 
 The client keeps the provider of every content that was found, so that a
 magnet link without a provider can be resolved.  That cache is bounded: a
