@@ -701,7 +701,9 @@ mod tests {
     #[test]
     fn the_query_of_an_announcement_holds_the_identifier() {
         let query = http_announce_query(&[0xab; 20], &[0xcd; 20], 6881, 0, 0, 100, true);
-        assert!(query.contains("info_hash=%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB"));
+        // The identifier of the content is twenty bytes long, and
+        // every one of them is written as two hexadecimal digits.
+        assert!(query.contains("info_hash=%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB"));
         assert!(query.contains("peer_id=%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD%CD"));
         assert!(query.contains("port=6881"));
         assert!(query.contains("left=100"));

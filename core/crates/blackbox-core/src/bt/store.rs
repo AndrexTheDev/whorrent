@@ -490,9 +490,11 @@ mod tests {
         info.extend_from_slice(b"4:name6:sample");
         info.extend_from_slice(b"12:piece lengthi64e");
         // The content of 160 bytes is cut into three pieces of 64 bytes:
-        // the plan has to name the hash of every one of them.
-        info.extend_from_slice(b"6:pieces120:");
-        info.extend_from_slice(&[0u8; 120]);
+        // the plan has to name the hash of every one of them, and the
+        // hash of a piece is twenty bytes long.  Three of them are
+        // sixty bytes.
+        info.extend_from_slice(b"6:pieces60:");
+        info.extend_from_slice(&[0u8; 60]);
         info.push(b'e');
         info
     }
@@ -617,10 +619,10 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(4)
-            .position(|window| window == b"120:")
+            .windows(3)
+            .position(|window| window == b"60:")
             .unwrap()
-            + 4;
+            + 3;
         info[position..position + 20].copy_from_slice(&hash);
         let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
         let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
@@ -682,10 +684,10 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(4)
-            .position(|window| window == b"120:")
+            .windows(3)
+            .position(|window| window == b"60:")
             .unwrap()
-            + 4;
+            + 3;
         info[position..position + 20].copy_from_slice(&hash);
         let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
         let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();

@@ -422,11 +422,16 @@ impl Swarm {
     pub fn take_requests(&mut self) -> Vec<(String, u32, u32, u32)> {
         let mut out = Vec::new();
         for (address, peer) in self.peers.iter_mut() {
-            for (index, begin, length) in peer.requests.drain(..) {
+            if out.len() >= MAX_OUTSTANDING {
+                break;
+            }
+            // The requests that are not answered in this round stay in
+            // the queue of the peer: a request that leaves the queue
+            // without being answered is a request that the peer never
+            // gets an answer for.
+            let count = (MAX_OUTSTANDING - out.len()).min(peer.requests.len());
+            for (index, begin, length) in peer.requests.drain(..count) {
                 out.push((address.clone(), index, begin, length));
-                if out.len() >= MAX_OUTSTANDING {
-                    return out;
-                }
             }
         }
         out
@@ -704,7 +709,9 @@ mod tests {
             .apply(
                 "127.0.0.1:6881",
                 &PeerMessage::Bitfield {
-                    bits: vec![0xff, 0xff, 0xff, 0xff],
+                    // The bitfield of four pieces is one byte: the first
+                    // four bits of it are the pieces that the peer has.
+                    bits: vec![0xff],
                 },
             )
             .unwrap();
@@ -730,7 +737,9 @@ mod tests {
             .apply(
                 "127.0.0.1:6881",
                 &PeerMessage::Bitfield {
-                    bits: vec![0xff, 0xff, 0xff, 0xff],
+                    // The bitfield of four pieces is one byte: the first
+                    // four bits of it are the pieces that the peer has.
+                    bits: vec![0xff],
                 },
             )
             .unwrap();
@@ -740,7 +749,14 @@ mod tests {
 
     #[test]
     fn a_piece_is_written_when_all_of_its_blocks_are_there() {
-        let mut swarm = Swarm::new(sample());
+        // The piece of the test is one piece of sixty-four kilobytes:
+        // it is made of four blocks of sixteen kilobytes, and the
+        // blocks of a piece are the ones that the peer sends with the
+        // number of that piece.
+        let mut metainfo = sample();
+        metainfo.piece_length = 64 * 1024;
+        metainfo.piece_hashes = vec![[0u8; 20]; 1];
+        let mut swarm = Swarm::new(metainfo);
         swarm.add_peer("127.0.0.1:6881", None);
         swarm
             .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
@@ -766,7 +782,11 @@ mod tests {
 
     #[test]
     fn a_piece_that_matches_the_plan_is_written() {
+        // The piece of the test is one piece of sixty-four kilobytes:
+        // it is made of four blocks of sixteen kilobytes.
         let mut metainfo = sample();
+        metainfo.piece_length = 64 * 1024;
+        metainfo.piece_hashes = vec![[0u8; 20]; 1];
         let block = vec![7u8; 16 * 1024];
         let mut piece = Vec::new();
         for _ in 0..4 {

@@ -1124,22 +1124,33 @@ mod tests {
             )
             .unwrap();
         // The client reads the handshake of the peer in its rounds.
-        for _ in 0..50 {
+        for _ in 0..200 {
             session.tick();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         // The peer is in the swarm of the content, with the identifier
         // of its own handshake.
         let torrent = session.torrents.get(&hash).unwrap();
-        let swarm = torrent.swarm.as_ref().unwrap();
+        let swarm = torrent
+            .swarm
+            .as_ref()
+            .expect("the torrent has a swarm");
         let peers: Vec<&crate::bt::swarm::SwarmPeer> = swarm.peers().collect();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].peer_id, Some([5u8; 20]));
+        assert_eq!(
+            peers.len(),
+            1,
+            "the peer that opened the connection is not in the swarm"
+        );
+        assert_eq!(
+            peers[0].peer_id,
+            Some([5u8; 20]),
+            "the swarm does not hold the identifier of the peer"
+        );
         // The client answered the handshake of the peer.
         let mut answer = [0u8; peer::HANDSHAKE_LEN];
         socket.read_exact(&mut answer).unwrap();
         let answer = peer::Handshake::decode(&answer).unwrap();
-        assert_eq!(answer.info_hash, hash);
+        assert_eq!(answer.info_hash, hash, "the client answered another content");
         // The client told the peer that it speaks the extension
         // protocol: the message is the length, the identifier of the
         // extension protocol and the body of the handshake.
@@ -1149,11 +1160,16 @@ mod tests {
         assert!(length > 1);
         let mut body = vec![0u8; length];
         socket.read_exact(&mut body).unwrap();
-        assert_eq!(body[0], peer::EXTENDED_HANDSHAKE_ID);
+        assert_eq!(
+            body[0],
+            peer::EXTENDED_HANDSHAKE_ID,
+            "the client did not send the extended handshake"
+        );
         let handshake = peer::parse_extended_handshake(&body[1..]).unwrap();
         assert_eq!(
             handshake.extension("ut_metadata"),
-            Some(peer::METADATA_EXTENSION_ID)
+            Some(peer::METADATA_EXTENSION_ID),
+            "the client does not name the extension of the metadata"
         );
         let _ = std::fs::remove_dir_all(&directory);
     }

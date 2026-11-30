@@ -61,6 +61,10 @@ GRADLE = 80
 # warning of the compiler, which is often a warning that was there
 # before.
 FAILURE = 70
+# The place where a test failed is worth more than the name of the
+# test: the assertion that failed with it names the two values that
+# were compared.
+PANIC = 95
 # A warning of the compiler is worth less than a failure: a build that
 # fails because of a warning still says what the warning was.
 CARGO_WARNING = 20
@@ -76,7 +80,16 @@ cargo_pattern = re.compile(
 )
 kotlin_pattern = re.compile(r"^([ew]): (\S+?):([0-9]+):([0-9]+)?\s*(.*)$")
 gradle_marker = "What went wrong:"
-failed_pattern = re.compile(r"(FAILED|failures:|panicked|\[FAIL\])", re.IGNORECASE)
+# The failure of a test: the name of the test with the word FAILED, the
+# list of the tests that failed, and the place where a test panicked.
+# The word "failed" in the text of an assertion is not a failure of a
+# test: "assertion `left == right` failed" names the values that were
+# compared, and it is read as the continuation of the panic that is
+# above it.
+failed_pattern = re.compile(
+    r"^(test\s+\S+\s+\.\.\.\s+FAILED|failures:|thread\s+.*panicked at)",
+    re.IGNORECASE,
+)
 
 # The lines that continue a diagnostic.  They are the lines that the
 # compiler or the build tool prints under the line that names the
@@ -106,6 +119,13 @@ CONTINUATION = (
 )
 
 
+# The frames of a backtrace name the places that the program ran
+# through: they are long, and they say less than the assertion that
+# failed does.  A reader that has room for ten diagnostics learns
+# more from the assertion than from the frames that led to it.
+BACKTRACE = re.compile(r"^\d+:\s")
+
+
 def block_at(index):
     """The lines that continue the diagnostic that starts at the index."""
     block = []
@@ -115,6 +135,17 @@ def block_at(index):
         stripped = candidate.strip()
         if not stripped:
             break
+        if BACKTRACE.match(stripped):
+            # The frames of the backtrace are skipped, and the lines
+            # that follow them are read again: the assertion of the
+            # test is under them.
+            cursor += 1
+            continue
+        if stripped.startswith("note: run with `RUST_BACKTRACE"):
+            # The hint about the backtrace says nothing that the
+            # assertion does not say already.
+            cursor += 1
+            continue
         if (
             stripped.startswith(CONTINUATION)
             or candidate.startswith((" ", "\t"))
@@ -154,7 +185,11 @@ for index, line in enumerate(lines):
         continue
 
     if failed_pattern.search(line):
-        diagnostics.append((FAILURE, index, stripped))
+        # The place where a test failed and the assertion that failed
+        # with it say more than the name of the test: the reader of the
+        # run has to see what the test compared.
+        weight = PANIC if "panicked at" in line else FAILURE
+        diagnostics.append((weight, index, stripped))
         continue
 
     if in_gradle and stripped:
@@ -173,7 +208,7 @@ for index, line in enumerate(lines):
 blocks = []
 for weight, index, head in diagnostics:
     block = [head]
-    if weight in (CARGO, CARGO_WARNING, KOTLIN, FAILURE):
+    if weight in (CARGO, CARGO_WARNING, KOTLIN, FAILURE, PANIC):
         block.extend(block_at(index))
     blocks.append((weight, index, " | ".join(block)))
 
