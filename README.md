@@ -565,6 +565,14 @@ of being reserved, and the answer of a shard names the operation it belongs
 to — an answer of another operation is refused by the client instead of
 being read as the answer of the query.
 
+The shard answers five operations: the number of the slots (`0x01`), a
+blind query (`0x02`), the public keyword directory (`0x03`), the slot of a
+keyword hash for the single operator fallback (`0x04`) and the commitment
+of the slot vector (`0x05`).  The commitment is a digest of the slots in
+the order of the vector: it reveals nothing about the slots, and it lets
+the client see that the shards hold the same index before it asks for
+anything.
+
 ### The forensic audit is not repeated for the same bytes
 
 The forensic audit reads **every** file of the store, hashes it and searches
@@ -644,6 +652,7 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
 | `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the directories of the shards when it starts |
 | `discovery::tests::a_shard_that_holds_another_number_of_slots_is_refused` | the shards have to hold the same number of slots: the blind query carries one scalar per slot, and a shard that holds another number of slots would answer with a vector of another length |
+| `discovery::tests::a_shard_that_holds_another_copy_of_the_slots_is_refused` | the shards have to hold the same slots and not only the same directory: the commitment of the slot vector names a shard that drifted before the client asks for anything |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind, and a second path is named instead of being ignored |
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port, and an argument that is not understood is named as well |
@@ -827,16 +836,18 @@ These are not footnotes, they are the most important part of this document.
     the answers of the two shards, and the combination only describes the
     wanted slot if both of them hold the same copy of the index.  The
     client therefore compares the keyword directories of the shards when
-    it starts and refuses to run when they differ, and it compares the
-    number of slots of the shards, because the blind query carries one
-    scalar per slot.  That comparison only covers the directory and the
-    number of slots: a shard that holds the same directory and the same
-    number of slots but another copy of the slots still answers for
-    another content, and the client finds out when the descriptor of the
-    provider does not match the content id — the transfer is refused with
-    that reason.  The catalogue of the demo replicates the index exactly; a
-    real deployment has to hand the index to the shards without letting
-    them drift apart, and that is not implemented.
+    it starts and refuses to run when they differ, it compares the number
+    of slots of the shards, because the blind query carries one scalar per
+    slot, and it compares the commitment of the slot vector, a digest of
+    the slots in the order of the vector.  The commitment reveals nothing
+    about the slots and it names a shard that drifted before the client
+    asks for anything.  What it does not prove is that the shards are
+    honest: two shards that collude can agree on a commitment and lie in
+    their answers, and the client finds that out when the descriptor of
+    the provider does not match the content id — the transfer is refused
+    with that reason.  The catalogue of the demo replicates the index
+    exactly; a real deployment has to hand the index to the shards without
+    letting them drift apart, and that is not implemented.
 
 ---
 

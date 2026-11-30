@@ -569,6 +569,9 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
                 Err(_) => Vec::new(),
             }
         }
+        // The commitment of the slot vector: it lets a client see that the
+        // shards hold the same index before it asks for anything.
+        0x05 => db.slot_digest().to_vec(),
         _ => Vec::new(),
     };
     let mut response = Vec::with_capacity(9 + body.len());

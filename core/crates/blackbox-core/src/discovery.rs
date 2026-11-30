@@ -47,6 +47,13 @@ use crate::error::{Error, Result};
 
 /// Size of one index slot in bytes.
 pub const SLOT_LEN: usize = 160;
+
+/// Size of the commitment of the slot vector in bytes.
+///
+/// The commitment is a digest of the slots, so that two shards can be
+/// compared without handing out a slot.
+pub const SLOT_DIGEST_LEN: usize = 32;
+
 /// Size of a keyword directory entry (16 byte keyword hash + 4 byte slot).
 pub const KEYWORD_ENTRY_LEN: usize = 20;
 /// Number of bytes of the keyword hash kept in the directory.
@@ -261,6 +268,28 @@ impl ShardDb {
         }
         out
     }
+
+    /// The commitment of the slot vector.
+    ///
+    /// The digest is taken over the slots in the order of the vector, and
+    /// the order is part of the query: the blind query carries one scalar
+    /// per position, so two shards that hold the same slots in another
+    /// order answer for other contents.
+    ///
+    /// The commitment reveals nothing about the slots: it is a digest of
+    /// them, and a client that wants the content of a slot asks for it
+    /// with a blind query.  It lets the client see that the shards hold
+    /// the same index before it asks for anything.
+    pub fn slot_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
+        let mut buffer = Vec::with_capacity(self.slots.len() * SLOT_LEN);
+        for slot in &self.slots {
+            buffer.extend_from_slice(&slot.to_bytes());
+        }
+        let digest = sha3_512(&buffer);
+        let mut out = [0u8; SLOT_DIGEST_LEN];
+        out.copy_from_slice(&digest[..SLOT_DIGEST_LEN]);
+        out
+    }
 }
 
 /// Transport used to talk to an index shard.
@@ -271,6 +300,12 @@ pub trait PirBackend: Send + Sync {
     fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
     /// Download the public keyword directory (hashed keywords only).
     fn keyword_directory(&self) -> Result<Vec<u8>>;
+    /// The commitment of the slot vector of the shard.
+    ///
+    /// Two shards that hold the same index have the same commitment.  The
+    /// client compares the commitments when it starts, so that a shard
+    /// that drifted is named before it is asked for anything.
+    fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]>;
     /// Resolve a keyword *hash* directly and return the raw slot (single
     /// operator fallback).
     ///
@@ -302,6 +337,10 @@ impl PirBackend for InProcessShard {
 
     fn keyword_directory(&self) -> Result<Vec<u8>> {
         Ok(self.db.keyword_directory())
+    }
+
+    fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        Ok(self.db.slot_digest())
     }
 
     fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
@@ -395,6 +434,18 @@ impl PirBackend for TcpShard {
 
     fn keyword_directory(&self) -> Result<Vec<u8>> {
         self.request(0x03, &[])
+    }
+
+    fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        let raw = self.request(0x05, &[])?;
+        if raw.len() != SLOT_DIGEST_LEN {
+            return Err(Error::Protocol(
+                "the shard returned a malformed slot commitment".into(),
+            ));
+        }
+        let mut digest = [0u8; SLOT_DIGEST_LEN];
+        digest.copy_from_slice(&raw);
+        Ok(digest)
     }
 
     fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
@@ -530,6 +581,24 @@ impl DiscoveryClient {
                 return Err(Error::Protocol(format!(
                     "the index shard {number} holds {count} slots and the first one holds \
                      {slot_count}: the shards have to hold the same index"
+                )));
+            }
+        }
+        // The shards have to hold the same slots as well, and not only the
+        // same number of them.  The commitment of the slot vector is a
+        // digest of the slots: it reveals nothing about them, and it lets
+        // the client see that a shard drifted before it asks for
+        // anything.  Without this check a shard that holds another copy of
+        // the slots answers for another content, and the client finds out
+        // only when the descriptor of the provider does not match the
+        // content id.
+        let commitment = shards[0].slot_digest()?;
+        for (number, shard) in shards.iter().enumerate().skip(1) {
+            let other = shard.slot_digest()?;
+            if other != commitment {
+                return Err(Error::Protocol(format!(
+                    "the index shard {number} holds another copy of the slots than the first \
+                     one: the shards have to hold the same index"
                 )));
             }
         }
@@ -755,6 +824,10 @@ mod tests {
             Ok(self.db.keyword_directory())
         }
 
+        fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+            Ok(self.db.slot_digest())
+        }
+
         fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
             InProcessShard::new(self.db.clone()).slot_by_keyword_hash(hash)
         }
@@ -835,6 +908,43 @@ mod tests {
         };
         assert!(
             error.contains("slots"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_shard_that_holds_another_copy_of_the_slots_is_refused() {
+        // The keyword directory and the number of slots can be the same
+        // while the slots themselves differ: the shard answers for another
+        // content and the client finds out only when the descriptor of the
+        // provider does not match the content id.  The commitment of the
+        // slot vector lets the client see that a shard drifted when it
+        // starts, before it asks for anything.
+        let db = demo_db();
+        let mut keywords = HashMap::new();
+        for index in 0..16u32 {
+            keywords.insert(format!("file{index}"), index);
+        }
+        // The same keywords and the same number of slots, but one slot
+        // holds another content.
+        let mut slots = db.slots.clone();
+        let mut other = slots[7].to_bytes();
+        other[0] ^= 0xff;
+        slots[7] = IndexSlot::from_bytes(&other);
+        let other_db = Arc::new(ShardDb::build(slots, &keywords));
+        let error = match DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(InProcessShard::new(db.clone())),
+                Arc::new(InProcessShard::new(other_db)),
+            ],
+            [8u8; 32],
+        ) {
+            Ok(_) => panic!("the shards do not hold the same index"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("same index"),
             "unexpected error: {error}"
         );
     }
@@ -922,6 +1032,9 @@ mod tests {
             }
             fn keyword_directory(&self) -> Result<Vec<u8>> {
                 Ok(vec![0u8; MAX_KEYWORD_DIRECTORY + 1])
+            }
+            fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok([0u8; SLOT_DIGEST_LEN])
             }
             fn slot_by_keyword_hash(&self, _hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
                 Ok(vec![0u8; SLOT_LEN])
