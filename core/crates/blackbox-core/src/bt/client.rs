@@ -1153,24 +1153,38 @@ mod tests {
         assert_eq!(answer.info_hash, hash, "the client answered another content");
         // The client told the peer that it speaks the extension
         // protocol: the message is the length, the identifier of the
-        // extension protocol and the body of the handshake.
-        let mut length = [0u8; 4];
-        socket.read_exact(&mut length).unwrap();
-        let length = u32::from_be_bytes(length) as usize;
+        // message of the extension protocol and the body of the
+        // handshake.
+        let mut header = [0u8; 4];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header) as usize;
         assert!(length > 1);
+        let mut frame = header.to_vec();
         let mut body = vec![0u8; length];
         socket.read_exact(&mut body).unwrap();
-        assert_eq!(
-            body[0],
-            peer::EXTENDED_HANDSHAKE_ID,
-            "the client did not send the extended handshake"
-        );
-        let handshake = peer::parse_extended_handshake(&body[1..]).unwrap();
-        assert_eq!(
-            handshake.extension("ut_metadata"),
-            Some(peer::METADATA_EXTENSION_ID),
-            "the client does not name the extension of the metadata"
-        );
+        frame.extend_from_slice(&body);
+        // The message is read by the reader of the protocol: the client
+        // has to send a message that the reader understands.
+        let (message, _) = peer::decode(&frame)
+            .expect("the message of the client is broken")
+            .expect("the message of the client is not whole");
+        match message {
+            peer::PeerMessage::Extended { id, payload } => {
+                assert_eq!(
+                    id,
+                    peer::EXTENDED_HANDSHAKE_ID,
+                    "the client sent another message of the extension protocol"
+                );
+                let handshake = peer::parse_extended_handshake(&payload)
+                    .expect("the extended handshake of the client is broken");
+                assert_eq!(
+                    handshake.extension("ut_metadata"),
+                    Some(peer::METADATA_EXTENSION_ID),
+                    "the client does not name the extension of the metadata"
+                );
+            }
+            other => panic!("the client did not send the extended handshake: {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 

@@ -209,7 +209,12 @@ pub enum PeerMessage {
     ///
     /// A peer may send a message that this client does not know: the
     /// message is remembered and skipped, and the connection stays.
-    Unknown { id: u8, payload: Vec<u8> },
+    Unknown {
+        /// The number of the message that the peer sent.
+        id: u8,
+        /// The body of the message.
+        payload: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
