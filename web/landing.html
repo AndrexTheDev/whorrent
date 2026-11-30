@@ -87,15 +87,19 @@
                 <p>
                     Every stored byte is XOR blinded with a shared mask pool.
                     The store is indistinguishable from noise, and the
-                    forensic audit proves it.
+                    forensic audit of the client looks for the readable
+                    names, the plaintext and the entropy that would give
+                    it away.
                 </p>
             </article>
             <article class="card">
                 <h3>Adaptive mid latency mode</h3>
                 <p>
                     Fixed size tunnel frames, jitter per hop and rate
-                    shaping keep the shape of the traffic unremarkable.  The
-                    privacy level makes the trade-off explicit.
+                    shaping give every packet of a session the same size.
+                    The number of the packets still tells how many chunks
+                    a transfer has.  The privacy level makes the trade-off
+                    explicit.
                 </p>
             </article>
         </div>
