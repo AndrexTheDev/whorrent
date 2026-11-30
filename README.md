@@ -615,6 +615,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `cargo build --workspace --release` | the profile that ships compiles, with its own settings |
 | `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
+| `cargo fmt --all -- --check` | the formatter would not change a single line of the sources (the step is advisory: the sources carry the shape of an older version of the formatter, and the report names the places where the two differ) |
 | `blackbox-node selftest` | the eight adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |

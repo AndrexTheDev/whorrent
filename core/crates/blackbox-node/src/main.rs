@@ -21,8 +21,8 @@ use blackbox_core::discovery::{
     OP_SLOT_COUNT,
 };
 use blackbox_core::engine::{Engine, EngineConfig, PrivacyLevel};
-use blackbox_core::storage::BlindedStore;
 use blackbox_core::sim;
+use blackbox_core::storage::BlindedStore;
 
 /// Largest request that an index shard accepts.
 const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
