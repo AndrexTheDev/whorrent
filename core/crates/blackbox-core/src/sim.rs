@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The eight scenarios below are the
+//! inside the deterministic simulator.  The nine scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -15,6 +15,7 @@
 //! | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and other publishers are not locked out |
 //! | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 //! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
+//! | `relay_to_a_stranger` | a layer that names a host that is not a node of the network | the relay drops the packet, counts the drop and forwards nothing |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,7 @@ use crate::storage::BlindedStore;
 use crate::torrent::{Magnet, TorrentDescriptor};
 use crate::transport::{
     wrap_onion, FrameKind, LatencyPolicy, Mux, NodeAddr, NodeId, NodeInfo, PaddingPolicy,
+    RouteHop,
 };
 
 /// Result of a single adversarial scenario.
@@ -1114,13 +1116,90 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 9: a relay that is used to reach a host of the network.
+///
+/// A relay of the overlay forwards to the nodes of its own routing table.
+///
+/// The attacker builds a layer for a relay of the overlay.  The header of
+/// the layer names a host that is not a node of the network: the relay
+/// that unwraps the layer would forward the packet to it, and the relay
+/// could therefore be used to reach a host of the choice of the attacker.
+///
+/// The invariant is that the relay drops the packet and counts the drop,
+/// that no packet of the overlay ever reaches the host of the attacker,
+/// and that the overlay still serves its content afterwards.
+pub fn scenario_relay_to_a_stranger() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([103u8; 32], 8, qa_config(false))?;
+
+    // The relay that is attacked.  It is a node of the overlay and not
+    // the client, so that the counters of the scenario are its own.
+    let relay = overlay.nodes[2].clone();
+    // The host of the attacker: it is not a node of the network and
+    // nothing of the overlay has ever heard of it.
+    let stranger = NodeAddr::new("127.0.0.1", 9);
+    let stranger_id = NodeId::from_public_key(&[0xA5u8; 32]);
+    let hop = RouteHop::from(&relay.identity.info);
+    // The inner payload looks like an onion, so that the relay treats
+    // the packet as a packet that it has to forward and not as a packet
+    // that is addressed to itself.
+    let mut inner = crate::transport::ONION_MAGIC.to_vec();
+    inner.extend_from_slice(&[0u8; 64]);
+    let layer = crate::transport::wrap_layer(&hop, &stranger, stranger_id, &inner)?;
+
+    let dropped_before = relay.stats().packets_dropped;
+    let relayed_before = relay.stats().packets_relayed;
+    overlay.network.clear_log();
+    relay.net.send(&relay.identity.info.addr, &layer);
+    for _ in 0..64 {
+        for node in &overlay.nodes {
+            node.poll_once();
+        }
+    }
+    let dropped = relay.stats().packets_dropped.saturating_sub(dropped_before);
+    let relayed = relay.stats().packets_relayed.saturating_sub(relayed_before);
+    let to_the_stranger = overlay
+        .network
+        .log()
+        .iter()
+        .filter(|record| record.to == stranger)
+        .count();
+
+    // The overlay still serves its content: the relay that refused the
+    // packet is still a relay of the routes.
+    let served = overlay.fetch_descriptor(&overlay.client, None, None).is_ok();
+
+    let passed = dropped > 0 && relayed == 0 && to_the_stranger == 0 && served;
+    Ok(ScenarioResult {
+        id: "relay_to_a_stranger".into(),
+        title: "A relay that is used to reach a host of the network".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the relay dropped the packet, forwarded nothing and no packet of the overlay \
+                 reached the host of the attacker; the overlay still serves its content: {served}"
+            )
+        } else {
+            format!(
+                "dropped: {dropped}, forwarded: {relayed}, packets to the host of the attacker: \
+                 {to_the_stranger}, still serving: {served}"
+            )
+        },
+        metrics: serde_json::json!({
+            "packets_dropped_by_the_relay": dropped,
+            "packets_relayed_by_the_relay": relayed,
+            "packets_to_the_host_of_the_attacker": to_the_stranger,
+            "the_overlay_still_serves": served,
+        }),
+    })
+}
+
 /// Every adversarial scenario of the self test.
 ///
 /// The list is the one place that knows the scenarios: the self test runs
 /// them and the number of them is read from the same list, so that a
 /// scenario that is added cannot drift away from the count that is
 /// published.
-const SCENARIOS: [fn() -> Result<ScenarioResult>; 8] = [
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 9] = [
     scenario_sybil_eclipse,
     scenario_disk_forensics,
     scenario_liveness_leak,
@@ -1129,6 +1208,7 @@ const SCENARIOS: [fn() -> Result<ScenarioResult>; 8] = [
     scenario_route_flood,
     scenario_chunk_access,
     scenario_reply_path_flood,
+    scenario_relay_to_a_stranger,
 ];
 
 /// Run every adversarial scenario.

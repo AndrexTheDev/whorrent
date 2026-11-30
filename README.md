@@ -474,7 +474,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the eight adversarial scenarios
+# the nine adversarial scenarios
 cargo run -p blackbox-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -616,7 +616,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `cargo fmt --all -- --check` | the formatter would not change a single line of the sources (the step is advisory: the sources carry the shape of an older version of the formatter, and the report names the places where the two differ) |
-| `blackbox-node selftest` | the eight adversarial scenarios hold |
+| `blackbox-node selftest` | the nine adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |
 | `cargo ndk … build -p blackbox-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
@@ -747,7 +747,7 @@ describes the bytes that the engine has written.
 
 ### The adversarial self test
 
-`blackbox-node selftest` runs eight deterministic scenarios inside the
+`blackbox-node selftest` runs nine deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -760,6 +760,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
+| `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
 
 ### The throughput regressions
 
@@ -1006,15 +1007,15 @@ These are not footnotes, they are the most important part of this document.
     number of hops is bounded (at most 16) and a path that is longer is
     dropped, so the work stays finite — but the first hop of the reply
     path is not checked against the routing table.
-15. **A relay can be used to send a packet to an arbitrary address.**  The
-    next hop of a layer travels inside the header of the onion, and every
-    node publishes its public key, so anybody can build a layer that makes
-    a relay forward a packet to a host of the choice of the attacker.  The
-    size of such a packet is bounded by the size of a datagram, so there is
-    no amplification — but a node that forwards to addresses it does not
-    know can be used to reach hosts that are not part of the network.  A
-    relay that only forwards to the nodes of its own routing table would
-    remove this, that is not implemented.
+15. **A relay forwards to the nodes of its own routing table.**  The next
+    hop of a layer travels inside the header of the onion, and everybody
+    may build a layer for a node whose public key is known, so a relay
+    that forwarded to the address of the header could be used to reach a
+    host that is not part of the network.  The relay uses the address of
+    its own routing table instead, and it drops the packets that name a
+    node it does not know.  The cost is availability and not privacy: a
+    relay whose table is stale drops the packets of the nodes it has not
+    heard of yet, and the client retries over another route.
 16. **The blinded store has a format version now.**  The mask of a chunk is
     derived from the secret of the content, so a store that was written by
     an older version of the client cannot be read any more: the content has
@@ -1082,7 +1083,6 @@ project:
 |---|---|---|
 | **1. The promise of the overlay stays true** | the receiver of a route is hidden behind a rendezvous point | the directory, the index and every sender know the receiver today |
 | | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
-| | a relay only forwards to the nodes of its own routing table | a relay can be used to reach an arbitrary address today |
 | | the first hop of the reply path is checked | a peer can make a node emit a packet to an arbitrary address today |
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
