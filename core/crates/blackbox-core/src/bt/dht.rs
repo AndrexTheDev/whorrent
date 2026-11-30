@@ -286,6 +286,50 @@ pub fn encode_error(code: u8, message: &str) -> Vec<u8> {
 }
 
 
+/// The distance of two identifiers, as the protocol measures it.
+///
+/// The distance is the difference of the bytes of the two identifiers:
+/// the identifiers that share their first bytes are close to each other,
+/// and the identifiers that differ in their first byte are far.
+pub fn xor_distance(left: &[u8; NODE_ID_LEN], right: &[u8; NODE_ID_LEN]) -> [u8; NODE_ID_LEN] {
+    let mut out = [0u8; NODE_ID_LEN];
+    for index in 0..NODE_ID_LEN {
+        out[index] = left[index] ^ right[index];
+    }
+    out
+}
+
+/// Whether the first identifier is closer to the target than the second.
+pub fn is_closer(
+    left: &[u8; NODE_ID_LEN],
+    right: &[u8; NODE_ID_LEN],
+    target: &[u8; NODE_ID_LEN],
+) -> bool {
+    xor_distance(left, target) < xor_distance(right, target)
+}
+
+/// Whether an identifier is the one of a node that the client does not
+/// know.
+///
+/// A node that is heard of in the question of a bootstrap does not name
+/// its identifier: the client holds it with an identifier of zeros until
+/// the node answers.  Such an identifier is not the distance of the
+/// node: it is the distance of a node that does not exist.
+pub fn is_unknown_id(id: &[u8; NODE_ID_LEN]) -> bool {
+    id.iter().all(|byte| *byte == 0)
+}
+
+/// The number of the queries that the client sends for one content.
+///
+/// A client that walks the whole table asks every node of it: the
+/// number of the queries is bounded, and the client stops at the nodes
+/// that are close enough.
+pub const MAX_QUERIES_PER_LOOKUP: u32 = 64;
+
+/// The number of the nodes that the client asks for the peers of a
+/// content at the same time.
+pub const MAX_QUERIES_PER_TARGET: usize = 8;
+
 /// The number of nodes that the table of the client holds.
 ///
 /// The table is bounded: a client that keeps every node that it hears
@@ -319,6 +363,13 @@ struct Pending {
     /// answered with nodes; the client asks those nodes for the peers
     /// of the content in a second question.
     wants_peers: bool,
+    /// The identifier that the client looks for.
+    target: [u8; NODE_ID_LEN],
+    /// The identifier of the node that the client asked.
+    ///
+    /// A node that is closer to the target than this one is asked as
+    /// well: the client walks the table towards the content.
+    asked: [u8; NODE_ID_LEN],
 }
 
 /// The client of the distributed hash table.
@@ -341,11 +392,23 @@ pub struct DhtClient {
     /// The peers that the client found, by content.
     peers: BTreeMap<[u8; INFO_HASH_LEN], Vec<SocketAddr>>,
     /// The token that every node gave for every content.
-    tokens: BTreeMap<SocketAddr, String>,
+    ///
+    /// A token belongs to the node that gave it **and** to the content
+    /// that it was given for: a token of one content is not a token of
+    /// another one.
+    tokens: BTreeMap<(SocketAddr, [u8; INFO_HASH_LEN]), String>,
     /// The number of the next query.
     transaction: u32,
     /// Whether the client already asked the nodes that it starts with.
     bootstrapped: bool,
+    /// The identifier that the client looks for.
+    ///
+    /// The nodes of the table are ordered by their distance to it: the
+    /// node that is the closest one is asked first.
+    target: [u8; NODE_ID_LEN],
+    /// The number of the queries that the client may still send for the
+    /// identifier that it looks for.
+    queries_left: u32,
 }
 
 impl DhtClient {
@@ -369,6 +432,8 @@ impl DhtClient {
             tokens: BTreeMap::new(),
             transaction: 0,
             bootstrapped: false,
+            target: [0u8; NODE_ID_LEN],
+            queries_left: 0,
         })
     }
 
@@ -396,6 +461,10 @@ impl DhtClient {
             return Ok(());
         }
         self.bootstrapped = true;
+        // The walk over the table starts at the identifier of the
+        // client itself: the budget of the queries is renewed for it.
+        self.target = self.node_id;
+        self.queries_left = MAX_QUERIES_PER_LOOKUP;
         for &(host, port) in BOOTSTRAP_NODES {
             let addresses = resolve(host, port)?;
             for address in addresses {
@@ -420,23 +489,30 @@ impl DhtClient {
     /// content that the client wants.
     pub fn get_peers(&mut self, info_hash: [u8; INFO_HASH_LEN]) -> Result<()> {
         self.bootstrap()?;
-        let targets: Vec<SocketAddr> = self
-            .nodes
-            .iter()
-            .take(MAX_PENDING)
-            .map(|node| node.address)
-            .collect();
-        for (index, address) in targets.iter().enumerate() {
-            if self.pending.len() >= MAX_PENDING {
+        // The client looks for the content: the nodes of the table are
+        // ordered by their distance to it, and the closest ones are
+        // asked first.  The table is sorted again: the order of the
+        // nodes of the last identifier says nothing about the order of
+        // the nodes of this one.
+        self.target = info_hash;
+        self.sort_nodes();
+        self.queries_left = MAX_QUERIES_PER_LOOKUP;
+        let mut asked = 0usize;
+        for node in self.nodes.clone() {
+            if self.pending.len() >= MAX_PENDING || self.queries_left == 0 {
                 break;
             }
-            if index % 2 == 0 {
-                let query = self.query(QueryKind::GetPeers, info_hash, None);
-                self.send(&query, *address, false)?;
-            } else {
-                let query = self.query(QueryKind::FindNode, info_hash, None);
-                self.send(&query, *address, true)?;
+            if asked >= MAX_QUERIES_PER_TARGET {
+                break;
             }
+            // Every node is asked for the peers of the content and for
+            // the nodes that are close to it: the answer of the second
+            // question names the nodes that the client asks next.
+            let query = self.query(QueryKind::GetPeers, info_hash, None);
+            self.send(&query, node.address, false)?;
+            let query = self.query(QueryKind::FindNode, info_hash, None);
+            self.send(&query, node.address, true)?;
+            asked += 1;
         }
         Ok(())
     }
@@ -448,7 +524,7 @@ impl DhtClient {
             .iter()
             .filter_map(|node| {
                 self.tokens
-                    .get(&node.address)
+                    .get(&(node.address, info_hash))
                     .map(|token| (node.address, token.clone()))
             })
             .take(MAX_PENDING)
@@ -524,11 +600,16 @@ impl DhtClient {
             address: from,
             node_id: [0u8; NODE_ID_LEN],
         });
-        for node in answer.nodes {
-            self.remember_node(node);
+        // The nodes are read by reference: the answer is read again
+        // below, for the nodes that are closer to the content.
+        for node in &answer.nodes {
+            self.remember_node(*node);
         }
         if let Some(token) = answer.token {
-            self.tokens.insert(from, token);
+            // The token belongs to the content that the question was
+            // about: a token of one content is not a token of another
+            // one.
+            self.tokens.insert((from, pending.info_hash), token);
         }
         for peer in answer.peers {
             let list = self.peers.entry(pending.info_hash).or_default();
@@ -543,17 +624,78 @@ impl DhtClient {
             let query = self.query(QueryKind::GetPeers, pending.info_hash, None);
             let _ = self.send(&query, from, false);
         }
+        // The nodes that the answer names are asked themselves: the
+        // client does not stop at the node that it asked, it walks the
+        // table towards the content.  A node that is closer to the
+        // content than the node that was asked is asked first, and the
+        // number of the queries is bounded, so that a node that names
+        // the same node again does not keep the client busy.
+        if pending.kind == QueryKind::FindNode {
+            let mut closer: Vec<Node> = answer
+                .nodes
+                .iter()
+                .copied()
+                .filter(|node| is_closer(&node.node_id, &pending.asked, &pending.target))
+                .collect();
+            // The nodes that are the closest ones to the content are
+            // asked first.
+            let target = pending.target;
+            closer.sort_by(|left, right| {
+                xor_distance(&left.node_id, &target).cmp(&xor_distance(&right.node_id, &target))
+            });
+            for node in closer {
+                if self.pending.len() >= MAX_PENDING || self.queries_left == 0 {
+                    break;
+                }
+                let query = self.query(QueryKind::FindNode, pending.info_hash, None);
+                if self.send(&query, node.address, true).is_err() {
+                    continue;
+                }
+            }
+        }
     }
 
     /// Remember a node of the table.
+    ///
+    /// The nodes are kept in the order of their distance to the
+    /// identifier that the client looks for: the closest node is asked
+    /// first, and the node that is the farthest one is the one that is
+    /// forgotten when the table is full.
     fn remember_node(&mut self, node: Node) {
-        if self.nodes.iter().any(|known| known.address == node.address) {
+        // A node that the table already knows is not added again, but
+        // its identifier may be learned later: a node that was heard of
+        // in a bootstrap question has an identifier of zeros until it
+        // answers, and a node whose identifier is of zeros sits at the
+        // farthest end of the table.
+        if let Some(index) = self.nodes.iter().position(|known| known.address == node.address) {
+            if is_unknown_id(&self.nodes[index].node_id) && !is_unknown_id(&node.node_id) {
+                self.nodes[index].node_id = node.node_id;
+                self.sort_nodes();
+            }
             return;
         }
-        if self.nodes.len() >= MAX_NODES {
-            self.nodes.remove(0);
-        }
         self.nodes.push(node);
+        self.sort_nodes();
+        if self.nodes.len() > MAX_NODES {
+            // The node that is the farthest from the identifier is the
+            // one that is forgotten.
+            self.nodes.remove(self.nodes.len() - 1);
+        }
+    }
+
+    /// Sort the nodes of the table by their distance to the identifier
+    /// that the client looks for.
+    ///
+    /// The order of the table depends on the identifier: the nodes are
+    /// asked for the content that the client wants, and the closest one
+    /// is asked first.  The table is sorted again when the identifier
+    /// changes, because the order of the nodes of the old identifier
+    /// says nothing about the order of the nodes of the new one.
+    fn sort_nodes(&mut self) {
+        let target = self.target;
+        self.nodes.sort_by(|left, right| {
+            xor_distance(&left.node_id, &target).cmp(&xor_distance(&right.node_id, &target))
+        });
     }
 
     /// Build a query with the next number of the client.
@@ -586,13 +728,27 @@ impl DhtClient {
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0);
         }
+        // The identifier of the node that is asked is the one of the
+        // table: a node that the client does not know the identifier of
+        // is asked with an identifier of zeros, and the client cannot
+        // tell whether it is closer to the target than the node that it
+        // asked before.
+        let asked = self
+            .nodes
+            .iter()
+            .find(|node| node.address == address)
+            .map(|node| node.node_id)
+            .unwrap_or([0u8; NODE_ID_LEN]);
         self.pending.push(Pending {
             transaction_id: query.transaction_id,
             kind: query.kind,
             info_hash: query.info_hash,
             age: 0,
             wants_peers,
+            target: self.target,
+            asked,
         });
+        self.queries_left = self.queries_left.saturating_sub(1);
         Ok(())
     }
 }
@@ -712,10 +868,111 @@ mod tests {
     }
 
     #[test]
+    fn the_distance_of_two_identifiers_is_their_difference() {
+        let mut left = [0u8; NODE_ID_LEN];
+        let mut right = [0u8; NODE_ID_LEN];
+        left[0] = 1;
+        right[0] = 2;
+        let distance = xor_distance(&left, &right);
+        assert_eq!(distance[0], 3);
+        // The distance of an identifier with itself is nothing.
+        assert_eq!(xor_distance(&left, &left), [0u8; NODE_ID_LEN]);
+        // The node that shares the first bytes of the target is the
+        // closer one.
+        let mut target = [0u8; NODE_ID_LEN];
+        target[0] = 0;
+        assert!(is_closer(&left, &right, &target));
+        assert!(!is_closer(&right, &left, &target));
+    }
+
+    #[test]
+    fn the_nodes_of_the_table_are_ordered_by_their_distance() {
+        let mut client = DhtClient::new(0).unwrap();
+        let target = [0u8; NODE_ID_LEN];
+        client.target = target;
+        // A node that is far from the target and a node that is close.
+        let mut far = [0u8; NODE_ID_LEN];
+        far[0] = 0xff;
+        let mut close = [0u8; NODE_ID_LEN];
+        close[0] = 0x01;
+        client.remember_node(Node {
+            address: "127.0.0.1:1".parse().unwrap(),
+            node_id: far,
+        });
+        client.remember_node(Node {
+            address: "127.0.0.1:2".parse().unwrap(),
+            node_id: close,
+        });
+        // The closest node is the first one: the client asks it first.
+        assert_eq!(client.nodes[0].node_id, close);
+        assert_eq!(client.nodes[1].node_id, far);
+    }
+
+    #[test]
     fn an_answer_that_is_broken_is_refused() {
         assert!(parse_answer(b"not bencode").is_err());
         assert!(parse_answer(b"i1e").is_err());
         // An answer without a body is refused.
         assert!(parse_answer(b"d1:t1:11:y1:ae").is_err());
+    }
+
+    #[test]
+    fn the_table_is_sorted_again_when_the_target_changes() {
+        let mut client = DhtClient::new(0).unwrap();
+        let mut first = [0u8; NODE_ID_LEN];
+        first[0] = 0x01;
+        let mut second = [0u8; NODE_ID_LEN];
+        second[0] = 0x02;
+        client.target = [0u8; NODE_ID_LEN];
+        client.remember_node(Node {
+            address: "127.0.0.1:1".parse().unwrap(),
+            node_id: first,
+        });
+        client.remember_node(Node {
+            address: "127.0.0.1:2".parse().unwrap(),
+            node_id: second,
+        });
+        assert_eq!(client.nodes[0].node_id, first);
+        // The client looks for another content: the table is sorted by
+        // the distance to the new identifier, and the other node is
+        // the closer one now.
+        let mut target = [0u8; NODE_ID_LEN];
+        target[0] = 0x03;
+        client.target = target;
+        client.sort_nodes();
+        assert_eq!(client.nodes[0].node_id, second);
+        assert_eq!(client.nodes[1].node_id, first);
+    }
+
+    #[test]
+    fn a_node_that_is_learned_gets_its_identifier() {
+        let mut client = DhtClient::new(0).unwrap();
+        client.target = [0u8; NODE_ID_LEN];
+        // The node is heard of in the question of a bootstrap: its
+        // identifier is not known yet.
+        client.remember_node(Node {
+            address: "127.0.0.1:1".parse().unwrap(),
+            node_id: [0u8; NODE_ID_LEN],
+        });
+        assert_eq!(client.nodes.len(), 1);
+        assert!(is_unknown_id(&client.nodes[0].node_id));
+        // The node answers: the table holds it once, and the answer
+        // gives it the identifier that it has.
+        let mut learned = [0u8; NODE_ID_LEN];
+        learned[0] = 0x07;
+        client.remember_node(Node {
+            address: "127.0.0.1:1".parse().unwrap(),
+            node_id: learned,
+        });
+        assert_eq!(client.nodes.len(), 1);
+        assert_eq!(client.nodes[0].node_id, learned);
+        // The identifier of a node is not replaced by another one.
+        let mut other = [0u8; NODE_ID_LEN];
+        other[0] = 0x09;
+        client.remember_node(Node {
+            address: "127.0.0.1:1".parse().unwrap(),
+            node_id: other,
+        });
+        assert_eq!(client.nodes[0].node_id, learned);
     }
 }
