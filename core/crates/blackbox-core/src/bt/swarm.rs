@@ -211,6 +211,29 @@ impl Swarm {
         true
     }
 
+    /// Tell the swarm the identifier of a peer.
+    ///
+    /// The tracker does not always name the peer: the identifier that
+    /// the peer announced in its handshake is the one that the swarm
+    /// knows.
+    pub fn set_peer_id(&mut self, address: &str, peer_id: [u8; 20]) {
+        if let Some(peer) = self.peers.get_mut(address) {
+            peer.peer_id = Some(peer_id);
+        }
+    }
+
+    /// Whether the swarm knows a peer with this identifier.
+    ///
+    /// The peer that opens the connection and the peer that the client
+    /// connected to are often the same one: the client counts a piece
+    /// twice when it does not know that, and it asks the same peer for
+    /// the same block twice.
+    pub fn knows_peer_id(&self, peer_id: &[u8; 20]) -> bool {
+        self.peers
+            .values()
+            .any(|peer| peer.peer_id.as_ref() == Some(peer_id))
+    }
+
     /// Remove a peer from the swarm.
     ///
     /// The blocks that the peer owed are given back, so that another peer
@@ -254,6 +277,13 @@ impl Swarm {
                 }
                 PeerMessage::Choke => {
                     peer.peer_choking = true;
+                    // The blocks that the client asked from the peer are
+                    // given back: a choked peer does not answer them,
+                    // and the blocks that wait for it keep the client
+                    // from asking anybody else.
+                    peer.outstanding.clear();
+                    self.pending
+                        .retain(|(pending, _, _, _)| pending != address);
                 }
                 PeerMessage::Interested => {
                     peer.peer_interested = true;
@@ -377,6 +407,28 @@ impl Swarm {
                 }
                 out.push(PeerMessage::Interested);
             }
+        } else {
+            // The client tells the peer that it does not want its pieces
+            // any more: a peer that does not know that keeps sending
+            // them, and a peer that keeps sending pieces that nobody
+            // wants wastes the capacity of the swarm.
+            let peer = self.peers.get(address).expect("the peer is there");
+            if peer.interested {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.interested = false;
+                }
+                out.push(PeerMessage::NotInterested);
+            }
+            // A client that does not want the pieces of a peer does not
+            // serve them: it chokes the peer, so that the blocks of the
+            // peer wait in the queue of the peer.
+            let peer = self.peers.get(address).expect("the peer is there");
+            if !peer.choking {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.choking = true;
+                }
+                out.push(PeerMessage::Choke);
+            }
         }
         // The client lets the peer download from it when the peer is
         // interested and the client has something to share.  A client
@@ -401,17 +453,38 @@ impl Swarm {
     }
 
     /// Whether the client has to be interested in the peer.
+    ///
+    /// The interest does not wait for the peer to unchoke the client:
+    /// the peer only unchokes the client when the client has announced
+    /// that it is interested.  A client that waits for the unchoke
+    /// before it announces its interest waits for ever.
+    ///
+    /// The choke of the peer holds the pieces back, and the request of
+    /// a block waits for it: the interest itself says that the client
+    /// wants the pieces of the peer.
     fn should_be_interested(&self, address: &str) -> bool {
         let peer = match self.peers.get(address) {
             Some(peer) => peer,
             None => return false,
         };
-        if peer.peer_choking {
-            return false;
-        }
         (0..self.piece_count()).any(|index| {
             peer.available.has(index) && !self.completed.contains(&index)
         })
+    }
+
+    /// The bytes of the bitfield of the client.
+    ///
+    /// The bitfield names the pieces that the client has.  A peer that
+    /// does not know them does not know which of them it should ask
+    /// for, and it asks for none of them.
+    pub fn bitfield(&self) -> Vec<u8> {
+        let mut bits = Bitfield::new(self.piece_count());
+        for index in &self.completed {
+            // The index of a piece that the client has is always
+            // inside of the content.
+            let _ = bits.set(*index);
+        }
+        bits.to_bytes()
     }
 
     /// The requests of the peers that the client has to answer.
@@ -424,6 +497,13 @@ impl Swarm {
         for (address, peer) in self.peers.iter_mut() {
             if out.len() >= MAX_OUTSTANDING {
                 break;
+            }
+            // A client that chokes a peer does not answer the requests
+            // of that peer: the blocks of a choked peer stay in the
+            // queue of the peer, and they are answered when the client
+            // unchokes it.
+            if peer.choking {
+                continue;
             }
             // The requests that are not answered in this round stay in
             // the queue of the peer: a request that leaves the queue
@@ -690,6 +770,34 @@ mod tests {
     }
 
     #[test]
+    fn the_client_tells_the_peer_that_it_does_not_want_its_pieces_any_more() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 0 })
+            .unwrap();
+        assert!(out.contains(&PeerMessage::Interested));
+        // The client has every piece now, and it does not want the
+        // pieces of the peer any more.  A peer that does not know that
+        // keeps sending them.
+        for index in 0..swarm.piece_count() {
+            swarm.completed.insert(index);
+        }
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 1 })
+            .unwrap();
+        assert!(out.contains(&PeerMessage::NotInterested));
+        // The message is sent once.
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 2 })
+            .unwrap();
+        assert!(!out.contains(&PeerMessage::NotInterested));
+    }
+
+    #[test]
     fn a_piece_that_does_not_exist_is_refused() {
         let mut swarm = Swarm::new(sample());
         swarm.add_peer("127.0.0.1:6881", None);
@@ -877,6 +985,12 @@ mod tests {
     fn the_requests_of_a_peer_are_bounded() {
         let mut swarm = Swarm::new(sample());
         swarm.add_peer("127.0.0.1:6881", None);
+        // The peer wants to download: the client lets it, and it does
+        // not choke it any more.
+        swarm.completed.insert(0);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Interested)
+            .unwrap();
         // A peer that asks for a million blocks does not make the client
         // keep them all in the memory.
         for _ in 0..(MAX_PEER_REQUESTS * 4) {
@@ -902,6 +1016,27 @@ mod tests {
             answered += round.len();
         }
         assert_eq!(MAX_PEER_REQUESTS, answered);
+    }
+
+    #[test]
+    fn the_blocks_of_a_choked_peer_are_given_back() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 0 })
+            .unwrap();
+        // The client asks for the block of the piece.
+        assert_eq!(swarm.next_requests().len(), 1);
+        assert_eq!(swarm.pending_count(), 1);
+        // The peer chokes the client: the block is given back, so that
+        // another peer can answer it.
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Choke)
+            .unwrap();
+        assert_eq!(swarm.pending_count(), 0);
     }
 
     #[test]

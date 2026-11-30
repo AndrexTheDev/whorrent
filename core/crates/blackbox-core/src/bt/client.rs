@@ -68,6 +68,13 @@ pub struct TorrentProgress {
 /// The number of the connections that the client takes in one round.
 pub const MAX_ACCEPTED_PEERS: usize = 8;
 
+/// The number of the messages of a peer that the client holds while it
+/// waits for the plan of the content.
+///
+/// The bound keeps a peer that floods the client from filling the
+/// memory of the client.
+pub const MAX_WAITING_MESSAGES: usize = 64;
+
 /// One torrent of the session.
 struct Torrent {
     info_hash: [u8; 20],
@@ -89,6 +96,20 @@ struct Torrent {
     connections: Vec<PeerConnection>,
     /// The identifier of the extension of the metadata of every peer.
     metadata_extension: BTreeMap<String, u8>,
+    /// The messages of the peers that arrived before the plan of the
+    /// content.
+    ///
+    /// A client that got a magnet link does not know the pieces of the
+    /// peers before the plan of the content arrives.  The messages that
+    /// arrive in the meantime are kept: a peer that sends its bitfield
+    /// once and whose bitfield is thrown away is a peer whose pieces the
+    /// client never learns about.
+    waiting: BTreeMap<String, Vec<PeerMessage>>,
+    /// Whether the client has announced itself already.
+    ///
+    /// The first announcement says that the client starts; the ones
+    /// that follow say that the client is alive.
+    announced: bool,
     /// The number of the ticks that have to pass before the client
     /// announces itself to the trackers again.
     next_announce: u32,
@@ -123,6 +144,13 @@ pub struct SessionConfig {
     /// A client that only downloads and never seeds is a client that
     /// the swarm loses when it stops.
     pub seed: bool,
+    /// Whether the client asks the table of the distributed hash table.
+    ///
+    /// The table of the peers is a public network: a node of it sees
+    /// the address of the client and the identifier of the content that
+    /// it looks for.  A client that does not want that does not ask the
+    /// table, and it finds the peers with the trackers alone.
+    pub dht: bool,
 }
 
 impl Default for SessionConfig {
@@ -135,6 +163,7 @@ impl Default for SessionConfig {
             connect_interval: 5,
             table_interval: 60,
             seed: true,
+            dht: true,
         }
     }
 }
@@ -183,7 +212,11 @@ impl Session {
         // afterwards.  A socket that could not be opened is not a reason
         // to refuse the session: the client works with the trackers
         // alone.
-        let dht = crate::bt::dht::DhtClient::new(config.port).ok();
+        let dht = if config.dht {
+            crate::bt::dht::DhtClient::new(config.port).ok()
+        } else {
+            None
+        };
         Session {
             config,
             torrents: BTreeMap::new(),
@@ -259,6 +292,8 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                waiting: BTreeMap::new(),
+                announced: false,
                 next_announce: 0,
                 next_connect: 0,
                 next_table: 0,
@@ -293,6 +328,8 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                waiting: BTreeMap::new(),
+                announced: false,
                 next_announce: 0,
                 next_connect: 0,
                 next_table: 0,
@@ -353,6 +390,87 @@ impl Session {
             .remove(info_hash)
             .map(|_| ())
             .ok_or_else(|| Error::NotFound("unknown torrent".into()))
+    }
+
+    /// Tell the trackers that the client is gone.
+    ///
+    /// A tracker that is not told keeps the client in the swarm until
+    /// the peer times out: the swarm of the tracker shows a peer that
+    /// is not there, and the peers that try to reach it wait for a
+    /// connection that never comes.
+    pub fn stop(&mut self) {
+        let hashes: Vec<[u8; 20]> = self.torrents.keys().copied().collect();
+        for hash in hashes {
+            let mut torrent = match self.torrents.remove(&hash) {
+                Some(torrent) => torrent,
+                None => continue,
+            };
+            let trackers = torrent.trackers.clone();
+            let info_hash = torrent.info_hash;
+            if let Err(error) = self.announce_stopped(&trackers, info_hash) {
+                torrent.error = Some(error.to_string());
+            }
+            self.torrents.insert(hash, torrent);
+        }
+        // The peers do not wait for a client that is gone.
+        for torrent in self.torrents.values_mut() {
+            for connection in &mut torrent.connections {
+                connection.close();
+            }
+            torrent.connections.clear();
+        }
+    }
+
+    /// Tell the trackers of a torrent that the client is gone.
+    fn announce_stopped(&mut self, trackers: &[String], info_hash: [u8; 20]) -> Result<()> {
+        for url in trackers {
+            match tracker::kind_of(url) {
+                Ok(TrackerKind::Http) => {
+                    let (kind, host, port, path) = transport::tracker_address(url)?;
+                    if kind != TrackerKind::Http {
+                        continue;
+                    }
+                    let query = tracker::http_announce_query_stopped(
+                        &info_hash,
+                        &self.config.peer_id,
+                        self.config.port,
+                        0,
+                        0,
+                        0,
+                    );
+                    let request = transport::http_request(&host, &path, &query);
+                    use std::io::Write;
+                    let mut stream =
+                        transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
+                    // The client is on its way out: a tracker that does
+                    // not answer must not hold the client for long.
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.write_all(&request)?;
+                    stream.flush()?;
+                    let answer = transport::read_to_end(&mut stream, transport::MAX_HTTP_ANSWER)?;
+                    let (status, _) = transport::parse_http_answer(&answer)?;
+                    if status != 200 {
+                        return Err(Error::Protocol(format!(
+                            "the tracker answered with the status {status}"
+                        )));
+                    }
+                }
+                Ok(TrackerKind::Udp) => {
+                    // The tracker of the protocol without connection is
+                    // told the same way.
+                    let _ = self.announce_udp(
+                        url,
+                        info_hash,
+                        0,
+                        0,
+                        0,
+                        tracker::AnnounceEvent::Stopped,
+                    );
+                }
+                _ => continue,
+            }
+        }
+        Ok(())
     }
 
     /// What the session tells about a torrent.
@@ -522,12 +640,55 @@ impl Session {
         }
         // The peers that are already connected are read first: their
         // answers are what moves the download forward.
+        let mut gone: Vec<String> = Vec::new();
         torrent.connections.retain_mut(|connection| {
             match connection.poll() {
-                Ok(_) => connection.state != ConnectionState::Closed,
-                Err(_) => false,
+                Ok(_) => {
+                    if connection.state != ConnectionState::Closed {
+                        return true;
+                    }
+                    gone.push(connection.address.to_string());
+                    false
+                }
+                Err(_) => {
+                    gone.push(connection.address.to_string());
+                    false
+                }
             }
         });
+        // The swarm learns the identifier of the peers when their
+        // handshake was read: the tracker does not always name them.
+        if torrent.swarm.is_some() {
+            let learned: Vec<(String, [u8; 20])> = torrent
+                .connections
+                .iter()
+                .filter_map(|connection| {
+                    connection
+                        .peer_id
+                        .map(|peer_id| (connection.address.to_string(), peer_id))
+                })
+                .collect();
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for (address, peer_id) in learned {
+                    swarm.set_peer_id(&address, peer_id);
+                }
+            }
+        }
+        // The peer that opens the connection and the peer that the
+        // client connected to are often the same one, and the client
+        // keeps both connections: the two clients do not know which of
+        // the two connections the other one keeps, and a client that
+        // closes the wrong one talks to nobody.
+        // A peer that is gone leaves the swarm: a peer that is not there
+        // cannot answer the requests of the client, and the blocks that
+        // wait for it keep the client from asking anybody else.
+        if !gone.is_empty() {
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for address in &gone {
+                    swarm.remove_peer(address);
+                }
+            }
+        }
         let mut answers: Vec<(String, PeerMessage)> = Vec::new();
         for connection in &mut torrent.connections {
             let address = connection.address.to_string();
@@ -539,7 +700,9 @@ impl Session {
         // The client sends its extended handshake to the peers that
         // speak the extension protocol: a peer that does not read it
         // does not know that the client speaks it, and a peer that does
-        // not know it does not send the plan of a magnet link.
+        // not know it does not send the plan of a magnet link.  The
+        // extended handshake is the first message of the peer that
+        // speaks the extension protocol (BEP 10).
         let metadata_size = torrent.info_bytes.as_ref().map(|bytes| bytes.len() as u64);
         for connection in &mut torrent.connections {
             if connection.needs_extended_handshake() {
@@ -549,6 +712,32 @@ impl Session {
                     payload,
                 })?;
             }
+        }
+        // The client tells every peer which pieces it has: a peer that
+        // does not know them does not know which of them it should ask
+        // for, and it asks for none of them.  The bitfield stands
+        // behind the extended handshake: the peer protocol wants the
+        // extended handshake to be the first message that follows the
+        // handshake.
+        for connection in &mut torrent.connections {
+            if !connection.needs_bitfield() {
+                continue;
+            }
+            if connection.state != ConnectionState::Ready {
+                // The handshake is not done yet: the peer does not read
+                // a message before the handshake.
+                continue;
+            }
+            if connection.needs_extended_handshake() {
+                // The extended handshake of the client is still to be
+                // written: it stands before the bitfield.
+                continue;
+            }
+            let bits = match torrent.swarm.as_ref() {
+                Some(swarm) => swarm.bitfield(),
+                None => continue,
+            };
+            connection.send(&PeerMessage::Bitfield { bits })?;
         }
         // The extended handshake names the extensions of the peer, and
         // the extension of the metadata carries the plan of a magnet
@@ -589,7 +778,7 @@ impl Session {
                         .collector
                         .get_or_insert_with(|| MetadataCollector::new(total_size));
                     collector.accept(piece, total_size, &data)?;
-                    if collector.is_complete() {
+                    if collector.is_complete() && torrent.metainfo.is_none() {
                         let bytes = collector.assemble().unwrap_or_default();
                         let metainfo = crate::bt::metainfo::parse_info(&bytes)?;
                         // The plan that a peer sends must be the plan of
@@ -615,21 +804,84 @@ impl Session {
                     torrent.error =
                         Some("the peer refused to send the plan of the content".into());
                 }
-                MetadataMessage::Request { .. } => {}
+                MetadataMessage::Request { piece } => {
+                    // The peer asks for a piece of the plan of the
+                    // content.  The client answers it when it has the
+                    // plan, and it tells the peer that it cannot answer
+                    // when it does not have it.
+                    let answer = match torrent.info_bytes.as_ref() {
+                        Some(bytes) => {
+                            let total_size = bytes.len() as u32;
+                            let count = crate::bt::metadata::piece_count(total_size);
+                            if piece >= count {
+                                // The peer asks for a piece that does
+                                // not exist: the client refuses it.
+                                Some(crate::bt::metadata::encode_reject(piece))
+                            } else {
+                                let begin =
+                                    piece as usize * crate::bt::metadata::METADATA_PIECE_SIZE;
+                                let end = (begin
+                                    + crate::bt::metadata::METADATA_PIECE_SIZE)
+                                    .min(bytes.len());
+                                Some(crate::bt::metadata::encode_data(
+                                    piece,
+                                    total_size,
+                                    &bytes[begin..end],
+                                ))
+                            }
+                        }
+                        None => Some(crate::bt::metadata::encode_reject(piece)),
+                    };
+                    if let Some(payload) = answer {
+                        requests.push((
+                            address.clone(),
+                            PeerMessage::Extended { id, payload },
+                        ));
+                    }
+                }
             }
         }
         // The swarm reads the messages of the peers.
         let mut finished: Vec<(u64, Vec<u8>)> = Vec::new();
-        if let Some(swarm) = torrent.swarm.as_mut() {
+        if torrent.swarm.is_some() {
+            // The messages that arrived before the plan of the content
+            // are read first: they carry the pieces that the peer has.
+            let mut waiting = std::mem::take(&mut torrent.waiting);
+            if let Some(swarm) = torrent.swarm.as_mut() {
+                for (address, messages) in &mut waiting {
+                    for message in messages.drain(..) {
+                        if let Ok(replies) = swarm.apply(address, &message) {
+                            requests
+                                .extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                        }
+                    }
+                }
+                for (address, message) in &answers {
+                    if matches!(message, PeerMessage::Extended { .. }) {
+                        continue;
+                    }
+                    if let Ok(replies) = swarm.apply(address, message) {
+                        requests
+                            .extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                    }
+                }
+                finished = swarm.take_finished_pieces();
+            }
+        } else {
+            // The plan of the content is not known yet: the messages of
+            // the peers are kept until it is.
             for (address, message) in &answers {
                 if matches!(message, PeerMessage::Extended { .. }) {
                     continue;
                 }
-                if let Ok(replies) = swarm.apply(address, message) {
-                    requests.extend(replies.into_iter().map(|reply| (address.clone(), reply)));
+                let held = torrent
+                    .waiting
+                    .entry(address.clone())
+                    .or_default();
+                if held.len() < MAX_WAITING_MESSAGES {
+                    held.push(message.clone());
                 }
             }
-            finished = swarm.take_finished_pieces();
         }
         // The pieces that are whole are written into the store.
         if !finished.is_empty() {
@@ -648,6 +900,16 @@ impl Session {
                 }
             }
             torrent.store = Some(store);
+            // The client tells the peers that it got the piece: a peer
+            // that does not know it does not know that it may ask for it
+            // from the client.
+            for (index, _) in &finished {
+                for connection in &mut torrent.connections {
+                    connection.send(&PeerMessage::Have {
+                        index: *index as u32,
+                    })?;
+                }
+            }
         }
         // The client answers the requests of the peers: a client that
         // never shares its pieces is a client that the swarm loses.
@@ -670,6 +932,11 @@ impl Session {
                     },
                     None => continue,
                 };
+                // The client counts the bytes that it sends: the tracker
+                // wants to know how much of the swarm the client carries.
+                if let Some(swarm) = torrent.swarm.as_mut() {
+                    swarm.uploaded += block.len() as u64;
+                }
                 requests.push((
                     address,
                     PeerMessage::Piece {
@@ -735,8 +1002,57 @@ impl Session {
         } else {
             torrent.next_announce = config.announce_interval;
             let trackers = torrent.trackers.clone();
-            let peers = self.announce(torrent, &trackers, info_hash)?;
-            torrent.known_peers.extend(peers);
+            // The tracker wants to know how many bytes the client still
+            // needs: a client that announces that it needs nothing is a
+            // seed, and a tracker that is told otherwise counts the
+            // client as a leecher that it never becomes.
+            let (uploaded, downloaded, left) = match torrent.swarm.as_ref() {
+                Some(swarm) => (
+                    swarm.uploaded,
+                    swarm.downloaded,
+                    swarm.metainfo.total_length.saturating_sub(swarm.downloaded),
+                ),
+                None => (0, 0, 0),
+            };
+            // The first announcement says that the client starts; the
+            // ones that follow say that the client is alive.  A tracker
+            // that is told that the client starts again and again does
+            // not know whether the client is a new one.
+            let complete = torrent
+                .swarm
+                .as_ref()
+                .map(|swarm| swarm.is_complete())
+                .unwrap_or(false);
+            let event = if !torrent.announced {
+                torrent.announced = true;
+                tracker::AnnounceEvent::Started
+            } else if complete {
+                tracker::AnnounceEvent::Completed
+            } else {
+                tracker::AnnounceEvent::None
+            };
+            let peers = self.announce(
+                torrent,
+                &trackers,
+                info_hash,
+                uploaded,
+                downloaded,
+                left,
+                event,
+            )?;
+            // A tracker names the peers that it knows with every
+            // announcement.  The client keeps every peer once: a list
+            // that grows with every announcement is a list that no
+            // client can hold for long.
+            for peer in peers {
+                if !torrent
+                    .known_peers
+                    .iter()
+                    .any(|known| known.address == peer.address)
+                {
+                    torrent.known_peers.push(peer);
+                }
+            }
         }
         // The client connects to the peers that it does not know yet.
         if torrent.next_connect > 0 {
@@ -771,6 +1087,10 @@ impl Session {
     /// is asked every few ticks: a client that asks too often is a
     /// client that nobody wants to answer.
     fn ask_the_table(&mut self, info_hash: [u8; 20], torrent: &mut Torrent) -> Result<()> {
+        // A private torrent does not go to the table of the peers.
+        if !uses_the_table(torrent) {
+            return Ok(());
+        }
         let config = self.config.clone();
         // The client of the table is taken out of the session for the
         // round: a socket that does not work is not put back.
@@ -800,7 +1120,15 @@ impl Session {
         }
         let peers = dht.take_peers(&info_hash);
         for peer in peers {
-            torrent.known_peers.push(tracker::Peer::new(peer));
+            // The peers of the table are the peers that the trackers
+            // named as well: the client keeps every peer once.
+            if !torrent
+                .known_peers
+                .iter()
+                .any(|known| known.address == peer)
+            {
+                torrent.known_peers.push(tracker::Peer::new(peer));
+            }
         }
         self.dht = Some(dht);
         Ok(())
@@ -824,6 +1152,10 @@ impl Session {
             .join(hex::encode(&info_hash[..]));
         let bytes = info_bytes.clone().unwrap_or_default();
         let store = PieceStore::open(&directory, &metainfo, &bytes)?;
+        // The files of the content are there: a piece that is written
+        // needs a file to be written into, and a file that is not there
+        // makes the piece fail.
+        store.create_files()?;
         let mut swarm = Swarm::new(metainfo.clone());
         // A client that does not share does not let a peer download from
         // it.
@@ -859,16 +1191,24 @@ impl Session {
         torrent: &mut Torrent,
         trackers: &[String],
         info_hash: [u8; 20],
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        event: tracker::AnnounceEvent,
     ) -> Result<Vec<tracker::Peer>> {
         let trackers = trackers.to_vec();
         let mut peers = Vec::new();
         for url in &trackers {
             match tracker::kind_of(url) {
                 Ok(TrackerKind::Udp) => {
-                    peers.extend(self.announce_udp(url, info_hash)?);
+                    peers.extend(
+                        self.announce_udp(url, info_hash, uploaded, downloaded, left, event)?,
+                    );
                 }
                 Ok(TrackerKind::Http) => {
-                    peers.extend(self.announce_http(url, info_hash)?);
+                    peers.extend(
+                        self.announce_http(url, info_hash, uploaded, downloaded, left, event)?,
+                    );
                 }
                 Ok(TrackerKind::Https) => {
                     // The client speaks plain HTTP.  A tracker that asks
@@ -888,7 +1228,15 @@ impl Session {
     }
 
     /// Ask an HTTP tracker for the peers.
-    fn announce_http(&mut self, url: &str, info_hash: [u8; 20]) -> Result<Vec<tracker::Peer>> {
+    fn announce_http(
+        &mut self,
+        url: &str,
+        info_hash: [u8; 20],
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        event: tracker::AnnounceEvent,
+    ) -> Result<Vec<tracker::Peer>> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
             return Ok(Vec::new());
@@ -897,10 +1245,11 @@ impl Session {
             &info_hash,
             &self.config.peer_id,
             self.config.port,
-            0,
-            0,
-            0,
+            uploaded,
+            downloaded,
+            left,
             true,
+            event,
         );
         let request = transport::http_request(&host, &path, &query);
         use std::io::Write;
@@ -919,7 +1268,15 @@ impl Session {
     }
 
     /// Ask a UDP tracker for the peers.
-    fn announce_udp(&mut self, url: &str, info_hash: [u8; 20]) -> Result<Vec<tracker::Peer>> {
+    fn announce_udp(
+        &mut self,
+        url: &str,
+        info_hash: [u8; 20],
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        event: tracker::AnnounceEvent,
+    ) -> Result<Vec<tracker::Peer>> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
         if kind != TrackerKind::Udp {
@@ -939,10 +1296,10 @@ impl Session {
             transaction_id: transaction,
             info_hash,
             peer_id: self.config.peer_id,
-            uploaded: 0,
-            downloaded: 0,
-            left: 0,
-            event: tracker::UdpEvent::Started,
+            uploaded,
+            downloaded,
+            left,
+            event: event.into(),
             address: None,
             num_want: 50,
             port: self.config.port,
@@ -997,6 +1354,21 @@ impl Session {
     }
 }
 
+/// Whether the client asks the table of the peers for this torrent.
+///
+/// A private torrent does not go to the table of the peers: the table
+/// is a public network, and the identifier of a private torrent is not
+/// for everybody (BEP 27).  A magnet link does go to the table: the
+/// client does not know yet whether the content that it looks for is
+/// private, and it stops when the plan of the content says that it is.
+fn uses_the_table(torrent: &Torrent) -> bool {
+    !torrent
+        .metainfo
+        .as_ref()
+        .map(|metainfo| metainfo.is_private)
+        .unwrap_or(false)
+}
+
 /// The bytes of the info dictionary of a document.
 fn document_info_bytes(document: &[u8]) -> Option<Vec<u8>> {
     let value = crate::bt::bencode::decode(document).ok()?;
@@ -1012,6 +1384,156 @@ mod tests {
     use super::*;
     use crate::bt::bencode::Value;
     use std::io::{Read, Write};
+
+
+    /// A tracker that collects the peers that announce themselves.
+    ///
+    /// The tracker is a real HTTP server: the client asks it with a
+    /// request and it answers with the peers that announced themselves.
+    /// The test therefore walks the whole way that a user walks: the
+    /// tracker names the peer, the client connects to it, and the
+    /// pieces change hands.
+    struct Tracker {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Tracker {
+        /// Start a tracker on a port of the local host.
+        fn start() -> Tracker {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                // The peers that announced themselves, by their address.
+                let mut peers: Vec<[u8; 6]> = Vec::new();
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let accepted = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(ref error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let (mut stream, _) = accepted;
+                    // The socket that the listener takes over waits
+                    // like every other socket: the listener does not
+                    // wait, and the socket that it hands over does not
+                    // have to wait either.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    // The request of the client is read until the end of
+                    // its header.
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while request.len() < 8192 {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(count) => {
+                                request.extend_from_slice(&buffer[..count]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let peer = peer_of_the_request(&text);
+                    if let Some(peer) = peer {
+                        if !peers.contains(&peer) {
+                            peers.push(peer);
+                        }
+                    }
+                    // The answer names every peer but the one that asked.
+                    let others: Vec<[u8; 6]> = peers
+                        .iter()
+                        .copied()
+                        .filter(|known| Some(*known) != peer)
+                        .collect();
+                    let mut body = Vec::new();
+                    body.push(b'd');
+                    body.extend_from_slice(b"8:intervali1800e");
+                    body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
+                    for known in &others {
+                        body.extend_from_slice(known);
+                    }
+                    body.push(b'e');
+                    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+                    answer.extend_from_slice(body.len().to_string().as_bytes());
+                    answer.extend_from_slice(b"\r\n\r\n");
+                    answer.extend_from_slice(&body);
+                    let _ = stream.write_all(&answer);
+                }
+            });
+            Tracker {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// The address of the tracker.
+        fn announce(&self) -> String {
+            format!("http://127.0.0.1:{}/announce", self.port)
+        }
+    }
+
+    impl Drop for Tracker {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// The address of the peer that sent the request.
+    ///
+    /// The peers of the test are on the local host, and the client
+    /// tells the tracker the port that it listens on.
+    fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
+        let port = request
+            .split("&port=")
+            .nth(1)?
+            .split('&')
+            .next()?
+            .parse::<u16>()
+            .ok()?;
+        Some([127, 0, 0, 1, (port >> 8) as u8, (port & 0xff) as u8])
+    }
+
+    /// The document of a torrent of one file with the given pieces.
+    fn document_with(announce: &str, pieces: &[Vec<u8>], piece_length: u32) -> Vec<u8> {
+        let mut info = Vec::new();
+        info.push(b'd');
+        info.extend_from_slice(b"6:lengthi");
+        info.extend_from_slice((pieces.len() as u64 * piece_length as u64).to_string().as_bytes());
+        info.push(b'e');
+        info.extend_from_slice(b"4:name11:content.bin");
+        info.extend_from_slice(b"12:piece lengthi");
+        info.extend_from_slice(piece_length.to_string().as_bytes());
+        info.push(b'e');
+        info.extend_from_slice(format!("6:pieces{}:", pieces.len() * 20).as_bytes());
+        for piece in pieces {
+            info.extend_from_slice(&crate::bt::sha1::digest(piece));
+        }
+        info.push(b'e');
+        let mut document = Vec::new();
+        document.push(b'd');
+        document.extend_from_slice(format!("8:announce{}:", announce.len()).as_bytes());
+        document.extend_from_slice(announce.as_bytes());
+        document.extend_from_slice(b"4:info");
+        document.extend_from_slice(&info);
+        document.push(b'e');
+        document
+    }
 
     /// The bytes of the info dictionary of the sample.
     fn info_bytes() -> Vec<u8> {
@@ -1042,6 +1564,197 @@ mod tests {
         document.extend_from_slice(&info);
         document.push(b'e');
         document
+    }
+
+
+    #[test]
+    fn two_clients_exchange_the_pieces_of_a_content() {
+        // The content is two pieces of sixteen kilobytes.
+        let piece_length = 16 * 1024u32;
+        let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
+        let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
+        let tracker = Tracker::start();
+        let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content already: its files lie in its own
+        // directory, and the client finds the pieces that are there.
+        let seed_directory = std::env::temp_dir().join("blackbox-loopback-seed");
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let metainfo = crate::bt::metainfo::parse(&document).unwrap();
+        let plan = document_info_bytes(&document).unwrap();
+        let root = seed_directory.join(hex::encode(&hash[..]));
+        let store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &first).unwrap());
+        assert!(store.write_piece(1, &second).unwrap());
+
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that downloads has nothing: it asks the tracker for
+        // the peers and takes the pieces from the seed.
+        let download_directory = std::env::temp_dir().join("blackbox-loopback-download");
+        let _ = std::fs::remove_dir_all(&download_directory);
+        let download_config = SessionConfig {
+            data_dir: download_directory.clone(),
+            seed: false,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut download = Session::new(download_config);
+        download.add_metainfo(&document).unwrap();
+
+        // The two clients talk to each other.
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            download.tick();
+            let progress = download.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // The client has the whole content, and the file on the disk
+        // holds exactly the bytes of the content.
+        let progress = download.progress(&hash).unwrap();
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not download the whole content: {:?}",
+            progress
+        );
+        let path = download_directory
+            .join(hex::encode(&hash[..]))
+            .join("content.bin");
+        let mut content = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        let mut wanted = first.clone();
+        wanted.extend_from_slice(&second);
+        assert_eq!(content, wanted, "the file on the disk is not the content");
+
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&download_directory);
+    }
+
+    #[test]
+    fn a_client_that_gets_a_magnet_link_takes_the_content_from_the_peer() {
+        // The content is two pieces of sixteen kilobytes.
+        let piece_length = 16 * 1024u32;
+        let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
+        let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
+        let tracker = Tracker::start();
+        let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content and the plan of the content.
+        let seed_directory = std::env::temp_dir().join("blackbox-magnet-seed");
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let metainfo = crate::bt::metainfo::parse(&document).unwrap();
+        let plan = document_info_bytes(&document).unwrap();
+        let root = seed_directory.join(hex::encode(&hash[..]));
+        let store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &first).unwrap());
+        assert!(store.write_piece(1, &second).unwrap());
+
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that gets the magnet link knows the identifier of
+        // the content and the tracker, and nothing else: the plan of the
+        // content comes from the peer.
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr={}",
+            hex::encode(&hash[..]),
+            tracker.announce()
+        );
+        let client_directory = std::env::temp_dir().join("blackbox-magnet-client");
+        let _ = std::fs::remove_dir_all(&client_directory);
+        let client_config = SessionConfig {
+            data_dir: client_directory.clone(),
+            seed: false,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut client = Session::new(client_config);
+        client.add_magnet(&magnet).unwrap();
+
+        // The client asks the tracker for the peers, asks the peer for
+        // the plan of the content and takes the pieces from it.
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            client.tick();
+            let progress = client.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // The client has the whole content, and the file on the disk
+        // holds exactly the bytes of the content.
+        let progress = client.progress(&hash).unwrap();
+        let mut state = String::new();
+        if let Some(torrent) = client.torrents.get(&hash) {
+            if let Some(swarm) = torrent.swarm.as_ref() {
+                for peer in swarm.peers() {
+                    state.push_str(&format!(
+                        "\n  peer {} has={:?} choking={} choked_by_peer={} interested={}",
+                        peer.address,
+                        peer.available.to_bytes(),
+                        peer.choking,
+                        peer.peer_choking,
+                        peer.interested,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not download the whole content: {:?}{}",
+            progress,
+            state
+        );
+        let path = client_directory
+            .join(hex::encode(&hash[..]))
+            .join("content.bin");
+        let mut content = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        let mut wanted = first.clone();
+        wanted.extend_from_slice(&second);
+        assert_eq!(content, wanted, "the file on the disk is not the content");
+
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&client_directory);
     }
 
     #[test]
@@ -1186,6 +1899,26 @@ mod tests {
             other => panic!("the client did not send the extended handshake: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_private_torrent_does_not_go_to_the_table_of_the_peers() {
+        // The table of the peers is a public network: the identifier of
+        // a private torrent does not go there (BEP 27).
+        let mut session = Session::new(SessionConfig::default());
+        let hash = session.add_metainfo(&sample()).unwrap();
+        let torrent = session.torrents.get(&hash).unwrap();
+        assert!(uses_the_table(torrent));
+        // A torrent that says that it is private stays out of the table.
+        let mut private = sample();
+        // The key that says that the torrent is private stands before
+        // the end of the plan of the content.
+        let end = private.len() - 2;
+        private.truncate(end);
+        private.extend_from_slice(b"7:privatei1eee");
+        let hash = session.add_metainfo(&private).unwrap();
+        let torrent = session.torrents.get(&hash).unwrap();
+        assert!(!uses_the_table(torrent));
     }
 
     #[test]

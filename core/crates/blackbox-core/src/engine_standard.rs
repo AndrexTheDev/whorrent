@@ -162,8 +162,14 @@ impl StandardSession {
     }
 
     /// Stop the session.
+    ///
+    /// The trackers are told that the client is gone: a tracker that is
+    /// not told keeps the client in the swarm until the peer times out.
     pub fn stop(&self) {
         let mut slot = guard::lock(&self.session);
+        if let Some(session) = slot.as_mut() {
+            session.stop();
+        }
         *slot = None;
     }
 

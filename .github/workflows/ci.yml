@@ -95,6 +95,7 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('core/**/Cargo.toml') }}
 
       - name: Build the workspace
+        id: build
         working-directory: core
         run: |
           set -o pipefail
@@ -110,26 +111,27 @@ jobs:
           fi
 
       - name: Publish the diagnostics of the build (1 of 4)
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 1 --parts 4
 
       - name: Publish the diagnostics of the build (2 of 4)
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 2 --parts 4
 
       - name: Publish the diagnostics of the build (3 of 4)
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 3 --parts 4
 
       - name: Publish the diagnostics of the build (4 of 4)
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 4 --parts 4
 
       - name: Run the unit and integration tests
+        id: test
         working-directory: core
         run: |
           set -o pipefail
@@ -140,22 +142,22 @@ jobs:
           fi
 
       - name: Publish the diagnostics of the tests (1 of 4)
-        if: failure()
+        if: failure() && steps.test.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 1 --parts 4
 
       - name: Publish the diagnostics of the tests (2 of 4)
-        if: failure()
+        if: failure() && steps.test.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 2 --parts 4
 
       - name: Publish the diagnostics of the tests (3 of 4)
-        if: failure()
+        if: failure() && steps.test.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 3 --parts 4
 
       - name: Publish the diagnostics of the tests (4 of 4)
-        if: failure()
+        if: failure() && steps.test.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/test.log test --part 4 --parts 4
 
@@ -171,6 +173,7 @@ jobs:
           python3 ../scripts/publish-lockfile.py Cargo.lock
 
       - name: Build the release of the workspace
+        id: release
         working-directory: core
         run: |
           set -o pipefail
@@ -184,22 +187,22 @@ jobs:
           fi
 
       - name: Publish the diagnostics of the release build (1 of 4)
-        if: failure()
+        if: failure() && steps.release.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 1 --parts 4
 
       - name: Publish the diagnostics of the release build (2 of 4)
-        if: failure()
+        if: failure() && steps.release.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 2 --parts 4
 
       - name: Publish the diagnostics of the release build (3 of 4)
-        if: failure()
+        if: failure() && steps.release.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 3 --parts 4
 
       - name: Publish the diagnostics of the release build (4 of 4)
-        if: failure()
+        if: failure() && steps.release.outcome == 'failure'
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/release.log compiler --part 4 --parts 4
 

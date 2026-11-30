@@ -121,8 +121,20 @@ pub struct PeerConnection {
     stream: Option<TcpStream>,
     incoming: Vec<u8>,
     outgoing: VecDeque<Vec<u8>>,
+    /// The messages that the client wants to send and that it may not
+    /// send yet.
+    ///
+    /// A peer that did not read the handshake does not read the
+    /// messages either: the messages wait here until the handshake is
+    /// done.
+    pending: VecDeque<Vec<u8>>,
     messages: VecDeque<PeerMessage>,
     handshake: Vec<u8>,
+    /// Whether the handshake of the client was written already.
+    ///
+    /// The handshake is written once: a peer that reads it twice reads
+    /// the second one as a message and does not understand it.
+    handshake_written: bool,
     /// Whether the peer opened the connection.
     ///
     /// A peer that opened the connection sends the handshake first: the
@@ -154,6 +166,11 @@ pub struct PeerConnection {
     /// The handshake is sent once for every peer: a peer that receives
     /// it twice does not answer twice.
     extended_sent: bool,
+    /// Whether the client already told the peer which pieces it has.
+    ///
+    /// The bitfield is sent once for every peer: a peer that knows the
+    /// pieces of the client asks for the ones that it misses.
+    bitfield_sent: bool,
     /// The attempt to open the socket.
     connector: Option<ConnectResult>,
     /// The number of the polls that the connection may take before it is
@@ -218,14 +235,17 @@ impl PeerConnection {
             stream: None,
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
+            pending: VecDeque::new(),
             messages: VecDeque::new(),
             handshake,
+            handshake_written: false,
             accepted: false,
             local_peer_id: peer_id,
             expected_hash: Some(info_hash),
             remote_info_hash: None,
             remote_extensions: false,
             extended_sent: false,
+            bitfield_sent: false,
             polls: 0,
             connector: Some(receiver),
         })
@@ -252,14 +272,17 @@ impl PeerConnection {
             stream: Some(stream),
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
+            pending: VecDeque::new(),
             messages: VecDeque::new(),
             handshake: Vec::new(),
+            handshake_written: false,
             accepted: true,
             local_peer_id: peer_id,
             expected_hash: None,
             remote_info_hash: None,
             remote_extensions: false,
             extended_sent: false,
+            bitfield_sent: false,
             polls: 0,
             connector: None,
         })
@@ -288,6 +311,17 @@ impl PeerConnection {
         self.remote_extensions && !self.extended_sent
     }
 
+    /// Whether the client still has to tell the peer which pieces it
+    /// has.
+    ///
+    /// The bitfield is only sent once for every peer: a peer that
+    /// knows the pieces of the client asks for the ones that it
+    /// misses, and the pieces that the client gets later are asked
+    /// for by the request of the peer.
+    pub fn needs_bitfield(&self) -> bool {
+        !self.bitfield_sent
+    }
+
     /// The messages that the peer sent and that were not taken yet.
     pub fn take_messages(&mut self) -> Vec<PeerMessage> {
         self.messages.drain(..).collect()
@@ -302,7 +336,20 @@ impl PeerConnection {
                 self.extended_sent = true;
             }
         }
-        self.outgoing.push_back(message.encode());
+        if let PeerMessage::Bitfield { .. } = message {
+            // The bitfield is sent once: a peer that knows the pieces
+            // of the client asks for the ones that it misses.
+            self.bitfield_sent = true;
+        }
+        let bytes = message.encode();
+        if self.state == ConnectionState::Ready {
+            self.outgoing.push_back(bytes);
+        } else {
+            // The handshake is not done yet: the message waits until it
+            // is.  A peer that reads a message before the handshake
+            // reads it as a handshake and does not understand it.
+            self.pending.push_back(bytes);
+        }
         Ok(())
     }
 
@@ -432,10 +479,14 @@ impl PeerConnection {
                 // The socket is not there yet.
                 return Ok(false);
             }
-            if self.outgoing.is_empty() && !self.accepted {
+            if !self.handshake_written && !self.accepted {
                 // The handshake has not been written yet.  A peer that
                 // opened the connection sends the handshake first.
-                self.outgoing.push_back(self.handshake.clone());
+                // The handshake stands before every other message: a
+                // peer that reads another message first does not read
+                // the handshake at all.
+                self.outgoing.push_front(self.handshake.clone());
+                self.handshake_written = true;
             }
             self.flush()?;
             self.fill()?;
@@ -469,9 +520,15 @@ impl PeerConnection {
                     .with_extensions()
                     .with_dht()
                     .encode();
-                self.outgoing.push_back(answer);
+                self.outgoing.push_front(answer);
+                self.handshake_written = true;
             }
             self.state = ConnectionState::Ready;
+            // The messages that waited for the handshake go now: the
+            // handshake stands before them.
+            while let Some(bytes) = self.pending.pop_front() {
+                self.outgoing.push_back(bytes);
+            }
         }
         self.flush()?;
         self.fill()?;
@@ -813,6 +870,57 @@ mod tests {
         let answer = peer.join().unwrap();
         assert_eq!(answer.info_hash, [7u8; 20]);
         assert_eq!(answer.peer_id, [9u8; 20]);
+    }
+
+    #[test]
+    fn the_handshake_stands_before_the_messages_of_the_client() {
+        // A peer that opens the connection sends its handshake and waits
+        // for the one of the client.  The messages of the client wait
+        // for it: a peer that reads a message before the handshake
+        // reads it as a handshake and does not understand it.
+        let listener = PeerListener::bind(0).unwrap();
+        let port = listener.port();
+        let peer = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .write_all(&peer::Handshake::new([7u8; 20], [3u8; 20]).encode())
+                .unwrap();
+            // The handshake of the client comes first.
+            let mut answer = [0u8; peer::HANDSHAKE_LEN];
+            socket.read_exact(&mut answer).unwrap();
+            peer::Handshake::decode(&answer).unwrap();
+            // The message of the client stands behind it.  A handshake
+            // that was written twice would be read here as a message.
+            let mut frame = [0u8; 6];
+            socket.read_exact(&mut frame).unwrap();
+            frame
+        });
+        let mut connection = None;
+        for _ in 0..100 {
+            if let Some((address, stream)) = listener.accept().unwrap() {
+                connection = Some(PeerConnection::accept(stream, address, [9u8; 20]).unwrap());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut connection = connection.expect("the peer was taken");
+        // The client tells the peer which pieces it has before the
+        // handshake is done: the message waits for it.
+        connection
+            .send(&peer::PeerMessage::Bitfield { bits: vec![0xff] })
+            .unwrap();
+        for _ in 0..100 {
+            if connection.poll().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let frame = peer.join().unwrap();
+        // The frame is the length of the message, its number and its
+        // bytes.
+        assert_eq!(&frame[..4], &[0, 0, 0, 2]);
+        assert_eq!(frame[4], 5);
+        assert_eq!(frame[5], 0xff);
     }
 
     #[test]
