@@ -424,6 +424,16 @@ impl Session {
                     if collector.is_complete() {
                         let bytes = collector.assemble().unwrap_or_default();
                         let metainfo = crate::bt::metainfo::parse_info(&bytes)?;
+                        // The plan that a peer sends must be the plan of
+                        // the content that was asked for: the identifier
+                        // of the content is the commitment of the plan,
+                        // and a peer that sends another plan is refused.
+                        if metainfo.info_hash != info_hash {
+                            torrent.error = Some(
+                                "the peer sent the plan of another content".into(),
+                            );
+                            continue;
+                        }
                         // The plan of the torrent is put aside for the
                         // moment: the store is opened with it, and the
                         // store borrows the session.

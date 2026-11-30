@@ -37,6 +37,14 @@ pub const MAX_NAME_LEN: usize = 255;
 /// The state of the pieces of a torrent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PieceState {
+    /// The identifier of the content that the state belongs to.
+    ///
+    /// The state of the pieces says which pieces are on the disk.  Two
+    /// contents can have the same length and the same length of a piece,
+    /// so the length alone does not say which content the pieces belong
+    /// to.  The identifier of the content is the commitment: a state that
+    /// names another content is not the state of this one.
+    pub info_hash: Option<String>,
     /// The numbers of the pieces that are stored and verified.
     pub completed: BTreeSet<u64>,
     /// The number of the bytes that the content has.
@@ -48,14 +56,36 @@ pub struct PieceState {
 impl PieceState {
     /// Read the state from its text form.
     ///
-    /// The state is written as one line: the length of the content, the
-    /// length of a piece and the numbers of the pieces that are there.
+    /// The state is written as one line: the identifier of the content,
+    /// the length of the content, the length of a piece and the numbers of
+    /// the pieces that are there.
+    ///
+    /// A state that was written without the identifier of the content is
+    /// still read: it is a state of an older version of the client and it
+    /// cannot be tied to a content, so the caller has to decide what to do
+    /// with it.
     pub fn parse(text: &str) -> Result<PieceState> {
         let mut parts = text.split_whitespace();
-        let total_length = parts
+        let mut info_hash = None;
+        let first = parts
             .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| Error::Protocol("the state of the pieces has no length".into()))?;
+            .ok_or_else(|| Error::Protocol("the state of the pieces is empty".into()))?;
+        // The identifier of the content is forty characters of
+        // hexadecimal.  A first word that is not of that shape is the
+        // length of the content, and the state is an old one.
+        if first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+            info_hash = Some(first.to_string());
+        }
+        let total_length = if info_hash.is_some() {
+            parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| Error::Protocol("the state of the pieces has no length".into()))?
+        } else {
+            first.parse::<u64>().map_err(|_| {
+                Error::Protocol("the state of the pieces has no length".into())
+            })?
+        };
         let piece_length = parts
             .next()
             .and_then(|value| value.parse::<u32>().ok())
@@ -68,6 +98,7 @@ impl PieceState {
             completed.insert(index);
         }
         Ok(PieceState {
+            info_hash,
             completed,
             total_length,
             piece_length,
@@ -76,7 +107,11 @@ impl PieceState {
 
     /// The text form of the state.
     pub fn to_text(&self) -> String {
-        let mut out = String::with_capacity(32 + self.completed.len() * 8);
+        let mut out = String::with_capacity(80 + self.completed.len() * 8);
+        if let Some(hash) = &self.info_hash {
+            out.push_str(hash);
+            out.push(' ');
+        }
         out.push_str(&self.total_length.to_string());
         out.push(' ');
         out.push_str(&self.piece_length.to_string());
@@ -104,6 +139,8 @@ pub struct PieceStore {
     piece_count: u64,
     /// The hash of every piece.
     piece_hashes: Vec<[u8; 20]>,
+    /// The identifier of the content.
+    info_hash: [u8; 20],
     /// The pieces that are stored and verified.
     completed: BTreeSet<u64>,
 }
@@ -133,23 +170,53 @@ impl PieceStore {
             total_length: metainfo.total_length,
             piece_count: metainfo.piece_count(),
             piece_hashes: metainfo.piece_hashes.clone(),
+            info_hash: metainfo.info_hash,
             completed: BTreeSet::new(),
         };
         store.check_names()?;
         let metainfo_path = store.root.join(METAINFO_FILE);
-        if !metainfo_path.exists() {
-            std::fs::write(&metainfo_path, torrent_file(info_bytes))?;
+        // The bytes of the plan are only known when the torrent was added
+        // with its document or when a peer has sent them.  A client that
+        // has no bytes yet writes nothing: the plan that it does not know
+        // must not be committed to the disk.
+        if !info_bytes.is_empty() {
+            let wanted = torrent_file(info_bytes);
+            if metainfo_path.exists() {
+                // The directory of a torrent holds the bytes of the plan
+                // of one content only.  A directory that holds the plan
+                // of another content is not the directory of this
+                // torrent: the pieces that are in it belong to that other
+                // content.
+                let stored = std::fs::read(&metainfo_path)?;
+                if stored != wanted {
+                    return Err(Error::Protocol(
+                        "the directory of the content holds another torrent".into(),
+                    ));
+                }
+            } else {
+                std::fs::write(&metainfo_path, wanted)?;
+            }
         }
         let state_path = store.root.join(STATE_FILE);
         if state_path.exists() {
             let text = std::fs::read_to_string(&state_path)?;
             let state = PieceState::parse(&text)?;
-            if state.total_length != store.total_length || state.piece_length != store.piece_length {
-                return Err(Error::Protocol(
-                    "the state of the pieces describes another torrent".into(),
-                ));
+            // The state is used only when it names this content.  A state
+            // that names another content, or a state of an older version
+            // that names no content at all, is not used: the pieces of
+            // another content are not the pieces of this one, and the
+            // content is fetched again.
+            let ours = state
+                .info_hash
+                .as_deref()
+                .map(|hash| hash == hex::encode(&metainfo.info_hash[..]))
+                .unwrap_or(false);
+            if ours
+                && state.total_length == store.total_length
+                && state.piece_length == store.piece_length
+            {
+                store.completed = state.completed;
             }
-            store.completed = state.completed;
         }
         Ok(store)
     }
@@ -254,6 +321,7 @@ impl PieceStore {
     /// Write the state of the pieces.
     pub fn write_state(&self) -> Result<()> {
         let state = PieceState {
+            info_hash: Some(hex::encode(&self.info_hash[..])),
             completed: self.completed.clone(),
             total_length: self.total_length,
             piece_length: self.piece_length,
@@ -440,6 +508,82 @@ mod tests {
         // A state that is broken is refused.
         assert!(PieceState::parse("160").is_err());
         assert!(PieceState::parse("x 64").is_err());
+    }
+
+    #[test]
+    fn the_state_of_the_pieces_names_the_content() {
+        // Two contents can have the same length and the same length of a
+        // piece: the state has to say which content the pieces belong to.
+        let mut state = PieceState::default();
+        state.info_hash = Some("0123456789abcdef0123456789abcdef01234567".into());
+        state.total_length = 160;
+        state.piece_length = 64;
+        state.completed.insert(1);
+        let text = state.to_text();
+        let parsed = PieceState::parse(&text).unwrap();
+        assert_eq!(parsed, state);
+        assert_eq!(
+            parsed.info_hash.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        // A state of an older client has no identifier: it is read, but
+        // the caller sees that it names no content.
+        let old = PieceState::parse("160 64 1").unwrap();
+        assert_eq!(None, old.info_hash);
+        assert_eq!(160, old.total_length);
+        assert_eq!(1, old.completed.len());
+    }
+
+    #[test]
+    fn a_state_of_another_content_is_not_used() {
+        let directory = std::env::temp_dir().join("blackbox-store-foreign");
+        let _ = std::fs::remove_dir_all(&directory);
+        let metainfo = sample();
+        // The state of another content is written into the directory.
+        let mut foreign = PieceState::default();
+        foreign.info_hash = Some("ffffffffffffffffffffffffffffffffffffffff".into());
+        foreign.total_length = metainfo.total_length;
+        foreign.piece_length = metainfo.piece_length;
+        foreign.completed.insert(0);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(STATE_FILE), foreign.to_text()).unwrap();
+
+        let store = PieceStore::open(&directory, &metainfo, &sample_info()).unwrap();
+        // The pieces of another content are not the pieces of this one.
+        assert_eq!(0, store.completed_count());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_state_of_the_content_is_used() {
+        let directory = std::env::temp_dir().join("blackbox-store-own");
+        let _ = std::fs::remove_dir_all(&directory);
+        let metainfo = sample();
+        let mut own = PieceState::default();
+        own.info_hash = Some(hex::encode(&metainfo.info_hash[..]));
+        own.total_length = metainfo.total_length;
+        own.piece_length = metainfo.piece_length;
+        own.completed.insert(0);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(STATE_FILE), own.to_text()).unwrap();
+
+        let store = PieceStore::open(&directory, &metainfo, &sample_info()).unwrap();
+        assert_eq!(1, store.completed_count());
+        assert!(store.has(0));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_directory_of_another_content_is_refused() {
+        let directory = std::env::temp_dir().join("blackbox-store-plan");
+        let _ = std::fs::remove_dir_all(&directory);
+        let metainfo = sample();
+        // The directory holds the plan of another content.
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(METAINFO_FILE), b"d8:announce3:abc").unwrap();
+        let opened = PieceStore::open(&directory, &metainfo, &sample_info());
+        assert!(opened.is_err());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

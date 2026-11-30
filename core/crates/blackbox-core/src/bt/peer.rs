@@ -98,10 +98,16 @@ impl Handshake {
     /// Read a handshake.
     ///
     /// The handshake must be exactly [`HANDSHAKE_LEN`] bytes long: a peer
-    /// that says something else is not a peer of this protocol.
+    /// that says something else is not a peer of this protocol.  A peer
+    /// that sends more bytes in the same piece of the network is not
+    /// refused here: the reader of the connection takes the handshake out
+    /// of the buffer and reads the rest as messages.
     pub fn decode(data: &[u8]) -> Result<Handshake> {
         if data.len() < HANDSHAKE_LEN {
             return Err(Error::Protocol("the handshake is too short".into()));
+        }
+        if data.len() > HANDSHAKE_LEN {
+            return Err(Error::Protocol("the handshake is too long".into()));
         }
         if data[0] as usize != PROTOCOL.len() {
             return Err(Error::Protocol(
@@ -434,13 +440,20 @@ impl Bitfield {
 /// never announces an interest that it does not mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerState {
-    /// Whether the other peer lets the client download.
+    /// Whether the client chokes the other peer.
+    ///
+    /// The client chokes a peer until it has something that the peer
+    /// wants; the peer that is choked may not send anything.
     pub choking: bool,
-    /// Whether the other peer wants to download from the client.
+    /// Whether the other peer is interested in the client.
     pub peer_interested: bool,
-    /// Whether the client lets the other peer download.
+    /// Whether the other peer chokes the client.
+    ///
+    /// The client may not ask for a block while the peer chokes it: a
+    /// request in that state is ignored by the peer and the client waits
+    /// for the `unchoke`.
     pub peer_choking: bool,
-    /// Whether the client wants to download from the other peer.
+    /// Whether the client is interested in the other peer.
     pub interested: bool,
 }
 
@@ -470,6 +483,31 @@ impl PeerState {
             PeerMessage::NotInterested => self.peer_interested = false,
             _ => {}
         }
+    }
+
+    /// Apply a message that the client sends to the other peer.
+    ///
+    /// The state of the client changes only with the messages that the
+    /// client sends itself: the client that sends `unchoke` lets the
+    /// peer download from it, and the client that sends `interested`
+    /// wants to download from the peer.
+    pub fn apply_sent(&mut self, message: &PeerMessage) {
+        match message {
+            PeerMessage::Choke => self.choking = true,
+            PeerMessage::Unchoke => self.choking = false,
+            PeerMessage::Interested => self.interested = true,
+            PeerMessage::NotInterested => self.interested = false,
+            _ => {}
+        }
+    }
+
+    /// Whether the client may ask the peer for a block.
+    ///
+    /// The client asks only a peer that does not choke it and that it is
+    /// interested in: a request to a peer that chokes the client is
+    /// ignored by the peer and the block never arrives.
+    pub fn may_request(&self) -> bool {
+        !self.peer_choking && self.interested
     }
 }
 
@@ -573,6 +611,68 @@ mod tests {
         assert!(Handshake::decode(&bytes).is_err());
         // A handshake that is too short is refused as well.
         assert!(Handshake::decode(&bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn a_handshake_that_is_too_long_is_refused() {
+        // The bytes that follow a handshake belong to another message:
+        // a handshake that is longer than the protocol is not a handshake.
+        let mut too_long = Handshake::new([1u8; 20], [2u8; 20]).encode();
+        too_long.push(0);
+        assert!(Handshake::decode(&too_long).is_err());
+    }
+
+    #[test]
+    fn a_new_peer_is_choked_on_both_sides() {
+        // Nobody may send anything before the other one has announced
+        // that it may: a new connection is choked in both directions.
+        let state = PeerState::default();
+        assert!(state.choking);
+        assert!(state.peer_choking);
+        assert!(!state.interested);
+        assert!(!state.peer_interested);
+        // A client that is choked by the peer may not ask for anything.
+        assert!(!state.may_request());
+    }
+
+    #[test]
+    fn the_messages_of_the_peer_change_the_state_of_the_client() {
+        let mut state = PeerState::default();
+        // The peer unchokes the client: the client may ask now.
+        state.apply(&PeerMessage::Unchoke);
+        assert!(!state.peer_choking);
+        // The client is not interested yet: it may not ask.
+        assert!(!state.may_request());
+        // The client says that it wants to download: the request is
+        // allowed now.
+        state.apply_sent(&PeerMessage::Interested);
+        assert!(state.interested);
+        assert!(state.may_request());
+        // The peer chokes the client again: the request is not allowed
+        // any more, even though the client is still interested.
+        state.apply(&PeerMessage::Choke);
+        assert!(state.peer_choking);
+        assert!(state.interested);
+        assert!(!state.may_request());
+        // The peer says that it is not interested in the client: the
+        // client may stop the pieces that it shares.
+        state.apply(&PeerMessage::NotInterested);
+        assert!(!state.peer_interested);
+        state.apply(&PeerMessage::Interested);
+        assert!(state.peer_interested);
+    }
+
+    #[test]
+    fn a_bitfield_does_not_unchoke_a_peer() {
+        // Only the messages that the protocol defines for the state
+        // change it: a piece that arrives does not unchoke a peer.
+        let mut state = PeerState::default();
+        state.apply(&PeerMessage::Unchoke);
+        state.apply(&PeerMessage::Bitfield(vec![0xff]));
+        assert!(!state.peer_choking);
+        state.apply(&PeerMessage::Choke);
+        state.apply(&PeerMessage::Have(0));
+        assert!(state.peer_choking);
     }
 
     #[test]

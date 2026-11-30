@@ -181,7 +181,15 @@ pub fn parse_info(info_bytes: &[u8]) -> Result<Metainfo> {
     if files.len() == 1 && files[0].path.is_empty() {
         files[0].path = vec![name.clone()];
     }
-    let total_length: u64 = files.iter().map(|file| file.length).sum();
+    // The sum of the lengths is checked: a torrent whose files are long
+    // enough to overflow the counter would announce a content that is
+    // shorter than the files that it names.
+    let mut total_length: u64 = 0;
+    for file in &files {
+        total_length = total_length.checked_add(file.length).ok_or_else(|| {
+            Error::Protocol("the lengths of the files of the torrent do not fit in a number".into())
+        })?;
+    }
     // The number of the pieces has to match the length of the content: a
     // torrent whose pieces do not cover the content would leave the client
     // with a hole that nobody can fill.
