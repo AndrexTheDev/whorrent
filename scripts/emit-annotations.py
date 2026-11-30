@@ -33,6 +33,13 @@ CARGO = 90
 KOTLIN = 100
 KOTLIN_WARNING = 60
 GRADLE = 80
+# A failure of a test says which test failed: it is worth more than a
+# warning of the compiler, which is often a warning that was there
+# before.
+FAILURE = 70
+# A warning of the compiler is worth less than a failure: a build that
+# fails because of a warning still says what the warning was.
+CARGO_WARNING = 20
 SUMMARY = 10
 
 cargo_pattern = re.compile(r"(error|warning)(\[E[0-9]+\])?:", re.IGNORECASE)
@@ -101,12 +108,17 @@ for index, line in enumerate(lines):
         diagnostics.append((weight, index, stripped))
         continue
 
-    if cargo_pattern.search(line) and "could not compile" not in line:
-        diagnostics.append((CARGO, index, stripped))
+    cargo = cargo_pattern.search(line)
+    if cargo and "could not compile" not in line:
+        # A warning and an error are not worth the same: the reader
+        # wants to see the failure of the build first.
+        kind = cargo.group(1).lower()
+        weight = CARGO if kind == "error" else CARGO_WARNING
+        diagnostics.append((weight, index, stripped))
         continue
 
     if failed_pattern.search(line):
-        diagnostics.append((SUMMARY, index, stripped))
+        diagnostics.append((FAILURE, index, stripped))
         continue
 
     if in_gradle and stripped:
@@ -125,7 +137,7 @@ for index, line in enumerate(lines):
 blocks = []
 for weight, index, head in diagnostics:
     block = [head]
-    if weight in (CARGO, KOTLIN):
+    if weight in (CARGO, CARGO_WARNING, KOTLIN):
         block.extend(block_at(index))
     blocks.append((weight, index, " | ".join(block)))
 

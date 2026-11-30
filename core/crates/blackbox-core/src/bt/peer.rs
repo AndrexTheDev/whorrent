@@ -147,31 +147,54 @@ pub enum PeerMessage {
     /// The peer is not interested in the pieces of the other one.
     NotInterested,
     /// The peer has the piece with the given index.
-    Have { index: u32 },
+    Have {
+        /// The number of the piece.
+        index: u32,
+    },
     /// The pieces that the peer has.
-    Bitfield { bits: Vec<u8> },
+    Bitfield {
+        /// The bits of the pieces, one bit per piece.
+        bits: Vec<u8>,
+    },
     /// The peer asks for a block.
     Request {
+        /// The number of the piece.
         index: u32,
+        /// The offset of the block in the piece.
         begin: u32,
+        /// The length of the block.
         length: u32,
     },
     /// The peer answers with a block.
     Piece {
+        /// The number of the piece.
         index: u32,
+        /// The offset of the block in the piece.
         begin: u32,
+        /// The bytes of the block.
         block: Vec<u8>,
     },
     /// The peer takes back a request.
     Cancel {
+        /// The number of the piece.
         index: u32,
+        /// The offset of the block in the piece.
         begin: u32,
+        /// The length of the block.
         length: u32,
     },
     /// The peer announces the port it listens on (BEP 5).
-    Port { port: u16 },
+    Port {
+        /// The port on which the peer waits.
+        port: u16,
+    },
     /// A message of the extension protocol (BEP 10).
-    Extended { id: u8, payload: Vec<u8> },
+    Extended {
+        /// The number of the extension.
+        id: u8,
+        /// The body of the message.
+        payload: Vec<u8>,
+    },
     /// A message that this client does not know.
     ///
     /// A peer may send a message that this client does not know: the

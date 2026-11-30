@@ -126,7 +126,7 @@ impl StandardSession {
     /// The identifier of the client is drawn from the entropy of the
     /// system: a fixed identifier would tell every tracker that it
     /// talks to the same client.
-    pub fn start(&self, port: u16) -> Result<u16> {
+    pub fn start(&self, port: u16, seed: bool) -> Result<u16> {
         let mut slot = guard::lock(&self.session);
         if let Some(session) = slot.as_ref() {
             return Ok(session.port());
@@ -143,6 +143,7 @@ impl StandardSession {
             peer_id,
             port,
             data_dir: self.data_dir.clone(),
+            seed,
             ..SessionConfig::default()
         };
         let session = Session::new(config);
@@ -323,7 +324,7 @@ mod tests {
             .is_err());
         // The port zero lets the system choose one: the session tells
         // the port that it waits on.
-        let port = session.start(0).unwrap();
+        let port = session.start(0, true).unwrap();
         assert!(port > 0);
         assert_eq!(Some(port), session.port());
         assert!(session.is_started());
@@ -333,7 +334,7 @@ mod tests {
         assert_eq!(hex, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(session.list().len(), 1);
         // The session can be started twice without harm.
-        assert_eq!(port, session.start(0).unwrap());
+        assert_eq!(port, session.start(0, true).unwrap());
         session.pause(&hex).unwrap();
         session.resume(&hex).unwrap();
         session.remove(&hex).unwrap();

@@ -334,7 +334,25 @@ impl Swarm {
                 out.push(PeerMessage::Interested);
             }
         }
+        // The client lets the peer download from it when the peer is
+        // interested and the client has something to share.  A client
+        // that chokes every peer that asks for a piece is a client that
+        // the swarm loses.
+        if self.has_pieces_to_share() {
+            let peer = self.peers.get(address).expect("the peer is there");
+            if peer.peer_interested && peer.choking {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.choking = false;
+                }
+                out.push(PeerMessage::Unchoke);
+            }
+        }
         Ok(out)
+    }
+
+    /// Whether the client has pieces that it can share.
+    fn has_pieces_to_share(&self) -> bool {
+        !self.completed.is_empty()
     }
 
     /// Whether the client has to be interested in the peer.
@@ -349,6 +367,24 @@ impl Swarm {
         (0..self.piece_count()).any(|index| {
             peer.available.has(index) && !self.completed.contains(&index)
         })
+    }
+
+    /// The requests of the peers that the client has to answer.
+    ///
+    /// A client that never shares its pieces is a client that the swarm
+    /// loses: the requests are taken out of the queue and are answered
+    /// by the client, which reads the piece out of its store.
+    pub fn take_requests(&mut self) -> Vec<(String, u32, u32, u32)> {
+        let mut out = Vec::new();
+        for (address, peer) in self.peers.iter_mut() {
+            for (index, begin, length) in peer.requests.drain(..) {
+                out.push((address.clone(), index, begin, length));
+                if out.len() >= MAX_OUTSTANDING {
+                    return out;
+                }
+            }
+        }
+        out
     }
 
     /// The blocks that the client has to ask for.

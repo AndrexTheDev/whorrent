@@ -118,6 +118,11 @@ pub struct SessionConfig {
     /// The number of the ticks between two questions of the distributed
     /// hash table.
     pub table_interval: u32,
+    /// Whether the client shares the pieces that it has.
+    ///
+    /// A client that only downloads and never seeds is a client that
+    /// the swarm loses when it stops.
+    pub seed: bool,
 }
 
 impl Default for SessionConfig {
@@ -129,6 +134,7 @@ impl Default for SessionConfig {
             announce_interval: 1800,
             connect_interval: 5,
             table_interval: 60,
+            seed: true,
         }
     }
 }
@@ -613,6 +619,37 @@ impl Session {
                 }
             }
             torrent.store = Some(store);
+        }
+        // The client answers the requests of the peers: a client that
+        // never shares its pieces is a client that the swarm loses.
+        if config.seed {
+            let wanted = match torrent.swarm.as_mut() {
+                Some(swarm) => swarm.take_requests(),
+                None => Vec::new(),
+            };
+            for (address, index, begin, length) in wanted {
+                let block = match torrent.store.as_ref() {
+                    Some(store) => match store.read_piece(index as u64) {
+                        Ok(data) => {
+                            let end = begin as usize + length as usize;
+                            if end > data.len() {
+                                continue;
+                            }
+                            data[begin as usize..end].to_vec()
+                        }
+                        Err(_) => continue,
+                    },
+                    None => continue,
+                };
+                requests.push((
+                    address,
+                    PeerMessage::Piece {
+                        index,
+                        begin,
+                        block,
+                    },
+                ));
+            }
         }
         // The client asks the peers for the blocks that it misses.
         if let Some(swarm) = torrent.swarm.as_mut() {

@@ -539,7 +539,7 @@ impl DhtClient {
         // A node that answered a question about the nodes that are
         // close to a content knows the peers of that content: the client
         // asks it for them.
-        if pending.wants_peers {
+        if pending.wants_peers && pending.kind == QueryKind::FindNode {
             let query = self.query(QueryKind::GetPeers, pending.info_hash, None);
             let _ = self.send(&query, from, false);
         }

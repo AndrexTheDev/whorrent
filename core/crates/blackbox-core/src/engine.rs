@@ -996,7 +996,7 @@ impl Engine {
         &self,
         config: crate::engine_standard::StandardConfig,
     ) -> Result<crate::engine_standard::StandardSessionInfo> {
-        let port = self.standard.start(config.port)?;
+        let port = self.standard.start(config.port, config.seed)?;
         Ok(crate::engine_standard::StandardSessionInfo {
             running: true,
             peer_id: hex::encode(
