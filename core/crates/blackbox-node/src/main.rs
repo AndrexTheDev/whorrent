@@ -198,7 +198,13 @@ fn demo(args: &[String]) -> Result<(), String> {
             .unwrap_or(0)
     );
 
-    println!("\n-- blind search (the index never learns the keyword) --");
+    // The keyword stays hidden from the operator of a shard, and the
+    // address of the client does not: the operator of a shard sees the
+    // address of the client, the size of the query and the time of it.
+    println!(
+        "\n-- blind search (the shards never learn the keyword, they do see the \
+         address of the client) --"
+    );
     for query in ["ubuntu", "debian", "blackbox"] {
         match engine.search(query) {
             Ok(hits) => {
