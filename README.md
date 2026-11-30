@@ -73,7 +73,10 @@ are not closed behind a warning, they are not built.
 A magnet link of the public network is still accepted.  The link is mapped
 onto an identifier of the overlay and it is resolved **inside** the
 overlay, with the blind queries of the discovery plane; the operator of a
-public tracker never learns that the link was looked for.
+public tracker never learns that the link was looked for.  The overlay has
+to know the content: a link that it does not know is refused with a reason,
+and the [roadmap](#roadmap) says what has to be built for that to stop
+being the case.
 
 Two regressions keep it that way, and both of them run in the pipeline.
 `cargo test --workspace` reads the sources of the Rust workspace and fails

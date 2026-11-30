@@ -101,6 +101,7 @@ TEXT_FILES = [
     "web/main.js",
     "android/app/src/main/res/values/strings.xml",
     "android/app/src/main/java/org/blackbox/app/ui/screens/SettingsScreen.kt",
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt",
     "core/crates/blackbox-core/src/lib.rs",
 ]
 
@@ -124,6 +125,9 @@ REQUIRED_IN_TEXTS = {
     "web/index.html": ["public network of BitTorrent", "never contacted"],
     "web/main.js": ["public network of BitTorrent", "never contacted"],
     "android/app/src/main/java/org/blackbox/app/ui/screens/SettingsScreen.kt": [
+        "never contacted",
+    ],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt": [
         "never contacted",
     ],
     "core/crates/blackbox-core/src/lib.rs": ["public protocol of BitTorrent"],
