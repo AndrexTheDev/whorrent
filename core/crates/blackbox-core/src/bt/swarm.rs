@@ -735,6 +735,39 @@ mod tests {
     }
 
     #[test]
+    fn the_client_answers_the_requests_of_the_peers() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        // The client has a piece that it can share.
+        swarm.completed.insert(0);
+        // The peer says that it wants to download: the client lets it.
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Interested)
+            .unwrap();
+        assert!(out.contains(&PeerMessage::Unchoke));
+        // The peer asks for a block of the piece.
+        swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Request {
+                    index: 0,
+                    begin: 0,
+                    length: 1024,
+                },
+            )
+            .unwrap();
+        let requests = swarm.take_requests();
+        assert_eq!(1, requests.len());
+        assert_eq!("127.0.0.1:6881", requests[0].0);
+        assert_eq!(0, requests[0].1);
+        assert_eq!(0, requests[0].2);
+        assert_eq!(1024, requests[0].3);
+        // The request is answered once: a peer that asks again asks
+        // again.
+        assert!(swarm.take_requests().is_empty());
+    }
+
+    #[test]
     fn a_block_that_arrives_twice_is_kept_once() {
         let mut swarm = Swarm::new(sample());
         swarm.add_peer("127.0.0.1:6881", None);

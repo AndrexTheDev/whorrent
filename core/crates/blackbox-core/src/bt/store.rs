@@ -484,8 +484,10 @@ mod tests {
         info.extend_from_slice(b"e");
         info.extend_from_slice(b"4:name6:sample");
         info.extend_from_slice(b"12:piece lengthi64e");
-        info.extend_from_slice(b"6:pieces40:");
-        info.extend_from_slice(&[0u8; 40]);
+        // The content of 160 bytes is cut into three pieces of 64 bytes:
+        // the plan has to name the hash of every one of them.
+        info.extend_from_slice(b"6:pieces120:");
+        info.extend_from_slice(&[0u8; 120]);
         info.push(b'e');
         info
     }
@@ -610,10 +612,10 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(4)
-            .position(|window| window == b"40:")
+            .windows(5)
+            .position(|window| window == b"120:")
             .unwrap()
-            + 3;
+            + 4;
         info[position..position + 20].copy_from_slice(&hash);
         let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
         let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
@@ -642,25 +644,28 @@ mod tests {
     }
 
     #[test]
-    fn a_state_of_another_torrent_is_refused() {
+    fn a_state_of_another_torrent_is_not_used() {
         let directory = std::env::temp_dir().join("blackbox-store-state");
         let _ = std::fs::remove_dir_all(&directory);
-        {
-            let info = sample_info();
-            let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
-            let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
-            store.write_state().unwrap();
-        }
-        // A torrent of another length has another state.
-        let mut other = sample_info();
-        let position = other
-            .windows(9)
-            .position(|window| window == b"6:lengthi")
-            .unwrap()
-            + 9;
-        other[position] = b'2';
-        let metainfo = crate::bt::metainfo::parse_info(&other).unwrap();
-        assert!(PieceStore::open(&directory, &metainfo, &other).is_err());
+        let info = sample_info();
+        let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
+        let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        store.mark_completed(0).unwrap();
+        assert_eq!(1, store.completed_count());
+        // The state of another content is not the state of this
+        // directory: the pieces of another content are not the pieces of
+        // this one.
+        let mut text = std::fs::read_to_string(directory.join(STATE_FILE)).unwrap();
+        text.replace_range(0..40, "ffffffffffffffffffffffffffffffffffffffff");
+        std::fs::write(directory.join(STATE_FILE), text).unwrap();
+        let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        assert_eq!(0, store.completed_count());
+        // The state of the content itself is used.
+        let mut own = std::fs::read_to_string(directory.join(STATE_FILE)).unwrap();
+        own.replace_range(0..40, &hex::encode(&metainfo.info_hash[..]));
+        std::fs::write(directory.join(STATE_FILE), own).unwrap();
+        let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        assert_eq!(1, store.completed_count());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -672,10 +677,10 @@ mod tests {
         let data: Vec<u8> = (0..64u8).collect();
         let hash = sha1::digest(&data);
         let position = info
-            .windows(4)
-            .position(|window| window == b"40:")
+            .windows(5)
+            .position(|window| window == b"120:")
             .unwrap()
-            + 3;
+            + 4;
         info[position..position + 20].copy_from_slice(&hash);
         let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
         let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();

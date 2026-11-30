@@ -1,5 +1,7 @@
 package org.blackbox.app.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,6 +52,21 @@ fun StandardScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     val commandError by viewModel.standardFailure.collectAsStateWithLifecycle()
 
     var magnet by remember { mutableStateOf("") }
+    val context = LocalContext.current
+
+    // The document of a torrent is opened with the picker of the system:
+    // the client does not ask for a permission that it does not need.
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val bytes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()
+        if (bytes != null && bytes.isNotEmpty()) {
+            viewModel.addStandardFile(bytes)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -122,6 +140,10 @@ fun StandardScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                     },
                     enabled = session != null && magnet.isNotBlank()
                 ) { Text("Add magnet") }
+                OutlinedButton(
+                    onClick = { picker.launch("application/x-bittorrent") },
+                    enabled = session != null
+                ) { Text("Open a .torrent") }
             }
         }
 
