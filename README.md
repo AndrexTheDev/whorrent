@@ -82,9 +82,10 @@ being the case.
 
 Two regressions keep it that way, and both of them run in the pipeline.
 `cargo test --workspace` reads the sources of the Rust workspace and fails
-when a path to the public network reappears in them, and
-`python3 scripts/check-anonymity-claims.py` does the same for the whole
-product — the core, the JNI bridge, the client and the site — and then
+when a path to the public network reappears in them, and when a path that
+would hand out the catalogue of the overlay or the hash of a keyword comes
+back, and `python3 scripts/check-anonymity-claims.py` does the same for the
+whole product — the core, the JNI bridge, the client and the site — and then
 compares the texts with the code, so that no surface can promise
 something that the client does not do.
 
@@ -785,6 +786,8 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_directory_with_too_many_buckets_is_refused` | the number of buckets is the length of the blind keyword query: a shard that announces a huge number of buckets is refused before anything is allocated |
 | `discovery::tests::a_shard_that_announces_another_layout_of_the_directory_is_refused` | the shards have to cut the directory in the same way, or the combination of their answers is a mixture and the keyword of the client is not found in it |
 | `blackbox-node::tests::the_shard_does_not_hand_out_the_catalogue_of_the_overlay` | the operations of the first version of the protocol are gone: a client that asks a shard for the keyword directory or for the slot of a keyword hash gets nothing at all |
+| `anonymity::tests::the_discovery_plane_does_not_hand_out_the_catalogue` | the sources carry no path that would hand the catalogue of the overlay to anybody, and no lookup by the hash of a keyword |
+| `anonymity::tests::a_configuration_cannot_ask_for_a_single_operator` | the configuration has no mode for a single operator: a caller that asks for one is told that the mode does not exist |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind, and a second path is named instead of being ignored |
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port, and an argument that is not understood is named as well |
