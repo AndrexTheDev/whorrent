@@ -55,10 +55,12 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             // The blind query hides the keyword and nothing else: the
             // operator of a shard still sees the address of the client,
             // the size of the query and the time of it.  The catalogue of
-            // the overlay is never handed out to anybody.
+            // the overlay is never handed out, though a client that walks
+            // every bucket can rebuild it for itself.
             subtitle = "Metadata lookups are information theoretically blind against every " +
                 "single shard - the keyword stays hidden, the address of the client does not. " +
-                "The catalogue of the overlay is never handed out."
+                "The catalogue of the overlay is never handed out, though a client that walks " +
+                "every bucket can rebuild it for itself."
         ) {
             LabelValue("Mode", value?.discoveryMode ?: "-")
             LabelValue("Index shards", "${value?.indexShards ?: 0}")

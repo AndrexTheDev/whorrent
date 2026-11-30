@@ -164,6 +164,14 @@ bucket of a keyword is a public function of its hash, so the client does
 not have to know the directory to ask for it.  An operator that is asked
 for the directory gets nothing.
 
+A client that walks every bucket in turn can still rebuild the directory
+for itself.  The blind queries of that walk look like any other blind
+query, so the operator does not learn which keyword the client was
+interested in, but it does learn how many queries the client made.  The
+catalogue is protected against the operators of the *other* shards and
+against a casual reader, not against a client that is willing to pay for
+the whole directory.
+
 **What it needs.**  A single server PIR with client hints, so that one
 operator is enough and the operator cannot correlate the queries by the
 number of the shard that was chosen.
