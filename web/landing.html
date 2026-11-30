@@ -40,7 +40,8 @@
         <p class="hero__tagline">
             A private content client.  The metadata lookup and the transfer
             must not reveal who is talking to whom &mdash; not to the index,
-            not to the peers and not to the network operator.
+            not to the peers and not to the relays.  The operator of the
+            local network sees the address of the client.
         </p>
         <p class="hero__actions">
             <a class="button button-primary" href="#clients">Get the client</a>
@@ -70,7 +71,8 @@
                 <p>
                     The query is split into two independent PIR queries over
                     GF(2&#8312;&#8312;).  No shard ever sees the keyword, not
-                    even in combination with the other one.
+                    even in combination with the other one, and the
+                    catalogue of the overlay is never handed out.
                 </p>
             </article>
             <article class="card">
@@ -86,10 +88,9 @@
                 <h3>Plausible deniability storage</h3>
                 <p>
                     Every stored byte is XOR blinded with a shared mask pool.
-                    The store is indistinguishable from noise, and the
-                    forensic audit of the client looks for the readable
+                    The forensic audit of the client looks for the readable
                     names, the plaintext and the entropy that would give
-                    it away.
+                    it away, and it reports what it found.
                 </p>
             </article>
             <article class="card">
@@ -117,8 +118,8 @@
                 <p>
                     The content travels over a compiled private route, the
                     metadata is looked up with blind queries and the files
-                    are blinded on the disk.  The relays, the peers and the
-                    network operator do not learn who is talking to whom.
+                    are blinded on the disk.  The index, the relays and the
+                    peers do not learn who is talking to whom.
                 </p>
             </article>
             <article class="card">

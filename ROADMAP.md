@@ -5,7 +5,8 @@ not a wish list: it is the order of the promise of the project.
 
 The promise is this: *the metadata lookup and the data transfer must not
 reveal who is talking to whom — not to the index, not to the peers and not
-to the network operator.*
+to the relays.  The operator of the local network sees the address of the
+client and the first hop, and item 1.9 below is about that gap.*
 
 Two rules decide the order of every item below.
 
@@ -147,23 +148,29 @@ written, and the buffers that hold it are wiped when they are dropped.
 **How it is proved.**  A new scenario that reads the memory of the
 process after a transfer and looks for the cleartext of a known chunk.
 
-### 1.6 The discovery plane is not a single server PIR
+### 1.6 The discovery plane needs two operators
 
 The keyword index is split over **two** independent shards.  The two
-operators must not collude, and the single operator fallback hashes the
-keyword, which protects the keyword but not the query pattern.  A
-configuration that asks for fewer than two shards is refused with a
-reason, and a single server lattice PIR with client hints is **not**
-implemented: the code returns `unsupported` instead of pretending
-otherwise.
+operators must not collude: the blind query is only information
+theoretically blind against an operator that does not know the answer of
+the other one.  A configuration that asks for fewer than two shards is
+refused with a reason, and a single server lattice PIR with client hints is
+**not** implemented: the configuration has no mode for it, so a caller
+cannot ask for one.
+
+The keyword directory itself is never handed out.  The client finds its
+keyword with a blind query over the buckets of the directory, and the
+bucket of a keyword is a public function of its hash, so the client does
+not have to know the directory to ask for it.  An operator that is asked
+for the directory gets nothing.
 
 **What it needs.**  A single server PIR with client hints, so that one
 operator is enough and the operator cannot correlate the queries by the
 number of the shard that was chosen.
 
 **How it is proved.**  The algebra of the new scheme is proved over
-`GF(2^8)` like the split scheme, and the single operator fallback is
-removed when it is in place.
+`GF(2^8)` like the split scheme, and the configuration keeps refusing a
+single shard until the new scheme is in place.
 
 ### 1.7 Nobody outside the project has read the protocol
 

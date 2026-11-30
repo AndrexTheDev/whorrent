@@ -91,6 +91,28 @@ FORBIDDEN_ELSEWHERE = [
     ),
 ]
 
+# The needles of the discovery plane.  The split PIR is only private while
+# the catalogue of the overlay stays with its operator and while no
+# operator ever learns the hash of the keyword that a client searches
+# for.  A path that hands the catalogue out, or a lookup by the hash of a
+# keyword, undoes both.
+FORBIDDEN_IN_DISCOVERY = [
+    (
+        r"\bslot_by_keyword_hash\b",
+        "a lookup by the hash of a keyword hands the hash of the keyword "
+        "to one operator",
+    ),
+    (
+        r"\bkeyword_directory\b",
+        "the keyword directory of the overlay is not handed out to anybody",
+    ),
+    (
+        r"\bHashedSingle\b",
+        "a single operator mode would hand the hash of the keyword to one "
+        "operator",
+    ),
+]
+
 # The texts that the user reads.  A forbidden phrase in one of them is a
 # promise that the client does not keep.
 TEXT_FILES = [
@@ -200,6 +222,10 @@ def main():
         (re.compile(pattern), reason)
         for pattern, reason in FORBIDDEN_IN_SOURCES
     ]
+    discovery = [
+        (re.compile(pattern), reason)
+        for pattern, reason in FORBIDDEN_IN_DISCOVERY
+    ]
     elsewhere = [
         (re.compile(pattern), reason, allowed)
         for pattern, reason, allowed in FORBIDDEN_ELSEWHERE
@@ -220,6 +246,14 @@ def main():
                 failures.append(
                     f"{relative} carries {reason} ({match.group(0)}): the product "
                     "speaks one network, the private overlay"
+                )
+        for pattern, reason in discovery:
+            match = pattern.search(code)
+            if match:
+                failures.append(
+                    f"{relative} carries {reason} ({match.group(0)}): the catalogue "
+                    "of the overlay stays with its operator and the keyword stays "
+                    "with the client"
                 )
         for pattern, reason, allowed in elsewhere:
             if relative in allowed:
@@ -276,7 +310,8 @@ def main():
 
     print(
         f"the product speaks one network: {scanned} sources carry no path to the "
-        f"public network, {len(TEXT_FILES)} texts do not offer a mode that does not "
+        f"public network and do not hand out the catalogue of the overlay, "
+        f"{len(TEXT_FILES)} texts do not offer a mode that does not "
         f"exist, {len(REQUIRED_FACTS)} documents name the observers that the client "
         f"does not hide, and {len(PRODUCT_SURFACES)} surfaces carry the name of the "
         "product"

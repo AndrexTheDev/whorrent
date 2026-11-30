@@ -101,6 +101,27 @@ const FORBIDDEN: &[(&str, &str)] = &[
 /// has to know its shape.
 const MAGNET_ALLOWED: &[&str] = &["crates/blackbox-core/src/torrent.rs"];
 
+/// The needles of the discovery plane that would weaken it.
+///
+/// The split PIR is only private while the catalogue of the overlay stays
+/// with its operator and while no operator ever learns the hash of the
+/// keyword that a client searches for.  A path that hands the catalogue
+/// out, or a lookup by the hash of a keyword, undoes both.
+const FORBIDDEN_DISCOVERY: &[(&str, &str)] = &[
+    (
+        "slot_by_keyword_hash",
+        "a lookup by the hash of a keyword hands the hash of the keyword to one operator",
+    ),
+    (
+        "keyword_directory",
+        "the keyword directory of the overlay is not handed out to anybody",
+    ),
+    (
+        "HashedSingle",
+        "a single operator mode would hand the hash of the keyword to one operator",
+    ),
+];
+
 #[test]
 fn the_workspace_carries_no_path_to_the_public_network() {
     let sources = sources();
@@ -147,4 +168,60 @@ fn the_engine_has_no_entry_point_of_the_public_network() {
             "the engine carries {reason} ({needle})"
         );
     }
+}
+
+#[test]
+fn the_discovery_plane_does_not_hand_out_the_catalogue() {
+    // The catalogue of a private overlay is not a public document.  A
+    // shard that hands it out hands it to everybody who can reach it, and
+    // a lookup by the hash of a keyword hands the interest of the client
+    // to a single operator.  Neither of them is in the sources.
+    let sources = sources();
+    assert!(
+        !sources.is_empty(),
+        "the sources of the workspace have to be found"
+    );
+    for path in sources {
+        let relative = path
+            .strip_prefix(workspace())
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+        let text = fs::read_to_string(&path).expect("the source has to be readable");
+        for (needle, reason) in FORBIDDEN_DISCOVERY {
+            assert!(
+                !text.contains(needle),
+                "{relative} carries {reason} ({needle}): the catalogue of the overlay \
+                 stays with its operator and the keyword stays with the client"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_configuration_cannot_ask_for_a_single_operator() {
+    // The configuration of the client has no mode for a single operator.
+    // A caller that asks for one is told that the mode does not exist,
+    // instead of getting a client that hands the hash of the keyword to
+    // one operator.
+    let config = blackbox_core::engine::EngineConfig {
+        data_dir: "blackbox-anonymity-test".to_string(),
+        privacy: blackbox_core::engine::PrivacyLevel::Balanced,
+        frame_size: 65536,
+        jitter_rate: 6.0,
+        discovery_mode: blackbox_core::discovery::DiscoveryMode::SplitPir,
+        index_shards: 2,
+        seed: 1,
+        overlay: false,
+        overlay_nodes: 8,
+        background_threads: false,
+    };
+    let mut document = serde_json::to_value(&config).expect("the configuration is a document");
+    document["discovery_mode"] = serde_json::json!("hashed_single");
+    let error = serde_json::from_value::<blackbox_core::engine::EngineConfig>(document)
+        .expect_err("the mode does not exist");
+    assert!(
+        error.to_string().contains("hashed_single"),
+        "unexpected error: {error}"
+    );
 }

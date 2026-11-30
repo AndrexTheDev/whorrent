@@ -128,7 +128,7 @@ function renderSearch(hits, reason, addReason = null) {
         meta.appendChild(badge);
         meta.appendChild(
             document.createTextNode(
-                `${formatBytes(hit.size)} - index answer, the shards never saw the keyword`
+                `${formatBytes(hit.size)} - index answer, the shards never saw the keyword, they did see your address`
             )
         );
         card.appendChild(meta);

@@ -142,10 +142,11 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     // The keyword stays hidden from the operator of a
                     // shard, and the operator still sees the address of
                     // the client, the size of the query and the time of
-                    // the query.  A screen that says "only" would be
+                    // the query.  The catalogue of the overlay is never
+                    // handed out.  A screen that says "only" would be
                     // wrong.
-                    "${hits.size} hit(s) - the shards never saw the keyword, but they " +
-                        "saw your address and the size of the query."
+                    "${hits.size} hit(s) - the shards never saw the keyword and never saw " +
+                        "the catalogue, but they saw your address and the size of the query."
                 }
             ) {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::Aead;
 use crate::discovery::{
-    DiscoveryClient, DiscoveryMode, IndexSlot, InProcessShard, KeywordDirectory, PirBackend,
+    DiscoveryClient, DiscoveryMode, IndexSlot, InProcessShard, PirBackend,
     SearchHit, ShardDb,
 };
 use crate::error::{Error, Result};
@@ -103,6 +103,12 @@ pub struct EngineConfig {
     /// Messages per second of the mid latency shaping.
     pub jitter_rate: f64,
     /// Discovery mode.
+    ///
+    /// There is one mode: the split PIR over two independent shards.  The
+    /// field is not a setting of the client, it names the protocol that
+    /// the client speaks.  A configuration that asks for another mode is
+    /// refused, because a single operator would learn the hash of the
+    /// keyword that is searched for.
     pub discovery_mode: DiscoveryMode,
     /// Number of index shards (at least two for the split PIR).
     pub index_shards: usize,
@@ -836,7 +842,7 @@ impl Engine {
             magnet_uri: magnet.to_uri(),
             descriptor_id: hex::encode(slot.descriptor_id),
             size: slot.size,
-            source: format!("{:?}", self.discovery.mode()).to_lowercase(),
+            source: self.discovery.mode().label().to_string(),
         });
         Ok(hits)
     }
@@ -1060,7 +1066,7 @@ impl Engine {
                 0
             },
             mid_latency: self.config.privacy.mid_latency(),
-            discovery_mode: format!("{:?}", self.discovery.mode()).to_lowercase(),
+            discovery_mode: self.discovery.mode().label().to_string(),
             index_shards: self.discovery.shard_count(),
             indexed_keywords: self.discovery.keyword_count(),
             routing_table: self.node.routing_table().len(),
@@ -1935,12 +1941,6 @@ impl RequestHandler for EngineHandler {
             ))),
         }
     }
-}
-
-/// Helper used by the UI: the keyword directory of the index.
-pub fn keyword_directory(engine: &Engine) -> KeywordDirectory {
-    let raw = engine.discovery.keyword_directory().unwrap_or_default();
-    KeywordDirectory::parse(&raw).unwrap_or_default()
 }
 
 /// Helper for the QA console: the private route of the local node.

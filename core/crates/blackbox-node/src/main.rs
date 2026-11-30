@@ -201,9 +201,10 @@ fn demo(args: &[String]) -> Result<(), String> {
     // The keyword stays hidden from the operator of a shard, and the
     // address of the client does not: the operator of a shard sees the
     // address of the client, the size of the query and the time of it.
+    // The catalogue of the overlay is never handed out either.
     println!(
-        "\n-- blind search (the shards never learn the keyword, they do see the \
-         address of the client) --"
+        "\n-- blind search (the shards never learn the keyword and never the \
+         catalogue, they do see the address of the client) --"
     );
     for query in ["ubuntu", "debian", "blackbox"] {
         match engine.search(query) {
@@ -537,7 +538,7 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut header = [0u8; 9];
     stream.read_exact(&mut header)?;
-    if &header[0..4] != b"WPIR" {
+    if &header[0..4] != blackbox_core::discovery::SHARD_MAGIC {
         return Ok(());
     }
     let opcode = header[4];
@@ -554,30 +555,32 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     let body = match opcode {
         0x01 => (db.slot_count() as u32).to_le_bytes().to_vec(),
         0x02 => db.answer(&payload).unwrap_or_default(),
-        0x03 => db.keyword_directory(),
-        0x04 => {
-            let mut hash = [0u8; 16];
-            if payload.len() == 16 {
-                hash.copy_from_slice(&payload);
-            }
-            match db
-                .keywords
-                .binary_search_by(|entry| entry.0.cmp(&hash))
-            {
-                // A keyword that points outside of the slot vector is broken:
-                // the shard answers with an empty body instead of taking the
-                // process down.
-                Ok(index) => db
-                    .slots
-                    .get(db.keywords[index].1 as usize)
-                    .map(|slot| slot.to_bytes().to_vec())
-                    .unwrap_or_default(),
-                Err(_) => Vec::new(),
-            }
-        }
         // The commitment of the slot vector: it lets a client see that the
         // shards hold the same index before it asks for anything.
         0x05 => db.slot_digest().to_vec(),
+        // The public parameters of the keyword directory: the number of
+        // buckets, the capacity of a bucket and the number of keywords.
+        // They say nothing about the keywords themselves.
+        0x06 => {
+            let mut body = Vec::with_capacity(12);
+            body.extend_from_slice(&(db.bucket_count() as u32).to_le_bytes());
+            body.extend_from_slice(&(db.bucket_capacity() as u32).to_le_bytes());
+            body.extend_from_slice(&(db.keyword_count() as u32).to_le_bytes());
+            body
+        }
+        // The commitment of the keyword directory: it lets a client see
+        // that the shards hold the same directory before it asks for
+        // anything, and it hands out no keyword.
+        0x07 => db.directory_digest().to_vec(),
+        // The blind query of the keyword directory: the answer is the
+        // block of one bucket and nothing else.
+        0x08 => db.answer_buckets(&payload).unwrap_or_default(),
+        // The operations 0x03 and 0x04 of the first version of the
+        // protocol handed out the keyword directory and the slot of a
+        // keyword hash.  They are gone: the catalogue of a private
+        // overlay is not handed out, and a single operator does not learn
+        // the hash of the keyword that is searched for.
+        0x03 | 0x04 => Vec::new(),
         _ => Vec::new(),
     };
     let mut response = Vec::with_capacity(9 + body.len());
@@ -649,6 +652,38 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
+    /// Ask a shard for a keyword the way the client does: with a blind
+    /// query over the buckets of the keyword directory.
+    ///
+    /// The test asks for the block of a single bucket, so the scalars of
+    /// every other bucket are zero.  A client does not do that: it sends
+    /// the same random vector to the two shards and flips the scalar of
+    /// the bucket it wants in one of them.
+    fn blind_lookup(db: &ShardDb, word: &str) -> Option<u32> {
+        let hash = blackbox_core::discovery::keyword_hash(word);
+        let bucket = blackbox_core::discovery::bucket_of(&hash, db.bucket_count());
+        let mut scalars = vec![0u8; db.bucket_count()];
+        scalars[bucket] = 1;
+        let answer = db.answer_buckets(&scalars).ok()?;
+        for entry in 0..db.bucket_capacity() {
+            let start = entry * blackbox_core::discovery::KEYWORD_ENTRY_LEN;
+            let mut candidate = [0u8; blackbox_core::discovery::KEYWORD_HASH_LEN];
+            candidate.copy_from_slice(
+                &answer[start..start + blackbox_core::discovery::KEYWORD_HASH_LEN],
+            );
+            if candidate == hash {
+                let position = start + blackbox_core::discovery::KEYWORD_HASH_LEN;
+                return Some(u32::from_le_bytes([
+                    answer[position],
+                    answer[position + 1],
+                    answer[position + 2],
+                    answer[position + 3],
+                ]));
+            }
+        }
+        None
+    }
+
     #[test]
     fn the_catalogue_of_the_shard_answers_for_the_keywords_of_the_demo() {
         // The shard of the demonstration indexes the title, the words of
@@ -657,8 +692,6 @@ mod tests {
         // answer for the keyword that the user typed, and the example of
         // the documentation would not work.
         let db = demo_shard_db();
-        let shard = blackbox_core::discovery::InProcessShard::new(db);
-        let keyword = blackbox_core::discovery::keyword_hash;
         for word in [
             "ubuntu",
             "Ubuntu 24.04 LTS Desktop Image",
@@ -667,12 +700,45 @@ mod tests {
             "blackbox",
         ] {
             assert!(
-                shard
-                    .slot_by_keyword_hash(&keyword(word))
-                    .is_ok(),
+                blind_lookup(&db, word).is_some(),
                 "the shard does not answer for '{word}'"
             );
         }
+    }
+
+    #[test]
+    fn the_shard_does_not_hand_out_the_catalogue_of_the_overlay() {
+        // The operations 0x03 and 0x04 of the first version of the
+        // protocol handed out the keyword directory and the slot of a
+        // keyword hash.  The catalogue of a private overlay is not handed
+        // out, and a client that asks for it gets nothing at all.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the listener binds");
+        let address = listener.local_addr().expect("the address is known");
+        let db = demo_shard_db();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let stream = stream.expect("a client connects");
+                let _ = handle_shard_client(stream, db.clone());
+            }
+        });
+        for opcode in [0x03u8, 0x04u8] {
+            let mut stream = TcpStream::connect(address).expect("the client connects");
+            let mut header = Vec::new();
+            header.extend_from_slice(blackbox_core::discovery::SHARD_MAGIC);
+            header.push(opcode);
+            header.extend_from_slice(&0u32.to_le_bytes());
+            stream.write_all(&header).expect("the header is sent");
+            stream.flush().expect("the header is flushed");
+            let mut response = [0u8; 9];
+            stream.read_exact(&mut response).expect("the answer arrives");
+            let len =
+                u32::from_le_bytes([response[5], response[6], response[7], response[8]]) as usize;
+            assert!(
+                len == 0,
+                "the shard answered the operation 0x{opcode:02x} with {len} bytes"
+            );
+        }
+        server.join().expect("the server finishes");
     }
 
     #[test]
