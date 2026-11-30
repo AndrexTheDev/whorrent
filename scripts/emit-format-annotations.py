@@ -53,4 +53,12 @@ for line in lines:
         )
 
 if count == 0:
-    print(f"::notice title={title}::the formatter would change nothing")
+    # The formatter did not report a place that it would change.  It may
+    # have failed for another reason, so the beginning of its log is
+    # published: a reader that sees nothing else has to know why.
+    print(f"::notice title={title}::the formatter reported no place to change")
+    for line in lines[:8]:
+        stripped = line.strip()
+        if stripped:
+            safe = stripped.replace("%", "%25").replace("\r", "%0D")
+            print(f"::error title={title}::{safe}")
