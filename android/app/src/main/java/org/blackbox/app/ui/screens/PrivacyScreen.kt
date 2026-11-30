@@ -53,12 +53,14 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
         SectionCard(
             title = "Discovery",
             // The blind query hides the keyword and nothing else: the
-            // operator of a shard still sees the address of the client,
-            // the size of the query and the time of it.  The catalogue of
-            // the overlay is never handed out, though a client that walks
-            // every bucket can rebuild it for itself.
+            // operator of a shard still sees the size of the query and
+            // the time of it.  The query travels through the overlay, so
+            // the shard sees a relay and not the address of the client.
+            // The catalogue of the overlay is never handed out, though a
+            // client that walks every bucket can rebuild it for itself.
             subtitle = "Metadata lookups are information theoretically blind against every " +
-                "single shard - the keyword stays hidden, the address of the client does not. " +
+                "single shard - the keyword stays hidden, and the query travels through the " +
+                "overlay, so a shard sees a relay and not your address. " +
                 "The catalogue of the overlay is never handed out, though a client that walks " +
                 "every bucket can rebuild it for itself."
         ) {

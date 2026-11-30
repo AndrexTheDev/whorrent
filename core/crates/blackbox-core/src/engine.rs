@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::Aead;
 use crate::discovery::{
-    DiscoveryClient, DiscoveryMode, IndexSlot, InProcessShard, PirBackend,
-    SearchHit, ShardDb,
+    DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, PirBackend, SearchHit, ShardDb,
+    ShardHandler,
 };
 use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
@@ -253,6 +253,19 @@ impl EngineConfig {
                 "the configuration asks for {} index shards, the split PIR needs two independent \
                  operators",
                 self.index_shards
+            )));
+        }
+        // Every index shard needs a node of the overlay of its own: the
+        // blind query travels through the overlay, so a shard that was
+        // reached directly would see the address of the client.  The
+        // directory, the seeder and the client are nodes of the overlay
+        // as well.
+        if self.overlay_nodes < self.index_shards + 3 {
+            return Err(Error::InvalidArgument(format!(
+                "the overlay has {} nodes, the {} index shards need {} nodes of their own",
+                self.overlay_nodes,
+                self.index_shards,
+                self.index_shards + 3
             )));
         }
         if !self.jitter_rate.is_finite() || self.jitter_rate < 0.0 {
@@ -627,7 +640,8 @@ impl Engine {
             request_timeout: Duration::from_secs(8),
         };
 
-        // The overlay: one directory, one seeder and a couple of relays.
+        // The overlay: one directory, one seeder, the index shards and a
+        // couple of relays.
         let overlay_nodes = config.overlay_nodes.max(3);
         let mut nodes: Vec<Arc<Node>> = Vec::new();
         for index in 0..overlay_nodes {
@@ -646,6 +660,10 @@ impl Engine {
         let directory = nodes[0].clone();
         let provider = nodes[1].clone();
         let client = nodes[nodes.len() - 1].clone();
+        // The nodes of the index shards.  They are the ones that answer
+        // the blind queries of the client, and they are reached through
+        // the overlay like every other node.
+        let shard_nodes: Vec<Arc<Node>> = nodes[2..2 + config.index_shards].to_vec();
 
         // Everybody knows the directory and the other overlay nodes.
         for node in &nodes {
@@ -704,19 +722,37 @@ impl Engine {
         // The client refreshes its routing table from the directory.
         client.refresh_routing_table()?;
 
-        // Index shards: two independent in process operators.  The
-        // configuration was checked already, so the number of shards is at
-        // least two.
-        let (shards, catalogue) = build_demo_catalogue(
+        // Index shards: two independent operators that hold the same copy
+        // of the index.  The configuration was checked already, so the
+        // number of shards is at least two and every one of them has a
+        // node of the overlay of its own.
+        let (db, catalogue) = build_demo_catalogue(
             &seed_bytes,
-            config.index_shards,
             provider.identity.node_id,
             provider_route.route_id,
         );
-        let backend: Vec<Arc<dyn PirBackend>> = shards
-            .into_iter()
-            .map(|shard| Arc::new(shard) as Arc<dyn PirBackend>)
-            .collect();
+        for shard_node in &shard_nodes {
+            shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
+        }
+        // Every shard publishes a private route.  A blind query that went
+        // straight to the shard would tell its operator the address of
+        // the client, and the route is what hides it.
+        let mut shard_routes = Vec::with_capacity(shard_nodes.len());
+        for shard_node in &shard_nodes {
+            shard_routes.push(shard_node.publish_private_route(node_config.private_hops)?);
+        }
+        // The client fetches the routes of the shards and asks them
+        // through the overlay.
+        let mut backend: Vec<Arc<dyn PirBackend>> = Vec::with_capacity(shard_nodes.len());
+        for (shard_node, route) in shard_nodes.iter().zip(shard_routes.iter()) {
+            let private = client.fetch_private_route(route.route_id)?;
+            let shard = Arc::new(OverlayShard::new(
+                client.clone(),
+                shard_node.identity.info.clone(),
+            ));
+            shard.set_route(private);
+            backend.push(shard);
+        }
         let discovery = Arc::new(DiscoveryClient::new(
             config.discovery_mode,
             backend,
@@ -1756,13 +1792,16 @@ fn magnet_provider(magnet: &Magnet) -> Option<MagnetProvider> {
     ))
 }
 
-/// Build the demo catalogue and the matching index shards.
+/// Build the demo catalogue and the matching index.
+///
+/// The catalogue is the database of the index.  Every shard of the
+/// overlay holds the same copy of it, exactly like two operators of a
+/// real deployment would.
 fn build_demo_catalogue(
     seed: &[u8; 32],
-    shard_count: usize,
     provider_node: NodeId,
     provider_route: [u8; 32],
-) -> (Vec<InProcessShard>, Option<ProviderContent>) {
+) -> (Arc<ShardDb>, Option<ProviderContent>) {
     let titles = [
         ("ubuntu-24.04-desktop.iso", "Ubuntu 24.04 LTS Desktop Image"),
         ("debian-12-netinst.iso", "Debian 12 Netboot Installer"),
@@ -1819,10 +1858,7 @@ fn build_demo_catalogue(
         }
     }
     let db = Arc::new(ShardDb::build(slots, &keyword_map));
-    let shards = (0..shard_count.max(2))
-        .map(|_| InProcessShard::new(db.clone()))
-        .collect();
-    (shards, content)
+    (db, content)
 }
 
 /// Handler that answers chunk and descriptor requests of the seeder.

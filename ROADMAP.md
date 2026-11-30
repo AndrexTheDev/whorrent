@@ -194,24 +194,27 @@ enough to be disagreed with.
 **How it is proved.**  A review that is published, and the scenarios of
 the self test extended to the side channels that the review names.
 
-### 1.8 The operator of an index shard sees the address of the client
+### 1.8 The operator of an index shard does not see the address of the client
 
-The blind query hides the keyword and nothing else.  A shard is reached
-over TCP today, so the operator of a shard sees the address of the
-client, the size of the query and the time of the query.  The keyword
-stays hidden — that is what the split PIR is for — but the address does
-not, and an operator that keeps it can link every query of the same
-client together.  The split over two operators does not help here: both
-of them see the address.
+The blind query hides the keyword and nothing else.  The blind query travels
+**inside** the overlay now, the way the chunks travel: the client sends it
+over a compiled private route, so the operator of a shard sees the address
+of a *relay* and not the address of the client.  The operator still sees
+the size of the query and the time of it, and it can link the queries that
+travel over the same relay together — it cannot link them to the client
+that asked for them.
 
-**What it needs.**  The blind query travels **inside** the overlay, the
-way the chunks travel: the operator of a shard sees the address of a
-relay and not the address of the client, and the shard cannot tell which
-client of the overlay asked.
+**What is still open.**  A shard that is operated *outside* of the overlay
+and reached over TCP — the protocol of the command line tool
+`blackbox-node search` — still sees the address of the client.  The
+operator of such a shard has to be deployed inside the overlay, and the
+deployment of the directory, of the shards and of the relays is the last
+item of the second group.
 
-**How it is proved.**  A scenario that watches the shard for the address
-of the client and finds the address of the relay instead, and the
-keyword that the shard sees is still blind.
+**How it is proved.**  The regression
+`anonymity::tests::the_blind_query_travels_through_the_overlay` watches
+the shard for the address of the client and finds the address of a relay
+instead, and the keyword that the shard sees is still blind.
 
 ### 1.9 The first hop of the route sees the address of the client
 

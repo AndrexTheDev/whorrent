@@ -113,6 +113,28 @@ FORBIDDEN_IN_DISCOVERY = [
     ),
 ]
 
+# The blind query of the client travels **inside** the overlay, the way
+# the chunks travel.  A client that asks a shard over TCP hands its
+# address to the operator of the shard, and an operator that keeps the
+# address can link every query of the same client together.
+#
+# The engine is the client of the application, so it is the file that has
+# to carry the overlay path and that must not carry the direct one.
+REQUIRED_IN_SOURCES = {
+    "core/crates/blackbox-core/src/engine.rs": ["OverlayShard", "ShardHandler"],
+    "core/crates/blackbox-core/src/discovery.rs": ["OverlayShard", "ShardHandler"],
+}
+
+FORBIDDEN_IN_SOURCES_BY_FILE = {
+    "core/crates/blackbox-core/src/engine.rs": [
+        (
+            r"\bTcpShard\b",
+            "the engine asks its shards over the overlay: a shard that is "
+            "reached over TCP sees the address of the client",
+        ),
+    ],
+}
+
 # The texts that the user reads.  A forbidden phrase in one of them is a
 # promise that the client does not keep.
 TEXT_FILES = [
@@ -155,13 +177,36 @@ REQUIRED_IN_TEXTS = {
     "core/crates/blackbox-core/src/lib.rs": ["public protocol of BitTorrent"],
 }
 
+# The statement that the surfaces of the discovery plane have to carry:
+# the blind query travels through the overlay, so a shard sees a relay
+# and not the address of the client.  A surface that still says the
+# opposite tells the user that the operator of a shard knows who asked.
+REQUIRED_OVERLAY_DISCOVERY = {
+    "README.md": ["the blind query travels"],
+    "ROADMAP.md": ["the blind query travels"],
+    "web/landing.html": ["travels inside the overlay"],
+    "web/index.html": ["through the overlay"],
+    "web/main.js": ["through the overlay"],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt": [
+        "through the",
+    ],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/SearchScreen.kt": [
+        "through the",
+    ],
+}
+
 # The facts that the README has to name.  A document that forgets the
 # observer that it does not hide stops being honest, and the honesty of
 # the document is the promise that the user reads.
 REQUIRED_FACTS = {
     "README.md": [
-        # The operator of an index shard sees the address of the client.
-        "learns the address of the client",
+        # The operator of an index shard sees the address of a relay and
+        # not the address of the client.
+        "the address of a relay",
+        # A shard that is reached over TCP still sees the address of the
+        # client: the document has to name the observer that it does not
+        # hide.
+        "sees the address of the client",
         # The operator of the local network sees the first hop.
         "first hop",
         # Nobody outside the project has read the protocol.
@@ -230,6 +275,12 @@ def main():
         (re.compile(pattern), reason, allowed)
         for pattern, reason, allowed in FORBIDDEN_ELSEWHERE
     ]
+    by_file = {
+        relative: [
+            (re.compile(pattern), reason) for pattern, reason in entries
+        ]
+        for relative, entries in FORBIDDEN_IN_SOURCES_BY_FILE.items()
+    }
     scanned = 0
     for path in source_files():
         scanned += 1
@@ -265,6 +316,23 @@ def main():
                     "module that maps a magnet link onto an identifier of the "
                     "overlay may know its shape"
                 )
+        # The blind query travels through the overlay: the file that
+        # carries the client has to use the overlay path and must not use
+        # the direct one.
+        for needle in REQUIRED_IN_SOURCES.get(relative, []):
+            if needle not in text:
+                failures.append(
+                    f"{relative} does not carry '{needle}': the blind query of the "
+                    "client travels through the overlay, so the shard is reached over "
+                    "a private route and not directly"
+                )
+        for pattern, reason in by_file.get(relative, []):
+            match = pattern.search(code)
+            if match:
+                failures.append(
+                    f"{relative} carries {reason} ({match.group(0)}): the blind query "
+                    "of the client travels through the overlay"
+                )
 
     # The texts do not offer a mode that does not exist.
     for relative in TEXT_FILES:
@@ -274,6 +342,18 @@ def main():
                 failures.append(
                     f"{relative} still says '{phrase}': the client has one network, "
                     "and the vocabulary of two modes is gone"
+                )
+
+    # The surfaces of the discovery plane say that the blind query travels
+    # through the overlay.
+    for relative, phrases in REQUIRED_OVERLAY_DISCOVERY.items():
+        text = plain(read(relative))
+        for phrase in phrases:
+            if phrase.lower() not in text.lower():
+                failures.append(
+                    f"{relative} does not say '{phrase}': the blind query travels "
+                    "through the overlay, and the user has to be told that a shard "
+                    "sees a relay and not the address of the client"
                 )
 
     # Every surface that the user reads carries the statement of the

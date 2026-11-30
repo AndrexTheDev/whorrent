@@ -16,11 +16,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use blackbox_core::discovery::{
-    DiscoveryClient, DiscoveryMode, IndexSlot, PirBackend, ShardDb,
+    DiscoveryClient, DiscoveryMode, IndexSlot, PirBackend, ShardDb, OP_BLIND_KEYWORD_QUERY,
+    OP_BLIND_SLOT_QUERY, OP_DIRECTORY_COMMITMENT, OP_INDEX_PARAMETERS, OP_SLOT_COMMITMENT,
+    OP_SLOT_COUNT,
 };
 use blackbox_core::engine::{Engine, EngineConfig, PrivacyLevel};
-use blackbox_core::storage::BlindedStore;
 use blackbox_core::sim;
+use blackbox_core::storage::BlindedStore;
 
 /// Largest request that an index shard accepts.
 const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
@@ -198,13 +200,14 @@ fn demo(args: &[String]) -> Result<(), String> {
             .unwrap_or(0)
     );
 
-    // The keyword stays hidden from the operator of a shard, and the
-    // address of the client does not: the operator of a shard sees the
-    // address of the client, the size of the query and the time of it.
-    // The catalogue of the overlay is never handed out either.
+    // The keyword stays hidden from the operator of a shard, and so does
+    // the address of the client: the query travels through the overlay,
+    // so the operator of a shard sees the address of a relay.  The
+    // catalogue of the overlay is never handed out either.
     println!(
         "\n-- blind search (the shards never learn the keyword and never the \
-         catalogue, they do see the address of the client) --"
+         catalogue, and they never see the address of the client either: the \
+         query travels through the overlay) --"
     );
     for query in ["ubuntu", "debian", "blackbox"] {
         match engine.search(query) {
@@ -553,15 +556,15 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
     // shard hold sixteen megabytes of memory.
     let payload = blackbox_core::discovery::read_framed_body(&mut stream, len)?;
     let body = match opcode {
-        0x01 => (db.slot_count() as u32).to_le_bytes().to_vec(),
-        0x02 => db.answer(&payload).unwrap_or_default(),
+        OP_SLOT_COUNT => (db.slot_count() as u32).to_le_bytes().to_vec(),
+        OP_BLIND_SLOT_QUERY => db.answer(&payload).unwrap_or_default(),
         // The commitment of the slot vector: it lets a client see that the
         // shards hold the same index before it asks for anything.
-        0x05 => db.slot_digest().to_vec(),
+        OP_SLOT_COMMITMENT => db.slot_digest().to_vec(),
         // The public parameters of the keyword directory: the number of
         // buckets, the capacity of a bucket and the number of keywords.
         // They say nothing about the keywords themselves.
-        0x06 => {
+        OP_INDEX_PARAMETERS => {
             let mut body = Vec::with_capacity(12);
             body.extend_from_slice(&(db.bucket_count() as u32).to_le_bytes());
             body.extend_from_slice(&(db.bucket_capacity() as u32).to_le_bytes());
@@ -571,10 +574,10 @@ fn handle_shard_client(mut stream: TcpStream, db: std::sync::Arc<ShardDb>) -> st
         // The commitment of the keyword directory: it lets a client see
         // that the shards hold the same directory before it asks for
         // anything, and it hands out no keyword.
-        0x07 => db.directory_digest().to_vec(),
+        OP_DIRECTORY_COMMITMENT => db.directory_digest().to_vec(),
         // The blind query of the keyword directory: the answer is the
         // block of one bucket and nothing else.
-        0x08 => db.answer_buckets(&payload).unwrap_or_default(),
+        OP_BLIND_KEYWORD_QUERY => db.answer_buckets(&payload).unwrap_or_default(),
         // The operations 0x03 and 0x04 of the first version of the
         // protocol handed out the keyword directory and the slot of a
         // keyword hash.  They are gone: the catalogue of a private

@@ -59,7 +59,8 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
         SectionCard(
             title = "Blind search",
             subtitle = "The keyword is resolved with a split PIR over two independent index shards. " +
-                "Neither shard learns which entry was requested."
+                "Neither shard learns which entry was requested. The query travels through the " +
+                "overlay, so a shard does not see your address."
         ) {
             OutlinedTextField(
                 value = query,
