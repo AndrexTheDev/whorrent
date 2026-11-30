@@ -175,6 +175,13 @@ the protocol of the command line tool `blackbox-node search` — still sees
 the address of the client.  The client of the application takes the path of
 the overlay.
 
+The client refuses to ask a shard that has no relay in front of it.  The
+two halves of a route can each come up empty — the publisher of a private
+route may have picked the client as its relay, and an overlay that is too
+small has nobody left for a safety route — and a query that went straight
+to the operator would hand it the address of the client.  Such a query is
+refused with a reason instead of being sent.
+
 The operators are not trusted to be well behaved.  The size of the index is
 a number of the shard, and it decides the size of the blind query (one
 scalar per slot), so the client refuses an index that announces more than
@@ -815,6 +822,7 @@ The transport and the store have their own regressions, they are part of
 | `anonymity::tests::the_split_pir_stays_split_over_the_overlay` | the transport of the query does not change the construction: the two shards answer blind, the client combines the two answers and the keyword is found |
 | `anonymity::tests::the_answer_of_one_shard_is_not_the_block_of_the_bucket` | the block of the bucket is there only once the two answers are combined: an operator that keeps the answer of its own query still learns nothing about the keyword |
 | `anonymity::tests::a_shard_that_holds_another_index_is_refused_over_the_overlay` | the client compares the commitments and the layout of the two shards over the overlay before it asks for anything: a shard that drifted is named |
+| `anonymity::tests::the_client_refuses_to_ask_a_shard_without_a_relay` | a route without a relay in front of the shard is refused: a query that went straight to the operator would hand it the address of the client |
 | `anonymity::tests::the_engine_does_not_ask_a_shard_over_tcp` | the engine asks its shards over the overlay and not over TCP: a shard that is reached directly would see the address of the client |
 | `anonymity::tests::the_discovery_plane_does_not_hand_out_the_catalogue` | the sources carry no path that would hand the catalogue of the overlay to anybody, and no lookup by the hash of a keyword |
 | `anonymity::tests::a_configuration_cannot_ask_for_a_single_operator` | the configuration has no mode for a single operator: a caller that asks for one is told that the mode does not exist |

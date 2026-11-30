@@ -483,6 +483,87 @@ fn a_shard_that_holds_another_index_is_refused_over_the_overlay() {
 }
 
 #[test]
+fn the_client_refuses_to_ask_a_shard_without_a_relay() {
+    // The blind query must never travel straight to the operator of the
+    // shard: the operator would learn the address of the client.  An
+    // overlay that is too small to put a relay in front of the shard is
+    // refused with a reason instead of being asked.
+    let network = SimNetwork::new([29u8; 32]);
+    let config = NodeConfig {
+        padding: PaddingPolicy::None,
+        latency: LatencyPolicy::Immediate,
+        safety_hops: 2,
+        private_hops: 1,
+        request_timeout: Duration::from_secs(4),
+    };
+    let mut nodes: Vec<Arc<Node>> = Vec::new();
+    for index in 0..3u8 {
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let mut seed = [0u8; 32];
+        seed[0] = index;
+        let node = Node::new(
+            Arc::new(handle) as Arc<dyn Net>,
+            addr,
+            config.clone(),
+            seed,
+        )
+        .expect("the node is built");
+        nodes.push(Arc::new(node));
+    }
+    let directory = nodes[0].clone();
+    let shard_node = nodes[1].clone();
+    let client = nodes[2].clone();
+    // Everybody knows the directory and nothing else.
+    for node in &nodes {
+        node.set_directory(directory.identity.info.clone());
+    }
+    {
+        let handles = nodes.clone();
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        for node in &nodes {
+            node.set_pump(pump.clone());
+        }
+    }
+    // The shard holds the index and answers the blind queries.
+    let db = small_index();
+    shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
+    // The shard publishes a route, but it has no other node to pick as a
+    // relay: the directory is never a relay of a private route.
+    let route = shard_node
+        .publish_private_route(1)
+        .expect("the shard publishes its route");
+    assert!(
+        route.hops.is_empty(),
+        "the route of the shard has no relay: the overlay is too small"
+    );
+    // The client knows the shard and the directory, and nothing else, so
+    // there is no relay for the safety route either.
+    client.add_node(shard_node.identity.info.clone());
+    let private = client
+        .fetch_private_route(route.route_id)
+        .expect("the route of the shard is fetched");
+    let backend = Arc::new(OverlayShard::new(
+        client.clone(),
+        shard_node.identity.info.clone(),
+    ));
+    backend.set_route(private);
+    // The query is refused: it would reach the operator of the shard
+    // directly and the operator would learn the address of the client.
+    let error = backend
+        .blind_keyword_query(&vec![7u8; db.bucket_count()])
+        .expect_err("the client does not ask a shard without a relay");
+    assert!(
+        error.to_string().contains("relay"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn the_engine_does_not_ask_a_shard_over_tcp() {
     // The blind query of the client travels through the overlay.  A
     // client that asks a shard over TCP hands its address to the operator

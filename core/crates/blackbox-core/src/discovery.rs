@@ -980,6 +980,21 @@ impl OverlayShard {
         // operator of the shard sees the address of a relay and not the
         // address of the client.
         let compiled = self.node.build_compiled_route(&route);
+        // The shard must never be the first hop of the route.  A route
+        // without a relay in front of the shard would carry the query
+        // straight to the operator, and the operator would learn the
+        // address of the client.  The two halves of the route can each be
+        // empty - the publisher may have picked the client as the relay of
+        // the private route, and the overlay may be too small for a safety
+        // route - so the check is made on the whole route and not on one
+        // of its halves.
+        if compiled.safety.hops.is_empty() && compiled.private.hops.is_empty() {
+            return Err(Error::Protocol(
+                "the route of the shard has no relay in front of it: the operator would see the \
+                 address of the client"
+                    .into(),
+            ));
+        }
         let hops = compiled.hops();
         let payload = RequestPayload::BlindQuery {
             kind,
