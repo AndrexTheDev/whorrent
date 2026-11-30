@@ -126,10 +126,10 @@ impl StandardSession {
     /// The identifier of the client is drawn from the entropy of the
     /// system: a fixed identifier would tell every tracker that it
     /// talks to the same client.
-    pub fn start(&self, port: u16) -> Result<()> {
+    pub fn start(&self, port: u16) -> Result<u16> {
         let mut slot = guard::lock(&self.session);
-        if slot.is_some() {
-            return Ok(());
+        if let Some(session) = slot.as_ref() {
+            return Ok(session.port());
         }
         let entropy = crate::crypto::os_entropy(20)?;
         let mut peer_id = [0u8; 20];
@@ -145,8 +145,19 @@ impl StandardSession {
             data_dir: self.data_dir.clone(),
             ..SessionConfig::default()
         };
-        *slot = Some(Session::new(config));
-        Ok(())
+        let session = Session::new(config);
+        let port = session.port();
+        *slot = Some(session);
+        Ok(port)
+    }
+
+    /// The port on which the session waits for the peers.
+    ///
+    /// The port is `None` while the session is not started.  The port
+    /// zero means that the client only downloads: it does not wait for
+    /// the peers that want to reach it.
+    pub fn port(&self) -> Option<u16> {
+        guard::lock(&self.session).as_ref().map(|session| session.port())
     }
 
     /// Stop the session.
@@ -310,7 +321,11 @@ mod tests {
         assert!(session
             .add_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
             .is_err());
-        session.start(0).unwrap();
+        // The port zero lets the system choose one: the session tells
+        // the port that it waits on.
+        let port = session.start(0).unwrap();
+        assert!(port > 0);
+        assert_eq!(Some(port), session.port());
         assert!(session.is_started());
         let hex = session
             .add_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
@@ -318,7 +333,7 @@ mod tests {
         assert_eq!(hex, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(session.list().len(), 1);
         // The session can be started twice without harm.
-        session.start(0).unwrap();
+        assert_eq!(port, session.start(0).unwrap());
         session.pause(&hex).unwrap();
         session.resume(&hex).unwrap();
         session.remove(&hex).unwrap();

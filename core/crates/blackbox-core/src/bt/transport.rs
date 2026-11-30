@@ -18,7 +18,7 @@ use crate::bt::tracker::{self, TrackerKind};
 use crate::error::{Error, Result};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// The time that a connection waits for the other side.
@@ -56,6 +56,56 @@ pub enum ConnectionState {
     Closed,
 }
 
+
+/// The listener that waits for the peers of the swarm.
+///
+/// A client that only opens connections can download, but it cannot be
+/// reached: the peers that it shares with cannot connect back to it and
+/// the swarm loses it as soon as it stops.  The listener is the other
+/// half of the protocol: the client tells the trackers and the table on
+/// which port it waits.
+pub struct PeerListener {
+    /// The socket that waits for the peers.
+    listener: TcpListener,
+    /// The port on which the client waits.
+    port: u16,
+}
+
+impl PeerListener {
+    /// Open the listener on the given port.
+    ///
+    /// The port zero lets the system choose one.  The port that was
+    /// chosen is the port that the client announces.
+    pub fn bind(port: u16) -> Result<PeerListener> {
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        let port = listener.local_addr()?.port();
+        Ok(PeerListener { listener, port })
+    }
+
+    /// The port on which the client waits for the peers.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Take a connection of a peer, if there is one.
+    ///
+    /// The socket is non-blocking: a peer that is not there does not
+    /// stop the round of the swarm.
+    pub fn accept(&self) -> Result<Option<(SocketAddr, TcpStream)>> {
+        self.listener.set_nonblocking(true)?;
+        match self.listener.accept() {
+            Ok((stream, address)) => {
+                stream.set_nonblocking(true)?;
+                stream.set_read_timeout(Some(READ_TIMEOUT))?;
+                stream.set_write_timeout(Some(READ_TIMEOUT))?;
+                Ok(Some((address, stream)))
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+}
+
 /// A connection to a peer of the swarm.
 ///
 /// The connection reads the messages of the peer protocol and writes the
@@ -73,6 +123,14 @@ pub struct PeerConnection {
     outgoing: VecDeque<Vec<u8>>,
     messages: VecDeque<PeerMessage>,
     handshake: Vec<u8>,
+    /// Whether the peer opened the connection.
+    ///
+    /// A peer that opened the connection sends the handshake first: the
+    /// client waits for it and does not send one of its own.
+    accepted: bool,
+    /// The identifier of the content that the peer named in its
+    /// handshake.
+    remote_info_hash: Option<[u8; 20]>,
     /// The attempt to open the socket.
     connector: Option<ConnectResult>,
     /// The number of the polls that the connection may take before it is
@@ -139,9 +197,53 @@ impl PeerConnection {
             outgoing: VecDeque::new(),
             messages: VecDeque::new(),
             handshake,
+            accepted: false,
+            remote_info_hash: None,
             polls: 0,
             connector: Some(receiver),
         })
+    }
+
+    /// Take over a connection that a peer opened.
+    ///
+    /// The peer sends the handshake first, therefore the client waits
+    /// for it instead of sending one of its own.  The socket is
+    /// non-blocking: the client reads it in the round of the swarm.
+    pub fn accept(
+        stream: TcpStream,
+        address: SocketAddr,
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+    ) -> Result<PeerConnection> {
+        stream.set_nonblocking(true)?;
+        let handshake = peer::Handshake::new(info_hash, peer_id)
+            .with_extensions()
+            .with_dht()
+            .encode();
+        Ok(PeerConnection {
+            address,
+            state: ConnectionState::Handshaking,
+            peer_id: None,
+            stream: Some(stream),
+            incoming: Vec::new(),
+            outgoing: VecDeque::new(),
+            messages: VecDeque::new(),
+            handshake,
+            accepted: true,
+            remote_info_hash: None,
+            polls: 0,
+            connector: None,
+        })
+    }
+
+    /// The identifier of the content that the peer named in its
+    /// handshake.
+    ///
+    /// The identifier is `None` while the handshake was not read: a
+    /// connection that says nothing about a content cannot be put into
+    /// the swarm of one.
+    pub fn remote_info_hash(&self) -> Option<[u8; 20]> {
+        self.remote_info_hash
     }
 
     /// The messages that the peer sent and that were not taken yet.
@@ -281,8 +383,9 @@ impl PeerConnection {
                 // The socket is not there yet.
                 return Ok(false);
             }
-            if self.outgoing.is_empty() {
-                // The handshake has not been written yet.
+            if self.outgoing.is_empty() && !self.accepted {
+                // The handshake has not been written yet.  A peer that
+                // opened the connection sends the handshake first.
                 self.outgoing.push_back(self.handshake.clone());
             }
             self.flush()?;
@@ -293,6 +396,7 @@ impl PeerConnection {
             }
             let handshake = peer::Handshake::decode(&self.incoming[..peer::HANDSHAKE_LEN])?;
             self.peer_id = Some(handshake.peer_id);
+            self.remote_info_hash = Some(handshake.info_hash);
             self.incoming.drain(..peer::HANDSHAKE_LEN);
             self.state = ConnectionState::Ready;
         }
@@ -564,6 +668,35 @@ mod tests {
         assert!(text.starts_with("GET /announce?info_hash=aa HTTP/1.1\r\n"));
         assert!(text.contains("Host: tracker.example\r\n"));
         assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn the_listener_waits_for_the_peers() {
+        let listener = PeerListener::bind(0).unwrap();
+        // The port zero lets the system choose one: the client tells
+        // the trackers and the table on which port it waits.
+        assert!(listener.port() > 0);
+        // Nobody opened the door: there is nothing to take.
+        assert!(listener.accept().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_peer_that_opens_a_connection_is_taken() {
+        let listener = PeerListener::bind(0).unwrap();
+        let port = listener.port();
+        let peer = std::thread::spawn(move || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        });
+        let mut taken = false;
+        for _ in 0..100 {
+            if listener.accept().unwrap().is_some() {
+                taken = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(taken);
+        let _ = peer.join();
     }
 
     #[test]

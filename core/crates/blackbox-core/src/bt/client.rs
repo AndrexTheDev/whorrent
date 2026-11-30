@@ -65,6 +65,9 @@ pub struct TorrentProgress {
     pub error: Option<String>,
 }
 
+/// The number of the connections that the client takes in one round.
+pub const MAX_ACCEPTED_PEERS: usize = 8;
+
 /// One torrent of the session.
 struct Torrent {
     info_hash: [u8; 20],
@@ -141,27 +144,60 @@ pub struct Session {
     /// client and the identifier of the content that it asks for.  A
     /// client whose socket could not be opened works without the table.
     dht: Option<crate::bt::dht::DhtClient>,
+    /// The listener that waits for the peers of the swarm.
+    ///
+    /// A client that only opens connections can download, but it cannot
+    /// be reached: the peers that it shares with cannot connect back to
+    /// it.  A client whose socket could not be opened works without the
+    /// listener and announces the port zero, which says that it only
+    /// downloads.
+    listener: Option<crate::bt::transport::PeerListener>,
+    /// The connections of the peers that are waiting for their place.
+    ///
+    /// A connection is placed in the swarm of the content that the
+    /// handshake of the peer names.  The handshake is read in the round
+    /// of the connection, therefore the connection waits here until then.
+    incoming: Vec<(std::net::SocketAddr, crate::bt::transport::PeerConnection)>,
 }
 
 impl Session {
     /// A session with the given configuration.
     pub fn new(config: SessionConfig) -> Session {
-        // The table is opened on the port that the client listens on:
-        // a node that is asked for the peers of a content wants to reach
-        // the client afterwards.  A socket that could not be opened is
-        // not a reason to refuse the session: the client works with the
-        // trackers alone.
+        // The listener is opened first: the port that it chose is the
+        // port that the client announces to the trackers and to the
+        // table.
+        let listener = crate::bt::transport::PeerListener::bind(config.port).ok();
+        let mut config = config;
+        config.port = listener
+            .as_ref()
+            .map(|listener| listener.port())
+            .unwrap_or(config.port);
+        // The table of the peers shares the port of the listener: a node
+        // that is asked for the peers wants to reach the client
+        // afterwards.  A socket that could not be opened is not a reason
+        // to refuse the session: the client works with the trackers
+        // alone.
         let dht = crate::bt::dht::DhtClient::new(config.port).ok();
         Session {
             config,
             torrents: BTreeMap::new(),
             dht,
+            listener,
+            incoming: Vec::new(),
         }
     }
 
     /// Whether the client uses the distributed hash table.
     pub fn has_dht(&self) -> bool {
         self.dht.is_some()
+    }
+
+    /// The port on which the client waits for the peers.
+    ///
+    /// The port zero means that the client only downloads: it does not
+    /// wait for the peers that want to reach it.
+    pub fn port(&self) -> u16 {
+        self.config.port
     }
 
     /// The identifier of the client.
@@ -356,6 +392,10 @@ impl Session {
 
     /// Move every torrent of the session one step forward.
     pub fn tick(&mut self) {
+        // The peers that opened a connection are taken first: the
+        // handshake of the peer names the content that it wants, and the
+        // connection belongs to that content.
+        self.accept_peers();
         let hashes: Vec<[u8; 20]> = self.torrents.keys().copied().collect();
         for hash in hashes {
             if let Err(error) = self.tick_one(hash) {
@@ -367,6 +407,71 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Take the connections that the peers opened.
+    ///
+    /// The handshake of the peer names the content that it wants.  A
+    /// connection whose handshake names a content that the client does
+    /// not know is dropped: the peer wants something that the client
+    /// does not have.
+    fn accept_peers(&mut self) {
+        let listener = match self.listener.as_ref() {
+            Some(listener) => listener,
+            None => return,
+        };
+        // The number of the connections that are taken in one round is
+        // bounded: a flood of connections must not fill the memory of
+        // the client.
+        for _ in 0..MAX_ACCEPTED_PEERS {
+            let accepted = match listener.accept() {
+                Ok(Some(accepted)) => accepted,
+                // There is no peer at the door: the round goes on with
+                // the connections that are already waiting.
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            let (address, stream) = accepted;
+            let connection = match crate::bt::transport::PeerConnection::accept(
+                stream,
+                address,
+                [0u8; 20],
+                self.config.peer_id,
+            ) {
+                Ok(connection) => connection,
+                Err(_) => continue,
+            };
+            self.incoming.push((address, connection));
+        }
+        // The connections whose handshake was read are placed in the
+        // swarm of the content that the peer named.
+        let mut waiting = Vec::new();
+        for (address, mut connection) in std::mem::take(&mut self.incoming) {
+            if connection.poll().is_err() {
+                continue;
+            }
+            match connection.remote_info_hash() {
+                Some(hash) => {
+                    // A peer that wants a content that the client does
+                    // not know is dropped: it wants something that the
+                    // client does not have.
+                    if let Some(torrent) = self.torrents.get_mut(&hash) {
+                        if torrent.connections.len() < crate::bt::swarm::MAX_PEERS {
+                            if let Some(swarm) = torrent.swarm.as_mut() {
+                                swarm.add_peer(address.to_string(), None);
+                            }
+                            torrent.connections.push(connection);
+                        }
+                    }
+                }
+                None => {
+                    if connection.state != crate::bt::transport::ConnectionState::Closed {
+                        waiting.push((address, connection));
+                    }
+                }
+            }
+        }
+        self.incoming = waiting;
     }
 
     /// Move one torrent of the session one step forward.

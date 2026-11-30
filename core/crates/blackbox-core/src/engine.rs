@@ -996,7 +996,7 @@ impl Engine {
         &self,
         config: crate::engine_standard::StandardConfig,
     ) -> Result<crate::engine_standard::StandardSessionInfo> {
-        self.standard.start(config.port)?;
+        let port = self.standard.start(config.port)?;
         Ok(crate::engine_standard::StandardSessionInfo {
             running: true,
             peer_id: hex::encode(
@@ -1004,7 +1004,7 @@ impl Engine {
                     .peer_id()
                     .unwrap_or([0u8; 20]),
             ),
-            port: config.port,
+            port,
             warning: crate::engine_standard::STANDARD_MODE_WARNING.to_string(),
         })
     }
