@@ -1114,19 +1114,27 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
     })
 }
 
+/// Every adversarial scenario of the self test.
+///
+/// The list is the one place that knows the scenarios: the self test runs
+/// them and the number of them is read from the same list, so that a
+/// scenario that is added cannot drift away from the count that is
+/// published.
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 8] = [
+    scenario_sybil_eclipse,
+    scenario_disk_forensics,
+    scenario_liveness_leak,
+    scenario_padding_frames,
+    scenario_descriptor_substitution,
+    scenario_route_flood,
+    scenario_chunk_access,
+    scenario_reply_path_flood,
+];
+
 /// Run every adversarial scenario.
 pub fn run_self_test() -> SelfTestReport {
     let mut scenarios = Vec::new();
-    for scenario in [
-        scenario_sybil_eclipse,
-        scenario_disk_forensics,
-        scenario_liveness_leak,
-        scenario_padding_frames,
-        scenario_descriptor_substitution,
-        scenario_route_flood,
-        scenario_chunk_access,
-        scenario_reply_path_flood,
-    ] {
+    for scenario in SCENARIOS {
         let result = match scenario() {
             Ok(result) => result,
             Err(error) => ScenarioResult {
@@ -1145,7 +1153,7 @@ pub fn run_self_test() -> SelfTestReport {
 
 /// Helper for the CLI: the number of scenarios.
 pub fn scenario_count() -> usize {
-    8
+    SCENARIOS.len()
 }
 
 /// Guard against unused imports in release builds.
