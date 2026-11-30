@@ -50,6 +50,14 @@ jobs:
           # see, so the reader is proved here.
           python3 scripts/check-annotations.py
 
+      - name: Check the publisher of the lockfile
+        run: |
+          set -o pipefail
+          # The lockfile of the build is published as an annotation of the
+          # run.  A publisher that loses a line publishes a lockfile that
+          # is not the one of the build, so the publisher is proved here.
+          python3 scripts/check-publish-lockfile.py
+
       - name: Check the header of the C ABI
         run: |
           set -o pipefail
@@ -98,14 +106,15 @@ jobs:
           }
 
       - name: Publish the lockfile of the build
-        uses: actions/upload-artifact@v4
-        with:
-          # The lockfile pins the versions of the dependencies of the
-          # build.  It is published with the build so that a run of the
-          # pipeline can be reproduced with the very same versions.
-          name: cargo-lock
-          path: core/Cargo.lock
-          if-no-files-found: error
+        working-directory: core
+        run: |
+          set -o pipefail
+          # The versions of the dependencies are part of the build: the
+          # reader of the run has to know which versions produced the
+          # artefacts.  The file of the lock is published as an annotation
+          # of the run, because an annotation can be read from the API of
+          # GitHub without downloading anything.
+          python3 ../scripts/publish-lockfile.py Cargo.lock
 
       - name: Build the release of the workspace
         working-directory: core

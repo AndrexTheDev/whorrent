@@ -507,6 +507,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `npx playwright test tests/brand.spec.js` | the icon of the launcher, the mark of the page and the two copies of the intro animation are the ones that the generator writes |
 | `python3 tools/build_brand.py --check` | the artefacts of the brand are in sync with their description |
 | `python3 scripts/check-annotations.py` | the reader of the log of a failed build names the diagnostics of cargo, of the Kotlin compiler and of Gradle: a failure that is only visible as a summary is a failure that nobody can act on |
+| `python3 scripts/check-publish-lockfile.py` | the publisher of the lockfile writes the file of the lock: the versions of the dependencies of a run are published with the run, so that the reader of the run knows which versions produced the artefacts |
 | `python3 scripts/check-abi.py` | the header of the C ABI declares every function that the crate exports: a consumer that reads the header never reads a header that lies about the library |
 
 ### The C ABI of the core
