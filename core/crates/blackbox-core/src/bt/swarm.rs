@@ -750,10 +750,12 @@ mod tests {
             .apply("127.0.0.1:6881", &PeerMessage::Have { index: 0 })
             .unwrap();
         assert!(out.contains(&PeerMessage::Interested));
-        // The client has the piece now, and it does not want the pieces
-        // of the peer any more.  A peer that does not know that keeps
-        // sending them.
-        swarm.completed.insert(0);
+        // The client has every piece now, and it does not want the
+        // pieces of the peer any more.  A peer that does not know that
+        // keeps sending them.
+        for index in 0..swarm.piece_count() {
+            swarm.completed.insert(index);
+        }
         let out = swarm
             .apply("127.0.0.1:6881", &PeerMessage::Have { index: 1 })
             .unwrap();
