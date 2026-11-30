@@ -209,13 +209,15 @@ pub unsafe extern "C" fn bb_engine_start_reasoned(
         map.insert(handle, engine);
         Ok(handle)
     });
+    // The match is the last expression of the function: the arms return
+    // the buffer, and the return of the caller is the buffer itself.
     match outcome {
         Ok(handle) => {
             let payload = serde_json::json!({ "ok": true, "handle": handle });
             if !out_handle.is_null() {
                 *out_handle = handle;
             }
-            return return_json(&payload, out_len);
+            return_json(&payload, out_len)
         }
         Err(error) => {
             // The reason is kept for the callers that ask for it later,
@@ -229,7 +231,7 @@ pub unsafe extern "C" fn bb_engine_start_reasoned(
             if !out_handle.is_null() {
                 *out_handle = -1;
             }
-            return return_json(&payload, out_len);
+            return_json(&payload, out_len)
         }
     }
 }
