@@ -176,8 +176,11 @@ private fun StandardTorrentCard(
 ) {
     SectionCard(
         title = torrent.name.ifBlank { "resolving metadata..." },
-        subtitle = "${formatBytes(torrent.totalLength)} - " +
-            "${torrent.completed}/${torrent.pieceCount} pieces - ${torrent.peers} peers"
+        // The progress is shown in bytes: the number of the pieces jumps
+        // at the end of the content, because the last piece is smaller
+        // than the others.
+        subtitle = "${formatBytes(torrent.downloaded)} / ${formatBytes(torrent.totalLength)} - " +
+            "${torrent.peers} peers - ${torrent.seeders} seeders - ${torrent.leechers} leechers"
     ) {
         LinearProgressIndicator(
             progress = { torrent.progress },
@@ -197,6 +200,13 @@ private fun StandardTorrentCard(
                 OutlinedButton(onClick = { viewModel.pauseStandard(torrent.infoHash) }) { Text("Pause") }
             }
             OutlinedButton(onClick = { viewModel.removeStandard(torrent.infoHash) }) { Text("Remove") }
+        }
+        if (torrent.warning != null) {
+            Text(
+                text = torrent.warning,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
         }
         if (torrent.error != null) {
             Text(

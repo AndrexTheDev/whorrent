@@ -50,6 +50,20 @@ pub struct StandardTorrentStatus {
     pub peers: usize,
     /// The reason of the last failure.
     pub error: Option<String>,
+    /// The warning of the trackers, if they gave one.
+    ///
+    /// The field carries a default: a caller that reads the answer of
+    /// an older core is understood.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// The number of the peers that have the whole content, as the
+    /// tracker says it.
+    #[serde(default)]
+    pub seeders: u64,
+    /// The number of the peers that have a part of the content, as the
+    /// tracker says it.
+    #[serde(default)]
+    pub leechers: u64,
 }
 
 /// The configuration of the standard mode.
@@ -317,6 +331,9 @@ fn describe(progress: &TorrentProgress) -> StandardTorrentStatus {
         completed: progress.completed,
         peers: progress.peers,
         error: progress.error.clone(),
+        warning: progress.warning.clone(),
+        seeders: progress.seeders,
+        leechers: progress.leechers,
     }
 }
 

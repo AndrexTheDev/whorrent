@@ -63,6 +63,14 @@ pub struct TorrentProgress {
     pub peers: usize,
     /// The reason of the last failure.
     pub error: Option<String>,
+    /// The warning of the trackers, if they gave one.
+    pub warning: Option<String>,
+    /// The number of the peers that have the whole content, as the
+    /// tracker says it.
+    pub seeders: u64,
+    /// The number of the peers that have a part of the content, as the
+    /// tracker says it.
+    pub leechers: u64,
 }
 
 /// The number of the connections that the client takes in one round.
@@ -135,6 +143,18 @@ struct Torrent {
     next_table: u32,
     /// The reason of the last failure.
     error: Option<String>,
+    /// The warning of the trackers, if they gave one.
+    ///
+    /// A tracker that is not happy with the client says why, and the
+    /// user has to know it: the client finds nobody and does not know
+    /// why.
+    warning: Option<String>,
+    /// The number of the peers that have the whole content, as the
+    /// tracker says it.
+    seeders: u64,
+    /// The number of the peers that have a part of the content, as the
+    /// tracker says it.
+    leechers: u64,
 }
 
 /// The configuration of a session.
@@ -324,6 +344,9 @@ impl Session {
                 next_connect: 0,
                 next_table: 0,
                 error: None,
+                warning: None,
+                seeders: 0,
+                leechers: 0,
             },
         );
         Ok(link.info_hash)
@@ -362,6 +385,9 @@ impl Session {
                 next_connect: 0,
                 next_table: 0,
                 error: None,
+                warning: None,
+                seeders: 0,
+                leechers: 0,
             },
         );
         // The plan of the content is set right away: the torrent is
@@ -563,6 +589,9 @@ impl Session {
                 .unwrap_or(0),
             peers: torrent.connections.len(),
             error: torrent.error.clone(),
+            warning: torrent.warning.clone(),
+            seeders: torrent.seeders,
+            leechers: torrent.leechers,
         })
     }
 
@@ -588,6 +617,9 @@ impl Session {
                     .unwrap_or(0),
                 peers: torrent.connections.len(),
                 error: torrent.error.clone(),
+                warning: torrent.warning.clone(),
+                seeders: torrent.seeders,
+                leechers: torrent.leechers,
             })
             .collect()
     }
@@ -1285,6 +1317,10 @@ impl Session {
         // smallest one of them is the one that the client obeys.
         let mut interval: Option<u64> = None;
         let mut failure: Option<String> = None;
+        // The size of the swarm and the warning of the trackers.
+        let mut seeders = 0u64;
+        let mut leechers = 0u64;
+        let mut warning: Option<String> = None;
         let start = torrent.tier.min(tiers.len() - 1);
         for step in 0..tiers.len() {
             let index = (start + step) % tiers.len();
@@ -1303,17 +1339,29 @@ impl Session {
             let mut answered = false;
             for url in &tiers[index] {
                 match self.announce_one(url, info_hash, uploaded, downloaded, left, event) {
-                    Ok((found, seconds)) => {
+                    Ok(answer) => {
                         answered = true;
-                        peers.extend(found);
+                        peers.extend(answer.peers);
                         // A tracker that does not say when the client
                         // has to come back says nothing: the number of
                         // the configuration is used instead.
-                        if seconds > 0 {
+                        if answer.interval > 0 {
                             interval = Some(match interval {
-                                Some(current) => current.min(seconds),
-                                None => seconds,
+                                Some(current) => current.min(answer.interval),
+                                None => answer.interval,
                             });
+                        }
+                        // The trackers of the swarm all know how big it
+                        // is: the numbers of the last one of them are
+                        // the numbers that the user is shown.
+                        seeders = answer.seeders;
+                        leechers = answer.leechers;
+                        // The warning of the tracker is shown to the
+                        // user: a tracker that is not happy with the
+                        // client says why.  The first warning is the
+                        // one that is kept.
+                        if warning.is_none() {
+                            warning = answer.warning;
                         }
                     }
                     Err(reason) => {
@@ -1338,6 +1386,11 @@ impl Session {
         if let Some(reason) = failure {
             torrent.error = Some(reason);
         }
+        // The size of the swarm and the warning of the trackers are
+        // shown to the user.
+        torrent.seeders = seeders;
+        torrent.leechers = leechers;
+        torrent.warning = warning;
         // The number of the seconds that the client waits is kept with
         // the torrent: the client asks the trackers again when it is
         // time, and not before.
@@ -1359,17 +1412,13 @@ impl Session {
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<(Vec<tracker::Peer>, u64)> {
+    ) -> Result<Answer> {
         match tracker::kind_of(url) {
             Ok(TrackerKind::Udp) => {
-                let (peers, seconds) =
-                    self.announce_udp(url, info_hash, uploaded, downloaded, left, event)?;
-                Ok((peers, seconds))
+                self.announce_udp(url, info_hash, uploaded, downloaded, left, event)
             }
             Ok(TrackerKind::Http) => {
-                let (peers, seconds) =
-                    self.announce_http(url, info_hash, uploaded, downloaded, left, event)?;
-                Ok((peers, seconds))
+                self.announce_http(url, info_hash, uploaded, downloaded, left, event)
             }
             Ok(TrackerKind::Https) => {
                 // The client speaks plain HTTP.  A tracker that asks for
@@ -1393,10 +1442,10 @@ impl Session {
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<(Vec<tracker::Peer>, u64)> {
+    ) -> Result<Answer> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
-            return Ok((Vec::new(), 0));
+            return Ok(Answer::empty());
         }
         let query = tracker::http_announce_query(
             &info_hash,
@@ -1422,7 +1471,13 @@ impl Session {
             )));
         }
         let answer = tracker::parse_http_answer(&body)?;
-        Ok((answer.peers, answer.interval))
+        Ok(Answer {
+            peers: answer.peers,
+            interval: answer.interval,
+            seeders: answer.complete,
+            leechers: answer.incomplete,
+            warning: answer.warning,
+        })
     }
 
     /// Ask a UDP tracker for the peers.
@@ -1434,11 +1489,11 @@ impl Session {
         downloaded: u64,
         left: u64,
         event: tracker::AnnounceEvent,
-    ) -> Result<(Vec<tracker::Peer>, u64)> {
+    ) -> Result<Answer> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
         if kind != TrackerKind::Udp {
-            return Ok((Vec::new(), 0));
+            return Ok(Answer::empty());
         }
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -1465,7 +1520,13 @@ impl Session {
         socket.send(&tracker::udp_announce_request(&request))?;
         let read = socket.recv(&mut buffer)?;
         let answer = tracker::parse_udp_announce(&buffer[..read], transaction)?;
-        Ok((answer.peers, u64::from(answer.interval)))
+        Ok(Answer {
+            peers: answer.peers,
+            interval: u64::from(answer.interval),
+            seeders: u64::from(answer.seeders),
+            leechers: u64::from(answer.leechers),
+            warning: None,
+        })
     }
 
     /// Open the connections to the peers that the client does not know.
@@ -1514,6 +1575,40 @@ impl Session {
             opened += 1;
         }
         Ok(())
+    }
+}
+
+/// What one tracker answered.
+///
+/// The tracker names the peers of the swarm, it says how often the
+/// client has to come back, it says how big the swarm is, and it may
+/// warn the client about something.  The client keeps all of it: the
+/// warning of the tracker is the only reason that the user gets when
+/// the tracker is not happy with the client.
+struct Answer {
+    /// The peers that the tracker named.
+    peers: Vec<tracker::Peer>,
+    /// The number of the seconds that the client has to wait before it
+    /// announces itself again.
+    interval: u64,
+    /// The number of the peers that have the whole content.
+    seeders: u64,
+    /// The number of the peers that have a part of the content.
+    leechers: u64,
+    /// The warning of the tracker, if it gave one.
+    warning: Option<String>,
+}
+
+impl Answer {
+    /// The answer of a tracker that said nothing.
+    fn empty() -> Answer {
+        Answer {
+            peers: Vec::new(),
+            interval: 0,
+            seeders: 0,
+            leechers: 0,
+            warning: None,
+        }
     }
 }
 
@@ -2216,6 +2311,64 @@ mod tests {
             1,
             "the client did not tell the tracker that it is gone: {events:?}"
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_warning_of_the_tracker_and_the_size_of_the_swarm_are_kept() {
+        // A tracker that is not happy with the client says why, and the
+        // client has to show it to the user: the client finds nobody
+        // and does not know why.
+        let tracker = Tracker::warning("the swarm is closing", 7, 5);
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-warning-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        let progress = session.progress(&hash).unwrap();
+        assert_eq!(
+            progress.warning.as_deref(),
+            Some("the swarm is closing"),
+            "the warning of the tracker was lost"
+        );
+        // The size of the swarm is what the tracker says about it.
+        assert_eq!(progress.seeders, 7, "the number of the seeders was lost");
+        assert_eq!(progress.leechers, 5, "the number of the leechers was lost");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_tracker_that_says_nothing_leaves_the_swarm_empty() {
+        // A tracker that names no size of the swarm leaves the numbers
+        // at zero: the client does not make them up.
+        let tracker = Tracker::start();
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-quiet-tracker");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        let progress = session.progress(&hash).unwrap();
+        assert!(progress.warning.is_none(), "the tracker gave no warning");
+        assert_eq!(progress.seeders, 0);
+        assert_eq!(progress.leechers, 0);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

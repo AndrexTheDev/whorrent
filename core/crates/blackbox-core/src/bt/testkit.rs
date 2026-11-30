@@ -51,7 +51,7 @@ impl Tracker {
     /// Start a tracker that asks the clients to come back after the
     /// given number of seconds.
     pub fn start_with_interval(interval: u64) -> Tracker {
-        Tracker::start_inner(interval, false, false)
+        Tracker::start_inner(interval, false, false, None, 0, 0)
     }
 
     /// Start a tracker that refuses every client.
@@ -60,7 +60,7 @@ impl Tracker {
     /// that wants to know that the client fails over to the next tier
     /// of the trackers puts one of these in the first tier.
     pub fn refusing() -> Tracker {
-        Tracker::start_inner(1800, true, false)
+        Tracker::start_inner(1800, true, false, None, 0, 0)
     }
 
     /// Start a tracker that never answers.
@@ -70,11 +70,35 @@ impl Tracker {
     /// that a slow tracker does not hold the rest of the client back
     /// uses one of these.
     pub fn hanging() -> Tracker {
-        Tracker::start_inner(1800, false, true)
+        Tracker::start_inner(1800, false, true, None, 0, 0)
+    }
+
+    /// Start a tracker that warns the clients and names the size of the
+    /// swarm.
+    ///
+    /// The warning of a tracker is the only reason that the user gets
+    /// when the tracker is not happy with the client, and the size of
+    /// the swarm is what the tracker knows about it.
+    pub fn warning(message: &str, seeders: u64, leechers: u64) -> Tracker {
+        Tracker::start_inner(
+            1800,
+            false,
+            false,
+            Some(message.to_string()),
+            seeders,
+            leechers,
+        )
     }
 
     /// Start the tracker with the given behaviour.
-    fn start_inner(interval: u64, refuse: bool, hang: bool) -> Tracker {
+    fn start_inner(
+        interval: u64,
+        refuse: bool,
+        hang: bool,
+        warning: Option<String>,
+        complete: u64,
+        incomplete: u64,
+    ) -> Tracker {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -88,8 +112,11 @@ impl Tracker {
             Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_events = Arc::clone(&events);
         let thread_announcements = Arc::clone(&announcements);
+        let thread_complete = complete;
+        let thread_incomplete = incomplete;
         let thread_requested = Arc::clone(&requested);
         let thread_release = Arc::clone(&release);
+        let thread_warning = warning;
         let handle = std::thread::spawn(move || {
             // The peers that announced themselves, by their address.
             let mut peers: Vec<[u8; 6]> = Vec::new();
@@ -163,12 +190,35 @@ impl Tracker {
                     .copied()
                     .filter(|known| Some(*known) != peer)
                     .collect();
+                // The keys of the dictionary of the answer are written
+                // in the order of their bytes: the format asks for it.
                 let mut body = Vec::new();
                 body.push(b'd');
+                // The size of the swarm: the number of the peers that
+                // have the whole content and the number of the peers
+                // that have a part of it.
+                if thread_complete > 0 {
+                    body.extend_from_slice(
+                        format!("8:completei{thread_complete}e").as_bytes(),
+                    );
+                }
+                if thread_incomplete > 0 {
+                    body.extend_from_slice(
+                        format!("10:incompletei{thread_incomplete}e").as_bytes(),
+                    );
+                }
                 body.extend_from_slice(format!("8:intervali{interval}e").as_bytes());
                 body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
                 for known in &others {
                     body.extend_from_slice(known);
+                }
+                // The warning of the tracker: the client has to show it
+                // to the user.
+                if let Some(warning) = &thread_warning {
+                    body.extend_from_slice(
+                        format!("15:warning message{}:", warning.len()).as_bytes(),
+                    );
+                    body.extend_from_slice(warning.as_bytes());
                 }
                 body.push(b'e');
                 let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
