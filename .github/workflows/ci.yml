@@ -97,6 +97,16 @@ jobs:
             exit 1
           }
 
+      - name: Publish the lockfile of the build
+        uses: actions/upload-artifact@v4
+        with:
+          # The lockfile pins the versions of the dependencies of the
+          # build.  It is published with the build so that a run of the
+          # pipeline can be reproduced with the very same versions.
+          name: cargo-lock
+          path: core/Cargo.lock
+          if-no-files-found: error
+
       - name: Build the release of the workspace
         working-directory: core
         run: |
