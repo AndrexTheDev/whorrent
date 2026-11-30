@@ -22,7 +22,8 @@
 //! JSON document was.
 
 use crate::error::{Error, Result};
-use crate::node::{ChunkData, Message, ResponsePayload};
+use crate::node::{ChunkData, Message, RequestPayload, ResponsePayload};
+use crate::transport::{NodeAddr, NodeId, NodeInfo, ONION_HOST_LEN};
 
 /// Tag that introduces the compact format.
 ///
@@ -50,6 +51,26 @@ const KIND_DESCRIPTOR: u8 = 0x03;
 const KIND_OK: u8 = 0x04;
 /// A compact error message.
 const KIND_ERROR: u8 = 0x05;
+/// A compact message that carries the answer of a blind query.
+///
+/// The answer of a blind query is the block of one bucket of the keyword
+/// directory, and the block is the biggest answer of the protocol: it is
+/// carried as raw bytes, exactly like the chunks of a content.
+const KIND_BLIND_ANSWER: u8 = 0x06;
+/// A compact request that carries a blind query.
+///
+/// The request of a blind query carries one scalar per slot (or per
+/// bucket), so it is the biggest request of the protocol as well.  The
+/// kinds of the requests live in their own range, so that a request and
+/// an answer can never be mixed up.
+const KIND_REQ_BLIND_QUERY: u8 = 0x10;
+
+/// Length of the header of a compact request.
+///
+/// The header carries the tag, the kind, the identifier of the request,
+/// the wire version, the ephemeral key of the sender and the number of
+/// hops of the reply path.
+const REQUEST_HEADER_LEN: usize = 2 + 8 + 1 + 32 + 2;
 
 /// Largest number of bytes that a single length field can describe.
 const MAX_FIELD_LEN: usize = u32::MAX as usize;
@@ -127,6 +148,75 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
             payload: ResponsePayload::Ok,
             ..
         } => Ok(vec![COMPACT_TAG, KIND_OK]),
+        Message::Response {
+            payload: ResponsePayload::BlindAnswer { answer },
+            ..
+        } => {
+            // The answer of a blind query is the block of one bucket of
+            // the keyword directory.  The block is bounded by the
+            // protocol, and a peer that announces a bigger one is
+            // refused instead of making the receiver reserve the memory
+            // of the whole block.
+            if answer.len() > crate::discovery::MAX_BLIND_ANSWER {
+                return Err(Error::InvalidArgument(
+                    "the answer of the blind query is too large".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(6 + answer.len());
+            out.push(COMPACT_TAG);
+            out.push(KIND_BLIND_ANSWER);
+            out.extend_from_slice(&(answer.len() as u32).to_be_bytes());
+            out.extend_from_slice(answer);
+            Ok(out)
+        }
+        Message::Request {
+            session_pub,
+            reply_path,
+            request_id,
+            payload: RequestPayload::BlindQuery { kind, scalars },
+            wire_version,
+        } => {
+            // The blind query carries one scalar per slot (or per bucket)
+            // of the index.  A JSON array of bytes would spend up to four
+            // characters per scalar, so the query travels as raw bytes,
+            // exactly like the answer of it.
+            if scalars.len() > crate::discovery::MAX_BLIND_SCALARS {
+                return Err(Error::InvalidArgument(
+                    "the blind query is too large".into(),
+                ));
+            }
+            if reply_path.len() > crate::node::MAX_REPLY_PATH {
+                return Err(Error::InvalidArgument(
+                    "the reply path is too long".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(
+                REQUEST_HEADER_LEN + reply_path.len() * (64 + ONION_HOST_LEN + 3) + scalars.len(),
+            );
+            out.push(COMPACT_TAG);
+            out.push(KIND_REQ_BLIND_QUERY);
+            out.extend_from_slice(&request_id.to_be_bytes());
+            out.push(*wire_version);
+            out.extend_from_slice(session_pub);
+            out.extend_from_slice(&(reply_path.len() as u16).to_be_bytes());
+            for hop in reply_path {
+                out.extend_from_slice(hop.node_id.as_bytes());
+                out.extend_from_slice(&hop.public_key);
+                let host = hop.addr.host.as_bytes();
+                if host.len() > ONION_HOST_LEN {
+                    return Err(Error::InvalidArgument(
+                        "the address of a hop of the reply path is too long".into(),
+                    ));
+                }
+                out.push(host.len() as u8);
+                out.extend_from_slice(host);
+                out.extend_from_slice(&hop.addr.port.to_be_bytes());
+            }
+            out.push(*kind);
+            out.extend_from_slice(&(scalars.len() as u32).to_be_bytes());
+            out.extend_from_slice(scalars);
+            Ok(out)
+        }
         Message::Error { message, .. } => {
             if message.len() > MAX_FIELD_LEN {
                 return Err(Error::InvalidArgument("the message is too long".into()));
@@ -151,6 +241,17 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
 pub fn decode(plaintext: &[u8], request_id: u64) -> Result<Message> {
     if plaintext.first() == Some(&COMPACT_TAG) {
         return decode_compact(plaintext, request_id);
+    }
+    Ok(serde_json::from_slice(plaintext)?)
+}
+
+/// Decode a request that arrived in the tunnel.
+///
+/// Both formats are accepted.  The compact one is recognised by its tag,
+/// everything else is a JSON document of the first protocol version.
+pub fn decode_request(plaintext: &[u8]) -> Result<Message> {
+    if plaintext.first() == Some(&COMPACT_TAG) {
+        return decode_compact_request(plaintext);
     }
     Ok(serde_json::from_slice(plaintext)?)
 }
@@ -316,6 +417,35 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             request_id,
             payload: ResponsePayload::Ok,
         }),
+        KIND_BLIND_ANSWER => {
+            if raw.len() < 6 {
+                return Err(Error::Protocol(
+                    "the compact blind answer is truncated".into(),
+                ));
+            }
+            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes"));
+            // The announced length comes from the network.  It is
+            // compared against the bound of the protocol first, so that a
+            // peer cannot make the receiver reserve the memory of a
+            // block that the protocol does not allow.
+            if len > crate::discovery::MAX_BLIND_ANSWER as u32 {
+                return Err(Error::Protocol(format!(
+                    "the blind answer announces {len} bytes, at most {} are allowed",
+                    crate::discovery::MAX_BLIND_ANSWER
+                )));
+            }
+            if !describes(raw.len() - 6, len) {
+                return Err(Error::Protocol(
+                    "the compact blind answer does not have the announced length".into(),
+                ));
+            }
+            Ok(Message::Response {
+                request_id,
+                payload: ResponsePayload::BlindAnswer {
+                    answer: raw[6..].to_vec(),
+                },
+            })
+        }
         KIND_ERROR => {
             if raw.len() < 6 {
                 return Err(Error::Protocol("the compact error is truncated".into()));
@@ -340,6 +470,105 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             "unknown compact message kind {other}"
         ))),
     }
+}
+
+/// Decode a request of the compact format.
+///
+/// Only the blind query has a compact form: it is the only request that
+/// carries bulk data.  Every other request is a JSON document, and a peer
+/// of the first protocol version does not know the compact form at all.
+fn decode_compact_request(raw: &[u8]) -> Result<Message> {
+    if raw.len() < 2 {
+        return Err(Error::Protocol("the compact request is truncated".into()));
+    }
+    if raw[1] != KIND_REQ_BLIND_QUERY {
+        return Err(Error::Protocol(format!(
+            "unknown compact request kind {}",
+            raw[1]
+        )));
+    }
+    if raw.len() < REQUEST_HEADER_LEN {
+        return Err(Error::Protocol("the compact request is truncated".into()));
+    }
+    let request_id = u64::from_be_bytes(raw[2..10].try_into().expect("8 bytes"));
+    let wire_version = raw[10];
+    let mut session_pub = [0u8; 32];
+    session_pub.copy_from_slice(&raw[11..43]);
+    let path_len = u16::from_be_bytes([raw[43], raw[44]]) as usize;
+    // The number of hops of the reply path comes from the network.  It is
+    // checked before anything is read, so that a peer cannot make the
+    // receiver walk a path of thousands of hops.
+    if path_len > crate::node::MAX_REPLY_PATH {
+        return Err(Error::Protocol(format!(
+            "the reply path has {path_len} hops, at most {} are allowed",
+            crate::node::MAX_REPLY_PATH
+        )));
+    }
+    let mut offset = REQUEST_HEADER_LEN;
+    let mut reply_path: Vec<NodeInfo> = Vec::with_capacity(path_len);
+    for _ in 0..path_len {
+        // The node id, the public key and the length of the host.
+        if !fits(raw.len() - offset, 65) {
+            return Err(Error::Protocol("the compact request is truncated".into()));
+        }
+        let mut node_id = [0u8; 32];
+        node_id.copy_from_slice(&raw[offset..offset + 32]);
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(&raw[offset + 32..offset + 64]);
+        let host_len = raw[offset + 64] as usize;
+        offset += 65;
+        // The host of a hop is bounded by the length that the header of
+        // an onion layer allows.
+        if host_len > ONION_HOST_LEN {
+            return Err(Error::Protocol(
+                "the host of a hop of the reply path is too long".into(),
+            ));
+        }
+        if !fits(raw.len() - offset, host_len as u32 + 2) {
+            return Err(Error::Protocol("the compact request is truncated".into()));
+        }
+        let host = std::str::from_utf8(&raw[offset..offset + host_len])
+            .map_err(|_| Error::Protocol("the host of a hop is not utf-8".into()))?
+            .to_string();
+        offset += host_len;
+        let port = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
+        offset += 2;
+        reply_path.push(NodeInfo {
+            node_id: NodeId(node_id),
+            public_key,
+            addr: NodeAddr::new(host, port),
+        });
+    }
+    if !fits(raw.len() - offset, 5) {
+        return Err(Error::Protocol("the compact request is truncated".into()));
+    }
+    let kind = raw[offset];
+    offset += 1;
+    let scalars_len = u32::from_be_bytes(raw[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+    offset += 4;
+    // The number of scalars decides how much memory the receiver has to
+    // keep.  It is bounded by the protocol before it is used.
+    if scalars_len > crate::discovery::MAX_BLIND_SCALARS {
+        return Err(Error::Protocol(format!(
+            "the blind query carries {scalars_len} scalars, at most {} are allowed",
+            crate::discovery::MAX_BLIND_SCALARS
+        )));
+    }
+    if !describes(raw.len() - offset, scalars_len as u32) {
+        return Err(Error::Protocol(
+            "the compact request does not have the announced length".into(),
+        ));
+    }
+    Ok(Message::Request {
+        session_pub,
+        reply_path,
+        request_id,
+        payload: RequestPayload::BlindQuery {
+            kind,
+            scalars: raw[offset..].to_vec(),
+        },
+        wire_version,
+    })
 }
 
 #[cfg(test)]
@@ -653,6 +882,109 @@ mod tests {
     }
 
     #[test]
+    fn a_blind_query_survives_the_round_trip() {
+        // The blind query is the biggest request of the protocol: it
+        // carries one scalar per slot (or per bucket) of the index.  It
+        // travels as raw bytes, exactly like the answer of it, so that a
+        // query of a large index still fits into a message of the
+        // transport.
+        let scalars: Vec<u8> = (0..4096u32).map(|index| (index % 251) as u8).collect();
+        let message = Message::Request {
+            session_pub: [7u8; 32],
+            reply_path: vec![NodeInfo {
+                node_id: NodeId([3u8; 32]),
+                public_key: [4u8; 32],
+                addr: NodeAddr::new("127.0.0.1", 4242),
+            }],
+            request_id: 77,
+            payload: RequestPayload::BlindQuery {
+                kind: 8,
+                scalars: scalars.clone(),
+            },
+            wire_version: WIRE_VERSION,
+        };
+        let compact = encode(&message).expect("the message can be encoded");
+        let json = serde_json::to_vec(&message).expect("the message can be encoded");
+        assert!(
+            compact.len() * 2 < json.len(),
+            "the compact format has to be much smaller: {} against {}",
+            compact.len(),
+            json.len()
+        );
+        match decode_request(&compact).expect("the message can be decoded") {
+            Message::Request {
+                session_pub,
+                reply_path,
+                request_id,
+                payload: RequestPayload::BlindQuery { kind, scalars: decoded },
+                wire_version,
+            } => {
+                assert_eq!(request_id, 77);
+                assert_eq!(session_pub, [7u8; 32]);
+                assert_eq!(wire_version, WIRE_VERSION);
+                assert_eq!(kind, 8);
+                assert_eq!(decoded, scalars);
+                assert_eq!(reply_path.len(), 1);
+                assert_eq!(reply_path[0].node_id, NodeId([3u8; 32]));
+                assert_eq!(reply_path[0].public_key, [4u8; 32]);
+                assert_eq!(reply_path[0].addr.port, 4242);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_blind_answer_survives_the_round_trip() {
+        // The answer of a blind query is the block of one bucket of the
+        // keyword directory, and it is carried as raw bytes as well.
+        let answer: Vec<u8> = (0..4096u32).map(|index| (index % 251) as u8).collect();
+        let message = Message::Response {
+            request_id: 5,
+            payload: ResponsePayload::BlindAnswer {
+                answer: answer.clone(),
+            },
+        };
+        let compact = encode(&message).expect("the message can be encoded");
+        match decode(&compact, 5).expect("the message can be decoded") {
+            Message::Response {
+                payload: ResponsePayload::BlindAnswer { answer: decoded },
+                ..
+            } => {
+                assert_eq!(decoded, answer);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_truncated_blind_query_is_refused() {
+        // Every byte of a request is chosen by the peer that sends it.
+        // The decoder has to refuse a truncated one instead of slicing
+        // out of the message.
+        let message = Message::Request {
+            session_pub: [7u8; 32],
+            reply_path: vec![NodeInfo {
+                node_id: NodeId([3u8; 32]),
+                public_key: [4u8; 32],
+                addr: NodeAddr::new("127.0.0.1", 4242),
+            }],
+            request_id: 77,
+            payload: RequestPayload::BlindQuery {
+                kind: 8,
+                scalars: vec![1u8; 64],
+            },
+            wire_version: WIRE_VERSION,
+        };
+        let compact = encode(&message).expect("the message can be encoded");
+        for length in 0..compact.len() {
+            assert!(
+                decode_request(&compact[..length]).is_err(),
+                "a truncated request of {length} bytes must not be accepted"
+            );
+        }
+    }
+
+    #[test]
     fn a_malformed_message_never_panics() {
         // Every byte of a message is chosen by the peer that sends it.
         // The decoder has to refuse all of them with an ordinary error
@@ -678,8 +1010,10 @@ mod tests {
             raw[0] = COMPACT_TAG;
             // The decoder may accept the message or refuse it, but it must
             // not panic: a peer that sends nonsense must not be able to
-            // stop the receiver.
+            // stop the receiver.  The same holds for the decoder of the
+            // requests.
             let _ = decode(&raw, 1);
+            let _ = decode_request(&raw);
         }
     }
 }

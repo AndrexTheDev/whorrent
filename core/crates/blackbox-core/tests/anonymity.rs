@@ -18,6 +18,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use blackbox_core::discovery::{
+    IndexSlot, OverlayShard, PirBackend, ShardDb, ShardHandler, KEYWORD_ENTRY_LEN,
+};
+use blackbox_core::net::{Net, SimNetwork};
+use blackbox_core::node::{Node, NodeConfig};
+use blackbox_core::transport::{LatencyPolicy, NodeId, PaddingPolicy};
 
 /// The root of the workspace.
 fn workspace() -> PathBuf {
@@ -196,6 +205,168 @@ fn the_discovery_plane_does_not_hand_out_the_catalogue() {
             );
         }
     }
+}
+
+/// Build a small overlay: a directory, a shard, a client and the relays.
+fn overlay_for_the_blind_query() -> (SimNetwork, Vec<Arc<Node>>, Arc<Node>, Arc<Node>) {
+    let network = SimNetwork::new([23u8; 32]);
+    let config = NodeConfig {
+        padding: PaddingPolicy::None,
+        latency: LatencyPolicy::Immediate,
+        safety_hops: 2,
+        private_hops: 1,
+        request_timeout: Duration::from_secs(4),
+    };
+    // Nine nodes: the directory, the shard, the client and six relays.
+    // The relays are the ones that carry the blind query, so there is
+    // always a spare one for the safety route and for the reply path.
+    let mut nodes: Vec<Arc<Node>> = Vec::new();
+    for index in 0..9u8 {
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let mut seed = [0u8; 32];
+        seed[0] = index;
+        let node = Node::new(
+            Arc::new(handle) as Arc<dyn Net>,
+            addr,
+            config.clone(),
+            seed,
+        )
+        .expect("the node is built");
+        nodes.push(Arc::new(node));
+    }
+    let directory = nodes[0].clone();
+    let shard = nodes[1].clone();
+    let client = nodes[8].clone();
+    for node in &nodes {
+        node.set_directory(directory.identity.info.clone());
+        for other in &nodes {
+            node.add_node(other.identity.info.clone());
+        }
+    }
+    for node in &nodes {
+        directory.register_node(node.identity.info.clone());
+    }
+    // The test runs single threaded: while a request is pending the pump
+    // drives the network of the sibling nodes.
+    {
+        let handles = nodes.clone();
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        for node in &nodes {
+            node.set_pump(pump.clone());
+        }
+    }
+    (network, nodes, shard, client)
+}
+
+#[test]
+fn the_blind_query_travels_through_the_overlay() {
+    // The operator of a shard must not learn the address of the client.
+    // It sees the address of a relay: the blind query travels over a
+    // compiled private route, exactly like the chunks of a content.
+    //
+    // The regression builds a small overlay, asks a shard for the block
+    // of a bucket and reads the log of the simulated network: the shard
+    // has to be reached by a relay, and the client must never talk to it
+    // directly.
+    let (network, nodes, shard_node, client) = overlay_for_the_blind_query();
+
+    // The shard holds a small index and answers the blind queries of it.
+    let mut slots = Vec::new();
+    let mut keywords = std::collections::HashMap::new();
+    for index in 0..8u32 {
+        slots.push(IndexSlot::new(
+            [index as u8; blackbox_core::torrent::CONTENT_ID_LEN],
+            [index as u8; 16],
+            NodeId::from_public_key(&[index as u8; 32]),
+            [index as u8; 32],
+            1024 * index as u64,
+            0,
+        ));
+        keywords.insert(format!("file{index}"), index);
+    }
+    let db = Arc::new(ShardDb::build(slots, &keywords));
+    shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
+
+    // The shard publishes a private route.  The blind query travels over
+    // it, so the operator of the shard is reached by a relay.
+    let route = shard_node
+        .publish_private_route(1)
+        .expect("the shard publishes its route");
+    client
+        .refresh_routing_table()
+        .expect("the routing table is refreshed");
+    let private = client
+        .fetch_private_route(route.route_id)
+        .expect("the route of the shard is fetched");
+
+    let backend = Arc::new(OverlayShard::new(
+        client.clone(),
+        shard_node.identity.info.clone(),
+    ));
+    backend.set_route(private);
+
+    // Only the traffic of the query itself is of interest here.
+    network.clear_log();
+    let scalars = vec![7u8; db.bucket_count()];
+    let answer = backend
+        .blind_keyword_query(&scalars)
+        .expect("the shard answers the blind query");
+    assert_eq!(
+        answer.len(),
+        db.bucket_capacity() * KEYWORD_ENTRY_LEN,
+        "the answer is the block of one bucket"
+    );
+
+    let log = network.log();
+    let client_addr = client.identity.info.addr.clone();
+    let shard_addr = shard_node.identity.info.addr.clone();
+    let direct = log
+        .iter()
+        .filter(|record| record.from == client_addr && record.to == shard_addr)
+        .count();
+    assert_eq!(
+        direct, 0,
+        "the client must not talk to the shard directly: the operator of the \
+         shard would learn its address"
+    );
+    let inbound: Vec<_> = log.iter().filter(|record| record.to == shard_addr).collect();
+    assert!(
+        !inbound.is_empty(),
+        "the shard has to be reached at all: the blind query has to arrive"
+    );
+    for record in &inbound {
+        assert_ne!(
+            record.from, client_addr,
+            "the shard has to be reached by a relay and not by the client"
+        );
+        // The relay is a node of the overlay and not the client.
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.identity.info.addr == record.from),
+            "the shard is only reached by the nodes of the overlay"
+        );
+    }
+}
+
+#[test]
+fn the_engine_does_not_ask_a_shard_over_tcp() {
+    // The blind query of the client travels through the overlay.  A
+    // client that asks a shard over TCP hands its address to the operator
+    // of the shard, and the operator of the shard can link every query of
+    // the client together.
+    let text = fs::read_to_string(workspace().join("crates/blackbox-core/src/engine.rs"))
+        .expect("the engine has to be readable");
+    assert!(
+        !text.contains("TcpShard"),
+        "the engine asks its shards over the overlay and not over TCP: the \
+         operator of a shard must not see the address of the client"
+    );
 }
 
 #[test]

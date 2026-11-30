@@ -161,13 +161,19 @@ whole catalogue.  The catalogue is therefore expensive to collect and not
 invisible while it is collected; the *interest* of a client that searches
 for one word stays hidden either way.
 
-The blind query hides the **keyword** and nothing else.  A shard is
-reached over TCP today, so the operator of a shard sees the address of the
-client, the size of the query and the time of the query.  The keyword stays
-hidden, but the address does not, and an operator that keeps it can link
-every query of the same client together.  The blind query has to travel
-inside the overlay, the way the chunks travel; the
-[roadmap](#roadmap) names that work.
+The blind query hides the **keyword** and nothing else, but it does not
+cost the address of the client any more.  The query travels **inside the
+overlay**, the way the chunks travel: the client sends it over a compiled
+private route, so the operator of a shard sees the address of a *relay* and
+not the address of the client.  The operator still sees the size of the
+query and the time of it, and it can link the queries that travel over the
+same relay together — but it cannot link them to the client that asked for
+them.
+
+A shard that is operated *outside* of the overlay and reached over TCP —
+the protocol of the command line tool `blackbox-node search` — still sees
+the address of the client.  The client of the application takes the path of
+the overlay.
 
 The operators are not trusted to be well behaved.  The size of the index is
 a number of the shard, and it decides the size of the blind query (one
@@ -368,7 +374,11 @@ configuration that asks for a million nodes would reserve a million keys and
 queues — neither is a value the engine honours.  A configuration that asks
 for fewer than two index shards is refused as well: the split PIR is only
 private with two independent operators, and a client that was raised to two
-shards in silence would believe in a privacy it does not have.
+shards in silence would believe in a privacy it does not have.  Every index
+shard needs a node of the overlay of its own — the blind query travels
+through the overlay, and a shard that was reached directly would see the
+address of the client — so an overlay that is too small for its shards is
+refused with a reason as well.
 
 The engine also refuses a configuration that asks it to run without its
 in-process overlay (`overlay: false`): the directory answers the blind
@@ -758,6 +768,9 @@ The transport and the store have their own regressions, they are part of
 | `wire::tests::a_descriptor_with_an_unknown_flag_is_refused` | an unknown flag of the compact format is refused |
 | `wire::tests::a_message_that_announces_the_largest_length_is_refused` | a peer that announces `0xffffffff` bytes is refused: on a 32 bit target the length used to be added to the offset of the message, and the addition wrapped around |
 | `wire::tests::a_malformed_message_never_panics` | the bytes of a message are chosen by the peer that sends it, and none of them makes the decoder slice out of the message |
+| `wire::tests::a_blind_query_survives_the_round_trip` | the blind query is the biggest request of the protocol: it travels as raw bytes instead of as a JSON array, and the bytes survive the round trip |
+| `wire::tests::a_blind_answer_survives_the_round_trip` | the answer of a blind query is the block of one bucket, and it travels as raw bytes as well |
+| `wire::tests::a_truncated_blind_query_is_refused` | a truncated blind query is refused instead of being sliced out of the message |
 | `node::tests::the_compact_format_is_negotiated` | a peer of the first protocol version still gets the JSON answer, a peer that announces the compact format gets the cheap one |
 | `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
 | `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
@@ -798,6 +811,8 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_directory_with_too_many_buckets_is_refused` | the number of buckets is the length of the blind keyword query: a shard that announces a huge number of buckets is refused before anything is allocated |
 | `discovery::tests::a_shard_that_announces_another_layout_of_the_directory_is_refused` | the shards have to cut the directory in the same way, or the combination of their answers is a mixture and the keyword of the client is not found in it |
 | `blackbox-node::tests::the_shard_does_not_hand_out_the_catalogue_of_the_overlay` | the operations of the first version of the protocol are gone: a client that asks a shard for the keyword directory or for the slot of a keyword hash gets nothing at all |
+| `anonymity::tests::the_blind_query_travels_through_the_overlay` | the operator of a shard is reached by a relay and never by the client: the blind query does not hand the address of the client to the operator |
+| `anonymity::tests::the_engine_does_not_ask_a_shard_over_tcp` | the engine asks its shards over the overlay and not over TCP: a shard that is reached directly would see the address of the client |
 | `anonymity::tests::the_discovery_plane_does_not_hand_out_the_catalogue` | the sources carry no path that would hand the catalogue of the overlay to anybody, and no lookup by the hash of a keyword |
 | `anonymity::tests::a_configuration_cannot_ask_for_a_single_operator` | the configuration has no mode for a single operator: a caller that asks for one is told that the mode does not exist |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
@@ -933,15 +948,18 @@ These are not footnotes, they are the most important part of this document.
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-9. **The operator of an index shard learns the address of the client.**
-   The blind query hides the **keyword**: a shard sees a vector that is
-   distributed independently of what was asked for.  It sees everything
-   else.  A shard is reached over TCP today, so the operator sees the
-   address of the client, the size of the query and the time of the
-   query; the address is the strongest of the three, because an operator
-   that keeps it can link every query of the same client together.  The
-   blind query has to travel inside the overlay, the way the chunks
-   travel, and that is not implemented yet.
+9. **The operator of an index shard does not see the address of the
+   client, but it sees the address of a relay.**  The blind query hides
+   the **keyword**: a shard sees a vector that is distributed
+   independently of what was asked for.  It sees everything else.  The
+   query travels inside the overlay, over a compiled private route, so the
+   operator of the shard sees the address of the relay that carried it,
+   the size of the query and the time of the query.  An operator that
+   keeps the address of a relay can link the queries that travel over that
+   relay together — it cannot link them to the client that asked for them.
+   A shard that is operated outside of the overlay and reached over TCP
+   still sees the address of the client: that is the path of the command
+   line tool `blackbox-node search`.
 10. **The content distribution of the overlay is not implemented.**
    There is no swarming, no piece selection and no incentive mechanism
    there; a single seeder serves the chunks.  A swarm is not only a
@@ -1080,7 +1098,7 @@ text claims something that the client does not do.
 
 | Property | How | Limit |
 |---|---|---|
-| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators, and the operator still sees the address of the client and the traffic pattern |
+| The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators, and the operator still sees the address of a relay and the traffic pattern |
 | The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
 | The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |

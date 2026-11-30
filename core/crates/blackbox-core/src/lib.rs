@@ -34,8 +34,9 @@
 //! provider it downloads from, and the directory knows the receiver of
 //! every route it hands out.  The operator of the first hop of a route
 //! sees the address of the client.  The operator of an index shard sees
-//! the address of the client, the size of the query and the time of it;
-//! only the keyword is hidden.
+//! the address of a relay, the size of the query and the time of it: the
+//! blind query travels through the overlay, and only the keyword stays
+//! hidden from the shard.
 //!
 //! The crate has no runtime specific dependencies, so the same code runs on
 //! Android (through the JNI bridge in `blackbox-ffi`), on the command line and

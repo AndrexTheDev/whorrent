@@ -175,6 +175,18 @@ pub enum RequestPayload {
     /// Ping used for liveness checks of the *directory* only (never towards a
     /// private route hop, see the QA scenario "liveness ping leak").
     DirectoryPing,
+    /// A blind query for the index of a shard.
+    ///
+    /// The query travels inside the overlay, the way the chunks travel:
+    /// the operator of a shard sees the address of a relay and not the
+    /// address of the client.  The operation is named by `kind`, and the
+    /// scalars are the random vector of the blind query.
+    BlindQuery {
+        /// The operation of the shard that is asked.
+        kind: u8,
+        /// The scalars of the blind query.
+        scalars: Vec<u8>,
+    },
 }
 
 /// Response payloads exchanged inside the tunnel.
@@ -217,6 +229,15 @@ pub enum ResponsePayload {
     },
     /// Acknowledgement.
     Ok,
+    /// The answer of a blind query of a shard.
+    ///
+    /// The answer is the raw answer of the shard: the number of the slots,
+    /// a commitment, the public parameters of the keyword directory or the
+    /// block of a bucket of the blind query.
+    BlindAnswer {
+        /// The raw answer of the shard.
+        answer: Vec<u8>,
+    },
 }
 
 /// A message exchanged inside the tunnel.
@@ -985,7 +1006,13 @@ impl Node {
     }
 
     fn send_message(&self, hops: &[RouteHop], message: &Message) -> Result<()> {
-        let payload = serde_json::to_vec(message)?;
+        // The compact format carries the bulk data as raw bytes.  A
+        // message that the compact format does not know - the requests of
+        // the first protocol version - falls back to the JSON document.
+        let payload = match wire::encode(message) {
+            Ok(payload) => payload,
+            Err(_) => serde_json::to_vec(message)?,
+        };
         let frame = Frame {
             channel: CONTROL_CHANNEL,
             kind: FrameKind::Control,
@@ -1138,7 +1165,11 @@ impl Node {
             // timed out long ago, it is dropped silently.
             return Ok(());
         }
-        let message: Message = serde_json::from_slice(&payload)?;
+        // The request arrives either as a compact document or as the JSON
+        // document of the first protocol version.  Both are accepted, so
+        // that a client of the second generation and a peer of the first
+        // one can talk to each other.
+        let message = wire::decode_request(&payload)?;
         match message {
             Message::Request {
                 session_pub,
@@ -1319,6 +1350,19 @@ impl Node {
                 Ok(ResponsePayload::Nodes { nodes })
             }
             RequestPayload::DirectoryPing => Ok(ResponsePayload::Ok),
+            // The number of scalars of a blind query decides how much
+            // memory the answer of it needs.  A query that announces more
+            // scalars than the protocol allows is refused here, before
+            // the handler of the node sees it.
+            RequestPayload::BlindQuery { scalars, .. }
+                if scalars.len() > crate::discovery::MAX_BLIND_SCALARS =>
+            {
+                Err(Error::Protocol(format!(
+                    "the blind query carries {} scalars, at most {} are allowed",
+                    scalars.len(),
+                    crate::discovery::MAX_BLIND_SCALARS
+                )))
+            }
             other => {
                 let handler = crate::guard::lock(&self.handler).clone();
                 match handler {

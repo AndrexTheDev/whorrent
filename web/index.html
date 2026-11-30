@@ -56,9 +56,10 @@
         <div class="card">
             <h2>Discovery</h2>
             <p class="hint">Metadata lookups are information theoretically blind against every
-                single shard - the keyword stays hidden, the address of the client does not.
-                The catalogue of the overlay is never handed out, though a client that walks
-                every bucket can rebuild it for itself.</p>
+                single shard - the keyword stays hidden, and the query travels through the
+                overlay, so a shard sees a relay and not your address. The catalogue of the
+                overlay is never handed out, though a client that walks every bucket can
+                rebuild it for itself.</p>
             <dl id="privacy-discovery" class="facts"></dl>
         </div>
         <div class="card">

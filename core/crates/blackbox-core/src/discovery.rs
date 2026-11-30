@@ -62,18 +62,20 @@
 //!
 //! # What the operator of a shard does learn
 //!
-//! The keyword stays hidden, and the rest does not.  A shard that is
-//! reached over TCP — and that is how a shard is reached today, see
-//! [`TcpShard`] — sees the **address** of the client, the size of the
-//! query and the time of the query.  The address is the strongest of the
-//! three: an operator that keeps it can link every query of the same
-//! client together, and it knows which client asked for what size of
-//! query at what time.
+//! The keyword stays hidden, and the rest does not.  The blind query
+//! travels **inside** the overlay, the way the chunks travel: the client
+//! sends it over a compiled private route, so the operator of a shard
+//! sees the **address of a relay** and not the address of the client.
+//! The operator still sees the size of the query and the time of it, and
+//! an operator that keeps the address of a relay can link the queries
+//! that travel over the same relay together - but it cannot link them
+//! to the client that asked for them.
 //!
-//! The blind query therefore has to travel **inside** the overlay, the way
-//! the chunks travel: the operator of a shard would then see the address
-//! of a relay and not the address of the client.  That is not implemented
-//! yet, and the roadmap of the project names it.
+//! A shard that is reached over TCP - see [`TcpShard`], the protocol of
+//! a shard that is operated outside of the overlay - sees the address of
+//! the client itself.  That is the path of the command line tool
+//! `blackbox-node search`; the client of the application takes the path
+//! of the [`OverlayShard`].
 //!
 //! A single server PIR cannot achieve information theoretic privacy without
 //! server side preprocessing (see the literature on FrodoPIR / InsPIRe), so
@@ -91,6 +93,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{sha3_512, SeededRng};
 use crate::error::{Error, Result};
+use crate::node::{Message, Node, RequestHandler, RequestPayload, ResponsePayload};
+use crate::transport::{NodeInfo, PrivateRoute};
 
 /// Size of one index slot in bytes.
 pub const SLOT_LEN: usize = 160;
@@ -144,6 +148,52 @@ pub const SHARD_MAGIC: &[u8; 4] = b"WPR2";
 pub const MAX_INDEX_SLOTS: usize = 1 << 20;
 /// Size of the piece that a framed body is read in.
 pub const FRAME_PIECE: usize = 64 * 1024;
+
+/// The number of slots of the index.
+///
+/// The operation answers with the number of slots of the shard, and it
+/// takes no payload.
+pub const OP_SLOT_COUNT: u8 = 0x01;
+/// The blind query over the slots of the index.
+///
+/// The operation answers with the slot vector of the shard, masked with
+/// the scalars of the query.  It takes one scalar per slot.
+pub const OP_BLIND_SLOT_QUERY: u8 = 0x02;
+/// The commitment of the slot vector.
+///
+/// The operation answers with the digest of the slots, and it takes no
+/// payload.
+pub const OP_SLOT_COMMITMENT: u8 = 0x05;
+/// The public parameters of the keyword directory.
+///
+/// The operation answers with the number of buckets, the capacity of a
+/// bucket and the number of keywords, and it takes no payload.
+pub const OP_INDEX_PARAMETERS: u8 = 0x06;
+/// The commitment of the keyword directory.
+///
+/// The operation answers with the digest of the directory, and it takes no
+/// payload.
+pub const OP_DIRECTORY_COMMITMENT: u8 = 0x07;
+/// The blind query over the buckets of the keyword directory.
+///
+/// The operation answers with the block of one bucket of the shard,
+/// masked with the scalars of the query.  It takes one scalar per bucket.
+pub const OP_BLIND_KEYWORD_QUERY: u8 = 0x08;
+
+/// Largest number of scalars that one blind query may carry.
+///
+/// The number of scalars of a blind query is the number of slots (or the
+/// number of buckets) of the index.  It decides the size of the query and
+/// with it the memory that the receiver has to keep, so it is bounded
+/// before anything is allocated.
+pub const MAX_BLIND_SCALARS: usize = MAX_BUCKETS;
+
+/// Largest number of bytes that the answer of a blind query may carry.
+///
+/// The answer of a blind query over the buckets is the block of one
+/// bucket, and the block is as big as the capacity of a bucket allows.
+/// The answer over the slots is the slot vector, which is much smaller.
+pub const MAX_BLIND_ANSWER: usize = MAX_BUCKET_CAPACITY * KEYWORD_ENTRY_LEN;
 
 /// Read a framed body of a known length without trusting the length.
 ///
@@ -712,7 +762,7 @@ impl TcpShard {
 
 impl PirBackend for TcpShard {
     fn slot_count(&self) -> Result<usize> {
-        let raw = self.request(0x01, &[])?;
+        let raw = self.request(OP_SLOT_COUNT, &[])?;
         if raw.len() != 4 {
             return Err(Error::Protocol("shard returned a malformed slot count".into()));
         }
@@ -720,11 +770,11 @@ impl PirBackend for TcpShard {
     }
 
     fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
-        self.request(0x02, scalars)
+        self.request(OP_BLIND_SLOT_QUERY, scalars)
     }
 
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
-        let raw = self.request(0x05, &[])?;
+        let raw = self.request(OP_SLOT_COMMITMENT, &[])?;
         if raw.len() != SLOT_DIGEST_LEN {
             return Err(Error::Protocol(
                 "the shard returned a malformed slot commitment".into(),
@@ -736,7 +786,7 @@ impl PirBackend for TcpShard {
     }
 
     fn index_parameters(&self) -> Result<IndexParameters> {
-        let raw = self.request(0x06, &[])?;
+        let raw = self.request(OP_INDEX_PARAMETERS, &[])?;
         if raw.len() != 12 {
             return Err(Error::Protocol(
                 "the shard returned malformed index parameters".into(),
@@ -750,7 +800,7 @@ impl PirBackend for TcpShard {
     }
 
     fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
-        let raw = self.request(0x07, &[])?;
+        let raw = self.request(OP_DIRECTORY_COMMITMENT, &[])?;
         if raw.len() != SLOT_DIGEST_LEN {
             return Err(Error::Protocol(
                 "the shard returned a malformed directory commitment".into(),
@@ -762,7 +812,256 @@ impl PirBackend for TcpShard {
     }
 
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
-        self.request(0x08, scalars)
+        self.request(OP_BLIND_KEYWORD_QUERY, scalars)
+    }
+}
+
+/// The handler of a shard that is reached through the overlay.
+///
+/// The handler holds the database of the shard and answers the operations
+/// of the protocol.  The catalogue is never handed out: the handler only
+/// ever answers with the block of one bucket, with a commitment of the
+/// index or with one of the public parameters of it.  An operation that
+/// the protocol does not know is refused with a reason.
+pub struct ShardHandler {
+    db: Arc<ShardDb>,
+}
+
+impl ShardHandler {
+    /// Wrap a database.
+    pub fn new(db: Arc<ShardDb>) -> Self {
+        ShardHandler { db }
+    }
+
+    /// Answer one operation of the protocol.
+    fn answer(&self, kind: u8, scalars: &[u8]) -> Result<Vec<u8>> {
+        match kind {
+            OP_SLOT_COUNT => {
+                if !scalars.is_empty() {
+                    return Err(Error::Protocol(
+                        "the number of slots does not take a payload".into(),
+                    ));
+                }
+                Ok((self.db.slot_count() as u32).to_le_bytes().to_vec())
+            }
+            OP_BLIND_SLOT_QUERY => self.db.answer(scalars),
+            OP_SLOT_COMMITMENT => {
+                if !scalars.is_empty() {
+                    return Err(Error::Protocol(
+                        "the commitment of the slots does not take a payload".into(),
+                    ));
+                }
+                Ok(self.db.slot_digest().to_vec())
+            }
+            OP_INDEX_PARAMETERS => {
+                if !scalars.is_empty() {
+                    return Err(Error::Protocol(
+                        "the parameters of the index do not take a payload".into(),
+                    ));
+                }
+                let mut body = Vec::with_capacity(12);
+                body.extend_from_slice(&(self.db.bucket_count() as u32).to_le_bytes());
+                body.extend_from_slice(&(self.db.bucket_capacity() as u32).to_le_bytes());
+                body.extend_from_slice(&(self.db.keyword_count() as u32).to_le_bytes());
+                Ok(body)
+            }
+            OP_DIRECTORY_COMMITMENT => {
+                if !scalars.is_empty() {
+                    return Err(Error::Protocol(
+                        "the commitment of the directory does not take a payload".into(),
+                    ));
+                }
+                Ok(self.db.directory_digest().to_vec())
+            }
+            OP_BLIND_KEYWORD_QUERY => self.db.answer_buckets(scalars),
+            other => Err(Error::Unsupported(format!(
+                "the shard does not know the operation 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+impl RequestHandler for ShardHandler {
+    fn handle(
+        &self,
+        _node: &Node,
+        _session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        match payload {
+            RequestPayload::BlindQuery { kind, scalars } => {
+                let answer = self.answer(*kind, scalars)?;
+                Ok(ResponsePayload::BlindAnswer { answer })
+            }
+            other => Err(Error::Unsupported(format!(
+                "the shard does not handle {other:?}"
+            ))),
+        }
+    }
+}
+
+/// A shard that is reached through the private overlay.
+///
+/// The blind query travels inside the tunnel of the overlay, the way the
+/// chunks of a content travel: the operator of the shard sees the
+/// address of a relay and not the address of the client.
+///
+/// The shard is reached over a **private route** that the operator
+/// published in the directory.  A route is needed: a query that went
+/// straight to the operator would tell it the address of the client.
+pub struct OverlayShard {
+    /// The node of the client.
+    node: Arc<Node>,
+    /// The node of the operator of the shard.
+    target: NodeInfo,
+    /// The private route of the operator.
+    route: std::sync::Mutex<Option<PrivateRoute>>,
+}
+
+impl OverlayShard {
+    /// Create a shard that is reached through the overlay.
+    ///
+    /// The private route of the operator is installed with
+    /// [`OverlayShard::set_route`]: without a route the shard cannot be
+    /// reached without handing the address of the client to the operator.
+    pub fn new(node: Arc<Node>, target: NodeInfo) -> Self {
+        OverlayShard {
+            node,
+            target,
+            route: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Install the private route of the operator.
+    pub fn set_route(&self, route: PrivateRoute) {
+        *crate::guard::lock(&self.route) = Some(route);
+    }
+
+    /// The private route of the operator.
+    pub fn route(&self) -> Result<PrivateRoute> {
+        let route = crate::guard::lock(&self.route).clone();
+        route.ok_or_else(|| Error::InvalidArgument("the shard has no private route".into()))
+    }
+
+    /// Fetch the private route of the operator again.
+    ///
+    /// A route that is not usable any more - a relay that is gone, a
+    /// route that the directory does not hand out any more - is replaced
+    /// by a fresh one.
+    pub fn refresh_route(&self) -> Result<PrivateRoute> {
+        let current = self.route()?;
+        let route = self.node.fetch_private_route(current.route_id)?;
+        self.check_route(&route)?;
+        *crate::guard::lock(&self.route) = Some(route.clone());
+        Ok(route)
+    }
+
+    /// Check that a route really ends in the operator of the shard.
+    fn check_route(&self, route: &PrivateRoute) -> Result<()> {
+        if route.exit.node_id != self.target.node_id {
+            return Err(Error::Protocol(
+                "the private route does not end in the operator of the shard".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask the shard one question and return its raw answer.
+    pub fn query(&self, kind: u8, scalars: &[u8]) -> Result<Vec<u8>> {
+        if scalars.len() > MAX_BLIND_SCALARS {
+            return Err(Error::InvalidArgument(format!(
+                "the blind query carries {} scalars, at most {MAX_BLIND_SCALARS} are allowed",
+                scalars.len()
+            )));
+        }
+        let route = self.route()?;
+        self.check_route(&route)?;
+        // The route is compiled with a safety route of the client, so the
+        // operator of the shard sees the address of a relay and not the
+        // address of the client.
+        let compiled = self.node.build_compiled_route(&route);
+        let hops = compiled.hops();
+        let payload = RequestPayload::BlindQuery {
+            kind,
+            scalars: scalars.to_vec(),
+        };
+        let response = self
+            .node
+            .request(&hops, payload, self.node.config.request_timeout)?;
+        match response {
+            Message::Response {
+                payload: ResponsePayload::BlindAnswer { answer },
+                ..
+            } => {
+                if answer.len() > MAX_BLIND_ANSWER {
+                    return Err(Error::Protocol(format!(
+                        "the shard answered with {} bytes, at most {MAX_BLIND_ANSWER} are allowed",
+                        answer.len()
+                    )));
+                }
+                Ok(answer)
+            }
+            Message::Error { message, .. } => Err(Error::Protocol(message)),
+            _ => Err(Error::Protocol("unexpected answer of the shard".into())),
+        }
+    }
+}
+
+impl PirBackend for OverlayShard {
+    fn slot_count(&self) -> Result<usize> {
+        let raw = self.query(OP_SLOT_COUNT, &[])?;
+        if raw.len() != 4 {
+            return Err(Error::Protocol(
+                "the shard returned a malformed slot count".into(),
+            ));
+        }
+        Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
+    }
+
+    fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        self.query(OP_BLIND_SLOT_QUERY, scalars)
+    }
+
+    fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        let raw = self.query(OP_SLOT_COMMITMENT, &[])?;
+        if raw.len() != SLOT_DIGEST_LEN {
+            return Err(Error::Protocol(
+                "the shard returned a malformed slot commitment".into(),
+            ));
+        }
+        let mut digest = [0u8; SLOT_DIGEST_LEN];
+        digest.copy_from_slice(&raw);
+        Ok(digest)
+    }
+
+    fn index_parameters(&self) -> Result<IndexParameters> {
+        let raw = self.query(OP_INDEX_PARAMETERS, &[])?;
+        if raw.len() != 12 {
+            return Err(Error::Protocol(
+                "the shard returned malformed index parameters".into(),
+            ));
+        }
+        Ok(IndexParameters {
+            bucket_count: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize,
+            bucket_capacity: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize,
+            keyword_count: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize,
+        })
+    }
+
+    fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        let raw = self.query(OP_DIRECTORY_COMMITMENT, &[])?;
+        if raw.len() != SLOT_DIGEST_LEN {
+            return Err(Error::Protocol(
+                "the shard returned a malformed directory commitment".into(),
+            ));
+        }
+        let mut digest = [0u8; SLOT_DIGEST_LEN];
+        digest.copy_from_slice(&raw);
+        Ok(digest)
+    }
+
+    fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        self.query(OP_BLIND_KEYWORD_QUERY, scalars)
     }
 }
 

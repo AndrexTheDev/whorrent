@@ -161,7 +161,11 @@ class BlackBoxRepository(context: Context) {
             put("index_shards", settings.indexShards)
             put("seed", EngineSeed.random())
             put("overlay", true)
-            put("overlay_nodes", 8)
+            // Every index shard needs a node of the overlay of its own:
+            // the blind query travels through the overlay, so a shard that
+            // was reached directly would see the address of the client.
+            // The directory, the seeder and the client are nodes as well.
+            put("overlay_nodes", maxOf(8, settings.indexShards + 3))
             put("background_threads", true)
         }
         // The engine that is replaced knows nothing about the transfers of
