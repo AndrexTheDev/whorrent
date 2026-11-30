@@ -424,7 +424,9 @@ impl Session {
                     use std::io::Write;
                     let mut stream =
                         transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
-                    stream.set_read_timeout(Some(transport::READ_TIMEOUT))?;
+                    // The client is on its way out: a tracker that does
+                    // not answer must not hold the client for long.
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                     stream.write_all(&request)?;
                     stream.flush()?;
                     let answer = transport::read_to_end(&mut stream, transport::MAX_HTTP_ANSWER)?;
@@ -761,7 +763,41 @@ impl Session {
                     torrent.error =
                         Some("the peer refused to send the plan of the content".into());
                 }
-                MetadataMessage::Request { .. } => {}
+                MetadataMessage::Request { piece } => {
+                    // The peer asks for a piece of the plan of the
+                    // content.  The client answers it when it has the
+                    // plan, and it tells the peer that it cannot answer
+                    // when it does not have it.
+                    let answer = match torrent.info_bytes.as_ref() {
+                        Some(bytes) => {
+                            let total_size = bytes.len() as u32;
+                            let count = crate::bt::metadata::piece_count(total_size);
+                            if piece >= count {
+                                // The peer asks for a piece that does
+                                // not exist: the client refuses it.
+                                Some(crate::bt::metadata::encode_reject(piece))
+                            } else {
+                                let begin =
+                                    piece as usize * crate::bt::metadata::METADATA_PIECE_SIZE;
+                                let end = (begin
+                                    + crate::bt::metadata::METADATA_PIECE_SIZE)
+                                    .min(bytes.len());
+                                Some(crate::bt::metadata::encode_data(
+                                    piece,
+                                    total_size,
+                                    &bytes[begin..end],
+                                ))
+                            }
+                        }
+                        None => Some(crate::bt::metadata::encode_reject(piece)),
+                    };
+                    if let Some(payload) = answer {
+                        requests.push((
+                            address.clone(),
+                            PeerMessage::Extended { id, payload },
+                        ));
+                    }
+                }
             }
         }
         // The swarm reads the messages of the peers.
@@ -1543,6 +1579,96 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&seed_directory);
         let _ = std::fs::remove_dir_all(&download_directory);
+    }
+
+    #[test]
+    fn a_client_that_gets_a_magnet_link_takes_the_content_from_the_peer() {
+        // The content is two pieces of sixteen kilobytes.
+        let piece_length = 16 * 1024u32;
+        let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
+        let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
+        let tracker = Tracker::start();
+        let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content and the plan of the content.
+        let seed_directory = std::env::temp_dir().join("blackbox-magnet-seed");
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let metainfo = crate::bt::metainfo::parse(&document).unwrap();
+        let plan = document_info_bytes(&document).unwrap();
+        let root = seed_directory.join(hex::encode(&hash[..]));
+        let store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &first).unwrap());
+        assert!(store.write_piece(1, &second).unwrap());
+
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that gets the magnet link knows the identifier of
+        // the content and the tracker, and nothing else: the plan of the
+        // content comes from the peer.
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr={}",
+            hex::encode(&hash[..]),
+            tracker.announce()
+        );
+        let client_directory = std::env::temp_dir().join("blackbox-magnet-client");
+        let _ = std::fs::remove_dir_all(&client_directory);
+        let client_config = SessionConfig {
+            data_dir: client_directory.clone(),
+            seed: false,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut client = Session::new(client_config);
+        client.add_magnet(&magnet).unwrap();
+
+        // The client asks the tracker for the peers, asks the peer for
+        // the plan of the content and takes the pieces from it.
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            client.tick();
+            let progress = client.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // The client has the whole content, and the file on the disk
+        // holds exactly the bytes of the content.
+        let progress = client.progress(&hash).unwrap();
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not download the whole content: {:?}",
+            progress
+        );
+        let path = client_directory
+            .join(hex::encode(&hash[..]))
+            .join("content.bin");
+        let mut content = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        let mut wanted = first.clone();
+        wanted.extend_from_slice(&second);
+        assert_eq!(content, wanted, "the file on the disk is not the content");
+
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&client_directory);
     }
 
     #[test]
