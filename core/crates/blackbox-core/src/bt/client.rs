@@ -864,6 +864,10 @@ impl Session {
     /// is asked every few ticks: a client that asks too often is a
     /// client that nobody wants to answer.
     fn ask_the_table(&mut self, info_hash: [u8; 20], torrent: &mut Torrent) -> Result<()> {
+        // A private torrent does not go to the table of the peers.
+        if !uses_the_table(torrent) {
+            return Ok(());
+        }
         let config = self.config.clone();
         // The client of the table is taken out of the session for the
         // round: a socket that does not work is not put back.
@@ -1114,6 +1118,21 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Whether the client asks the table of the peers for this torrent.
+///
+/// A private torrent does not go to the table of the peers: the table
+/// is a public network, and the identifier of a private torrent is not
+/// for everybody (BEP 27).  A magnet link does go to the table: the
+/// client does not know yet whether the content that it looks for is
+/// private, and it stops when the plan of the content says that it is.
+fn uses_the_table(torrent: &Torrent) -> bool {
+    !torrent
+        .metainfo
+        .as_ref()
+        .map(|metainfo| metainfo.is_private)
+        .unwrap_or(false)
 }
 
 /// The bytes of the info dictionary of a document.
@@ -1540,6 +1559,25 @@ mod tests {
             other => panic!("the client did not send the extended handshake: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_private_torrent_does_not_go_to_the_table_of_the_peers() {
+        // The table of the peers is a public network: the identifier of
+        // a private torrent does not go there (BEP 27).
+        let mut session = Session::new(SessionConfig::default());
+        let hash = session.add_metainfo(&sample()).unwrap();
+        let torrent = session.torrents.get(&hash).unwrap();
+        assert!(uses_the_table(torrent));
+        // A torrent that says that it is private stays out of the table.
+        let mut private = sample();
+        // The key that says that the torrent is private stands before
+        // the end of the plan of the content.
+        let end = private.len() - 2;
+        private[end..].copy_from_slice(b"7:privatei1eee");
+        let hash = session.add_metainfo(&private).unwrap();
+        let torrent = session.torrents.get(&hash).unwrap();
+        assert!(!uses_the_table(torrent));
     }
 
     #[test]
