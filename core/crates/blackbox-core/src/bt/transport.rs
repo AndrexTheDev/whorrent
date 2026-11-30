@@ -154,6 +154,11 @@ pub struct PeerConnection {
     /// The handshake is sent once for every peer: a peer that receives
     /// it twice does not answer twice.
     extended_sent: bool,
+    /// Whether the client already told the peer which pieces it has.
+    ///
+    /// The bitfield is sent once for every peer: a peer that knows the
+    /// pieces of the client asks for the ones that it misses.
+    bitfield_sent: bool,
     /// The attempt to open the socket.
     connector: Option<ConnectResult>,
     /// The number of the polls that the connection may take before it is
@@ -226,6 +231,7 @@ impl PeerConnection {
             remote_info_hash: None,
             remote_extensions: false,
             extended_sent: false,
+            bitfield_sent: false,
             polls: 0,
             connector: Some(receiver),
         })
@@ -260,6 +266,7 @@ impl PeerConnection {
             remote_info_hash: None,
             remote_extensions: false,
             extended_sent: false,
+            bitfield_sent: false,
             polls: 0,
             connector: None,
         })
@@ -288,6 +295,17 @@ impl PeerConnection {
         self.remote_extensions && !self.extended_sent
     }
 
+    /// Whether the client still has to tell the peer which pieces it
+    /// has.
+    ///
+    /// The bitfield is only sent once for every peer: a peer that
+    /// knows the pieces of the client asks for the ones that it
+    /// misses, and the pieces that the client gets later are asked
+    /// for by the request of the peer.
+    pub fn needs_bitfield(&self) -> bool {
+        !self.bitfield_sent
+    }
+
     /// The messages that the peer sent and that were not taken yet.
     pub fn take_messages(&mut self) -> Vec<PeerMessage> {
         self.messages.drain(..).collect()
@@ -301,6 +319,11 @@ impl PeerConnection {
                 // receives it twice does not answer twice.
                 self.extended_sent = true;
             }
+        }
+        if let PeerMessage::Bitfield { .. } = message {
+            // The bitfield is sent once: a peer that knows the pieces
+            // of the client asks for the ones that it misses.
+            self.bitfield_sent = true;
         }
         self.outgoing.push_back(message.encode());
         Ok(())

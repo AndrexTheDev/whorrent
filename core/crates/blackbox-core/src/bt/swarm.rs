@@ -401,17 +401,38 @@ impl Swarm {
     }
 
     /// Whether the client has to be interested in the peer.
+    ///
+    /// The interest does not wait for the peer to unchoke the client:
+    /// the peer only unchokes the client when the client has announced
+    /// that it is interested.  A client that waits for the unchoke
+    /// before it announces its interest waits for ever.
+    ///
+    /// The choke of the peer holds the pieces back, and the request of
+    /// a block waits for it: the interest itself says that the client
+    /// wants the pieces of the peer.
     fn should_be_interested(&self, address: &str) -> bool {
         let peer = match self.peers.get(address) {
             Some(peer) => peer,
             None => return false,
         };
-        if peer.peer_choking {
-            return false;
-        }
         (0..self.piece_count()).any(|index| {
             peer.available.has(index) && !self.completed.contains(&index)
         })
+    }
+
+    /// The bytes of the bitfield of the client.
+    ///
+    /// The bitfield names the pieces that the client has.  A peer that
+    /// does not know them does not know which of them it should ask
+    /// for, and it asks for none of them.
+    pub fn bitfield(&self) -> Vec<u8> {
+        let mut bits = Bitfield::new(self.piece_count());
+        for index in &self.completed {
+            // The index of a piece that the client has is always
+            // inside of the content.
+            let _ = bits.set(*index);
+        }
+        bits.to_bytes()
     }
 
     /// The requests of the peers that the client has to answer.

@@ -218,7 +218,34 @@ impl PieceStore {
                 store.completed = state.completed;
             }
         }
+        // The pieces that lie on the disk are taken up as well: a user
+        // that has the content already is a seed, and a client that does
+        // not see the pieces on the disk downloads them again and writes
+        // them over the files of the user.
+        for index in 0..store.piece_count() {
+            if store.completed.contains(&index) {
+                continue;
+            }
+            if store.piece_is_there(index).unwrap_or(false) {
+                store.completed.insert(index);
+            }
+        }
         Ok(store)
+    }
+
+    /// Whether the piece with the given index lies on the disk and is
+    /// the one that the plan names.
+    ///
+    /// The piece is read out of the files of the content and compared
+    /// with the hash of the plan: a file that holds other bytes is not
+    /// a piece of this content.
+    fn piece_is_there(&self, index: u64) -> Result<bool> {
+        let data = self.read_piece(index)?;
+        let wanted = match self.piece_hashes.get(index as usize) {
+            Some(hash) => *hash,
+            None => return Ok(false),
+        };
+        Ok(sha1::digest(&data) == wanted)
     }
 
     /// The directory that holds the content.

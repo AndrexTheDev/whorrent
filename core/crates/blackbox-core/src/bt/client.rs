@@ -123,6 +123,13 @@ pub struct SessionConfig {
     /// A client that only downloads and never seeds is a client that
     /// the swarm loses when it stops.
     pub seed: bool,
+    /// Whether the client asks the table of the distributed hash table.
+    ///
+    /// The table of the peers is a public network: a node of it sees
+    /// the address of the client and the identifier of the content that
+    /// it looks for.  A client that does not want that does not ask the
+    /// table, and it finds the peers with the trackers alone.
+    pub dht: bool,
 }
 
 impl Default for SessionConfig {
@@ -135,6 +142,7 @@ impl Default for SessionConfig {
             connect_interval: 5,
             table_interval: 60,
             seed: true,
+            dht: true,
         }
     }
 }
@@ -183,7 +191,11 @@ impl Session {
         // afterwards.  A socket that could not be opened is not a reason
         // to refuse the session: the client works with the trackers
         // alone.
-        let dht = crate::bt::dht::DhtClient::new(config.port).ok();
+        let dht = if config.dht {
+            crate::bt::dht::DhtClient::new(config.port).ok()
+        } else {
+            None
+        };
         Session {
             config,
             torrents: BTreeMap::new(),
@@ -536,6 +548,18 @@ impl Session {
             }
         }
         let mut requests: Vec<(String, PeerMessage)> = Vec::new();
+        // The client tells every peer which pieces it has: a peer that
+        // does not know them does not know which of them it should ask
+        // for, and it asks for none of them.
+        for connection in &mut torrent.connections {
+            if connection.needs_bitfield() {
+                let bits = match torrent.swarm.as_ref() {
+                    Some(swarm) => swarm.bitfield(),
+                    None => continue,
+                };
+                connection.send(&PeerMessage::Bitfield { bits })?;
+            }
+        }
         // The client sends its extended handshake to the peers that
         // speak the extension protocol: a peer that does not read it
         // does not know that the client speaks it, and a peer that does
@@ -736,7 +760,19 @@ impl Session {
             torrent.next_announce = config.announce_interval;
             let trackers = torrent.trackers.clone();
             let peers = self.announce(torrent, &trackers, info_hash)?;
-            torrent.known_peers.extend(peers);
+            // A tracker names the peers that it knows with every
+            // announcement.  The client keeps every peer once: a list
+            // that grows with every announcement is a list that no
+            // client can hold for long.
+            for peer in peers {
+                if !torrent
+                    .known_peers
+                    .iter()
+                    .any(|known| known.address == peer.address)
+                {
+                    torrent.known_peers.push(peer);
+                }
+            }
         }
         // The client connects to the peers that it does not know yet.
         if torrent.next_connect > 0 {
@@ -800,7 +836,15 @@ impl Session {
         }
         let peers = dht.take_peers(&info_hash);
         for peer in peers {
-            torrent.known_peers.push(tracker::Peer::new(peer));
+            // The peers of the table are the peers that the trackers
+            // named as well: the client keeps every peer once.
+            if !torrent
+                .known_peers
+                .iter()
+                .any(|known| known.address == peer)
+            {
+                torrent.known_peers.push(tracker::Peer::new(peer));
+            }
         }
         self.dht = Some(dht);
         Ok(())
@@ -824,6 +868,10 @@ impl Session {
             .join(hex::encode(&info_hash[..]));
         let bytes = info_bytes.clone().unwrap_or_default();
         let store = PieceStore::open(&directory, &metainfo, &bytes)?;
+        // The files of the content are there: a piece that is written
+        // needs a file to be written into, and a file that is not there
+        // makes the piece fail.
+        store.create_files()?;
         let mut swarm = Swarm::new(metainfo.clone());
         // A client that does not share does not let a peer download from
         // it.
@@ -1013,6 +1061,156 @@ mod tests {
     use crate::bt::bencode::Value;
     use std::io::{Read, Write};
 
+
+    /// A tracker that collects the peers that announce themselves.
+    ///
+    /// The tracker is a real HTTP server: the client asks it with a
+    /// request and it answers with the peers that announced themselves.
+    /// The test therefore walks the whole way that a user walks: the
+    /// tracker names the peer, the client connects to it, and the
+    /// pieces change hands.
+    struct Tracker {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Tracker {
+        /// Start a tracker on a port of the local host.
+        fn start() -> Tracker {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                // The peers that announced themselves, by their address.
+                let mut peers: Vec<[u8; 6]> = Vec::new();
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let accepted = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(ref error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let (mut stream, _) = accepted;
+                    // The socket that the listener takes over waits
+                    // like every other socket: the listener does not
+                    // wait, and the socket that it hands over does not
+                    // have to wait either.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    // The request of the client is read until the end of
+                    // its header.
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while request.len() < 8192 {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(count) => {
+                                request.extend_from_slice(&buffer[..count]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let peer = peer_of_the_request(&text);
+                    if let Some(peer) = peer {
+                        if !peers.contains(&peer) {
+                            peers.push(peer);
+                        }
+                    }
+                    // The answer names every peer but the one that asked.
+                    let others: Vec<[u8; 6]> = peers
+                        .iter()
+                        .copied()
+                        .filter(|known| Some(*known) != peer)
+                        .collect();
+                    let mut body = Vec::new();
+                    body.push(b'd');
+                    body.extend_from_slice(b"8:intervali1800e");
+                    body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
+                    for known in &others {
+                        body.extend_from_slice(known);
+                    }
+                    body.push(b'e');
+                    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+                    answer.extend_from_slice(body.len().to_string().as_bytes());
+                    answer.extend_from_slice(b"\r\n\r\n");
+                    answer.extend_from_slice(&body);
+                    let _ = stream.write_all(&answer);
+                }
+            });
+            Tracker {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// The address of the tracker.
+        fn announce(&self) -> String {
+            format!("http://127.0.0.1:{}/announce", self.port)
+        }
+    }
+
+    impl Drop for Tracker {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// The address of the peer that sent the request.
+    ///
+    /// The peers of the test are on the local host, and the client
+    /// tells the tracker the port that it listens on.
+    fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
+        let port = request
+            .split("&port=")
+            .nth(1)?
+            .split('&')
+            .next()?
+            .parse::<u16>()
+            .ok()?;
+        Some([127, 0, 0, 1, (port >> 8) as u8, (port & 0xff) as u8])
+    }
+
+    /// The document of a torrent of one file with the given pieces.
+    fn document_with(announce: &str, pieces: &[Vec<u8>], piece_length: u32) -> Vec<u8> {
+        let mut info = Vec::new();
+        info.push(b'd');
+        info.extend_from_slice(b"6:lengthi");
+        info.extend_from_slice((pieces.len() as u64 * piece_length as u64).to_string().as_bytes());
+        info.push(b'e');
+        info.extend_from_slice(b"4:name11:content.bin");
+        info.extend_from_slice(b"12:piece lengthi");
+        info.extend_from_slice(piece_length.to_string().as_bytes());
+        info.push(b'e');
+        info.extend_from_slice(format!("6:pieces{}:", pieces.len() * 20).as_bytes());
+        for piece in pieces {
+            info.extend_from_slice(&sha1::digest(piece));
+        }
+        info.push(b'e');
+        let mut document = Vec::new();
+        document.push(b'd');
+        document.extend_from_slice(format!("8:announce{}:", announce.len()).as_bytes());
+        document.extend_from_slice(announce.as_bytes());
+        document.extend_from_slice(b"4:info");
+        document.extend_from_slice(&info);
+        document.push(b'e');
+        document
+    }
+
     /// The bytes of the info dictionary of the sample.
     fn info_bytes() -> Vec<u8> {
         let mut info = Vec::new();
@@ -1042,6 +1240,87 @@ mod tests {
         document.extend_from_slice(&info);
         document.push(b'e');
         document
+    }
+
+
+    #[test]
+    fn two_clients_exchange_the_pieces_of_a_content() {
+        // The content is two pieces of sixteen kilobytes.
+        let piece_length = 16 * 1024u32;
+        let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
+        let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
+        let tracker = Tracker::start();
+        let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content already: its files lie in its own
+        // directory, and the client finds the pieces that are there.
+        let seed_directory = std::env::temp_dir().join("blackbox-loopback-seed");
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let metainfo = crate::bt::metainfo::parse(&document).unwrap();
+        let plan = document_info_bytes(&document).unwrap();
+        let root = seed_directory.join(hex::encode(&hash[..]));
+        let mut store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &first).unwrap());
+        assert!(store.write_piece(1, &second).unwrap());
+
+        let mut seed_config = SessionConfig::default();
+        seed_config.data_dir = seed_directory.clone();
+        seed_config.seed = true;
+        seed_config.dht = false;
+        seed_config.announce_interval = 2;
+        seed_config.connect_interval = 1;
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that downloads has nothing: it asks the tracker for
+        // the peers and takes the pieces from the seed.
+        let download_directory = std::env::temp_dir().join("blackbox-loopback-download");
+        let _ = std::fs::remove_dir_all(&download_directory);
+        let mut download_config = SessionConfig::default();
+        download_config.data_dir = download_directory.clone();
+        download_config.seed = false;
+        download_config.dht = false;
+        download_config.announce_interval = 2;
+        download_config.connect_interval = 1;
+        let mut download = Session::new(download_config);
+        download.add_metainfo(&document).unwrap();
+
+        // The two clients talk to each other.
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            download.tick();
+            let progress = download.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // The client has the whole content, and the file on the disk
+        // holds exactly the bytes of the content.
+        let progress = download.progress(&hash).unwrap();
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not download the whole content: {:?}",
+            progress
+        );
+        let path = download_directory
+            .join(hex::encode(&hash[..]))
+            .join("content.bin");
+        let mut content = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        let mut wanted = first.clone();
+        wanted.extend_from_slice(&second);
+        assert_eq!(content, wanted, "the file on the disk is not the content");
+
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&download_directory);
     }
 
     #[test]
