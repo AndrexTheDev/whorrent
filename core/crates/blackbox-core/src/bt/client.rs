@@ -91,6 +91,11 @@ struct Torrent {
     metadata_extension: BTreeMap<String, u8>,
     /// The number of the ticks that have to pass before the client
     /// announces itself to the trackers again.
+    /// Whether the client has announced itself already.
+    ///
+    /// The first announcement says that the client starts; the ones
+    /// that follow say that the client is alive.
+    announced: bool,
     next_announce: u32,
     /// The number of the ticks that have to pass before the client tries
     /// a peer again.
@@ -271,6 +276,7 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                announced: false,
                 next_announce: 0,
                 next_connect: 0,
                 next_table: 0,
@@ -305,6 +311,7 @@ impl Session {
                 known_peers: Vec::new(),
                 connections: Vec::new(),
                 metadata_extension: BTreeMap::new(),
+                announced: false,
                 next_announce: 0,
                 next_connect: 0,
                 next_table: 0,
@@ -365,6 +372,85 @@ impl Session {
             .remove(info_hash)
             .map(|_| ())
             .ok_or_else(|| Error::NotFound("unknown torrent".into()))
+    }
+
+    /// Tell the trackers that the client is gone.
+    ///
+    /// A tracker that is not told keeps the client in the swarm until
+    /// the peer times out: the swarm of the tracker shows a peer that
+    /// is not there, and the peers that try to reach it wait for a
+    /// connection that never comes.
+    pub fn stop(&mut self) {
+        let hashes: Vec<[u8; 20]> = self.torrents.keys().copied().collect();
+        for hash in hashes {
+            let mut torrent = match self.torrents.remove(&hash) {
+                Some(torrent) => torrent,
+                None => continue,
+            };
+            let trackers = torrent.trackers.clone();
+            let info_hash = torrent.info_hash;
+            if let Err(error) = self.announce_stopped(&trackers, info_hash) {
+                torrent.error = Some(error.to_string());
+            }
+            self.torrents.insert(hash, torrent);
+        }
+        // The peers do not wait for a client that is gone.
+        for torrent in self.torrents.values_mut() {
+            for connection in &mut torrent.connections {
+                connection.close();
+            }
+            torrent.connections.clear();
+        }
+    }
+
+    /// Tell the trackers of a torrent that the client is gone.
+    fn announce_stopped(&mut self, trackers: &[String], info_hash: [u8; 20]) -> Result<()> {
+        for url in trackers {
+            match tracker::kind_of(url) {
+                Ok(TrackerKind::Http) => {
+                    let (kind, host, port, path) = transport::tracker_address(url)?;
+                    if kind != TrackerKind::Http {
+                        continue;
+                    }
+                    let query = tracker::http_announce_query_stopped(
+                        &info_hash,
+                        &self.config.peer_id,
+                        self.config.port,
+                        0,
+                        0,
+                        0,
+                    );
+                    let request = transport::http_request(&host, &path, &query);
+                    use std::io::Write;
+                    let mut stream =
+                        transport::connect_timeout(&host, port, transport::CONNECT_TIMEOUT)?;
+                    stream.set_read_timeout(Some(transport::READ_TIMEOUT))?;
+                    stream.write_all(&request)?;
+                    stream.flush()?;
+                    let answer = transport::read_to_end(&mut stream, transport::MAX_HTTP_ANSWER)?;
+                    let (status, _) = transport::parse_http_answer(&answer)?;
+                    if status != 200 {
+                        return Err(Error::Protocol(format!(
+                            "the tracker answered with the status {status}"
+                        )));
+                    }
+                }
+                Ok(TrackerKind::Udp) => {
+                    // The tracker of the protocol without connection is
+                    // told the same way.
+                    let _ = self.announce_udp(
+                        url,
+                        info_hash,
+                        0,
+                        0,
+                        0,
+                        tracker::AnnounceEvent::Stopped,
+                    );
+                }
+                _ => continue,
+            }
+        }
+        Ok(())
     }
 
     /// What the session tells about a torrent.
@@ -740,6 +826,11 @@ impl Session {
                     },
                     None => continue,
                 };
+                // The client counts the bytes that it sends: the tracker
+                // wants to know how much of the swarm the client carries.
+                if let Some(swarm) = torrent.swarm.as_mut() {
+                    swarm.uploaded += block.len() as u64;
+                }
                 requests.push((
                     address,
                     PeerMessage::Piece {
@@ -809,14 +900,40 @@ impl Session {
             // needs: a client that announces that it needs nothing is a
             // seed, and a tracker that is told otherwise counts the
             // client as a leecher that it never becomes.
-            let (downloaded, left) = match torrent.swarm.as_ref() {
+            let (uploaded, downloaded, left) = match torrent.swarm.as_ref() {
                 Some(swarm) => (
+                    swarm.uploaded,
                     swarm.downloaded,
                     swarm.metainfo.total_length.saturating_sub(swarm.downloaded),
                 ),
-                None => (0, 0),
+                None => (0, 0, 0),
             };
-            let peers = self.announce(torrent, &trackers, info_hash, downloaded, left)?;
+            // The first announcement says that the client starts; the
+            // ones that follow say that the client is alive.  A tracker
+            // that is told that the client starts again and again does
+            // not know whether the client is a new one.
+            let complete = torrent
+                .swarm
+                .as_ref()
+                .map(|swarm| swarm.is_complete())
+                .unwrap_or(false);
+            let event = if !torrent.announced {
+                torrent.announced = true;
+                tracker::AnnounceEvent::Started
+            } else if complete {
+                tracker::AnnounceEvent::Completed
+            } else {
+                tracker::AnnounceEvent::None
+            };
+            let peers = self.announce(
+                torrent,
+                &trackers,
+                info_hash,
+                uploaded,
+                downloaded,
+                left,
+                event,
+            )?;
             // A tracker names the peers that it knows with every
             // announcement.  The client keeps every peer once: a list
             // that grows with every announcement is a list that no
@@ -968,18 +1085,24 @@ impl Session {
         torrent: &mut Torrent,
         trackers: &[String],
         info_hash: [u8; 20],
+        uploaded: u64,
         downloaded: u64,
         left: u64,
+        event: tracker::AnnounceEvent,
     ) -> Result<Vec<tracker::Peer>> {
         let trackers = trackers.to_vec();
         let mut peers = Vec::new();
         for url in &trackers {
             match tracker::kind_of(url) {
                 Ok(TrackerKind::Udp) => {
-                    peers.extend(self.announce_udp(url, info_hash, downloaded, left)?);
+                    peers.extend(
+                        self.announce_udp(url, info_hash, uploaded, downloaded, left, event)?,
+                    );
                 }
                 Ok(TrackerKind::Http) => {
-                    peers.extend(self.announce_http(url, info_hash, downloaded, left)?);
+                    peers.extend(
+                        self.announce_http(url, info_hash, uploaded, downloaded, left, event)?,
+                    );
                 }
                 Ok(TrackerKind::Https) => {
                     // The client speaks plain HTTP.  A tracker that asks
@@ -1003,8 +1126,10 @@ impl Session {
         &mut self,
         url: &str,
         info_hash: [u8; 20],
+        uploaded: u64,
         downloaded: u64,
         left: u64,
+        event: tracker::AnnounceEvent,
     ) -> Result<Vec<tracker::Peer>> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
@@ -1014,10 +1139,11 @@ impl Session {
             &info_hash,
             &self.config.peer_id,
             self.config.port,
-            0,
+            uploaded,
             downloaded,
             left,
             true,
+            event,
         );
         let request = transport::http_request(&host, &path, &query);
         use std::io::Write;
@@ -1040,8 +1166,10 @@ impl Session {
         &mut self,
         url: &str,
         info_hash: [u8; 20],
+        uploaded: u64,
         downloaded: u64,
         left: u64,
+        event: tracker::AnnounceEvent,
     ) -> Result<Vec<tracker::Peer>> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
@@ -1062,10 +1190,10 @@ impl Session {
             transaction_id: transaction,
             info_hash,
             peer_id: self.config.peer_id,
-            uploaded: 0,
+            uploaded,
             downloaded,
             left,
-            event: tracker::UdpEvent::Started,
+            event: event.into(),
             address: None,
             num_want: 50,
             port: self.config.port,

@@ -275,18 +275,25 @@ pub struct UdpRequest {
 /// The event of an announcement over UDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UdpEvent {
+    /// The client is alive and has nothing new to say.
+    ///
+    /// The event is the one of the announcement that follows the first
+    /// one: a tracker that is told that the client starts again and
+    /// again does not know whether the client is a new one.
+    None,
     /// The client announces itself for the first time.
     Started,
-    /// The client is alive and has nothing new to say.
-    Stopped,
-    /// The client announces itself again.
+    /// The client has the content.
     Completed,
+    /// The client is gone.
+    Stopped,
 }
 
 impl UdpEvent {
     /// The number of the event, as the protocol writes it.
     pub fn code(self) -> u32 {
         match self {
+            UdpEvent::None => 0,
             UdpEvent::Completed => 1,
             UdpEvent::Started => 2,
             UdpEvent::Stopped => 3,
@@ -455,6 +462,7 @@ pub fn http_announce_query(
     downloaded: u64,
     left: u64,
     compact: bool,
+    event: AnnounceEvent,
 ) -> String {
     let mut query = String::with_capacity(256);
     query.push_str("info_hash=");
@@ -465,8 +473,51 @@ pub fn http_announce_query(
         "&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}"
     ));
     query.push_str(if compact { "&compact=1" } else { "&compact=0" });
-    query.push_str("&supportcrypto=0&event=started");
+    query.push_str("&supportcrypto=0&event=");
+    query.push_str(event.name());
     query
+}
+
+/// The event that the client tells an HTTP tracker about.
+///
+/// The client announces itself for the first time with the event
+/// `started`.  The announcements that follow carry the event `none`:
+/// the client is alive and it has nothing new to say.  A tracker that
+/// is told that the client starts again and again does not know
+/// whether the client is a new one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnnounceEvent {
+    /// The client is alive and has nothing new to say.
+    None,
+    /// The client announces itself for the first time.
+    Started,
+    /// The client has the content.
+    Completed,
+    /// The client is gone.
+    Stopped,
+}
+
+impl From<AnnounceEvent> for UdpEvent {
+    fn from(event: AnnounceEvent) -> UdpEvent {
+        match event {
+            AnnounceEvent::None => UdpEvent::None,
+            AnnounceEvent::Started => UdpEvent::Started,
+            AnnounceEvent::Completed => UdpEvent::Completed,
+            AnnounceEvent::Stopped => UdpEvent::Stopped,
+        }
+    }
+}
+
+impl AnnounceEvent {
+    /// The name of the event, as the protocol writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AnnounceEvent::None => "none",
+            AnnounceEvent::Started => "started",
+            AnnounceEvent::Completed => "completed",
+            AnnounceEvent::Stopped => "stopped",
+        }
+    }
 }
 
 /// The query of an announcement over HTTP for a later announcement.
@@ -478,11 +529,16 @@ pub fn http_announce_query_stopped(
     downloaded: u64,
     left: u64,
 ) -> String {
-    let mut query = http_announce_query(
-        info_hash, peer_id, port, uploaded, downloaded, left, true,
-    );
-    query.push_str("&event=stopped");
-    query
+    http_announce_query(
+        info_hash,
+        peer_id,
+        port,
+        uploaded,
+        downloaded,
+        left,
+        true,
+        AnnounceEvent::Stopped,
+    )
 }
 
 /// Escape the bytes of a parameter of a query.
@@ -700,7 +756,16 @@ mod tests {
 
     #[test]
     fn the_query_of_an_announcement_holds_the_identifier() {
-        let query = http_announce_query(&[0xab; 20], &[0xcd; 20], 6881, 0, 0, 100, true);
+        let query = http_announce_query(
+            &[0xab; 20],
+            &[0xcd; 20],
+            6881,
+            0,
+            0,
+            100,
+            true,
+            AnnounceEvent::Started,
+        );
         // The identifier of the content is twenty bytes long, and
         // every one of them is written as two hexadecimal digits.
         assert!(query.contains("info_hash=%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB"));
@@ -708,5 +773,19 @@ mod tests {
         assert!(query.contains("port=6881"));
         assert!(query.contains("left=100"));
         assert!(query.contains("compact=1"));
+        assert!(query.contains("event=started"));
+        // The announcements that follow are not the first one: the
+        // tracker is told that the client is alive.
+        let query = http_announce_query(
+            &[0xab; 20],
+            &[0xcd; 20],
+            6881,
+            0,
+            0,
+            100,
+            true,
+            AnnounceEvent::None,
+        );
+        assert!(query.contains("event=none"));
     }
 }
