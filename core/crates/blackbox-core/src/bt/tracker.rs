@@ -76,6 +76,20 @@ pub struct TrackerResponse {
     /// instead of with peers, and the user has to know why the client
     /// found nobody.
     pub warning: Option<String>,
+    /// The smallest number of the seconds between two announcements.
+    ///
+    /// The tracker says how often the client has to come back, and it
+    /// may say how often the client must **not** come back: a client
+    /// that comes back too often is a client that the tracker refuses.
+    /// The field is `None` when the tracker did not say.
+    pub min_interval: Option<u64>,
+    /// The identifier that the tracker gave to the client.
+    ///
+    /// The client sends it back with the next announcement: the
+    /// tracker uses it to know that the client that comes back is the
+    /// client that was there before, even when the address of the
+    /// client has changed.
+    pub tracker_id: Option<String>,
 }
 
 /// The state of a session with a tracker.
@@ -134,6 +148,29 @@ pub fn parse_http_answer(data: &[u8]) -> Result<TrackerResponse> {
         .map(|value| value as u64)
         .unwrap_or(MIN_INTERVAL_SECS);
 
+    // The smallest interval of the tracker: the client must not come
+    // back more often than this.  A tracker that says nothing leaves
+    // the client free to come back as often as the interval allows.
+    //
+    // The number is bounded like the ordinary interval: a tracker that
+    // asks the client to wait for years would keep the client from
+    // asking again at all, and a client that never asks again finds
+    // nobody.
+    let min_interval = entries
+        .iter()
+        .find(|entry| entry.has_key(b"min interval"))
+        .and_then(|entry| entry.value.as_int())
+        .filter(|value| *value > 0)
+        .map(|value| (value as u64).min(MAX_INTERVAL_SECS));
+
+    // The identifier of the tracker: the client sends it back with the
+    // next announcement.
+    let tracker_id = entries
+        .iter()
+        .find(|entry| entry.has_key(b"tracker id"))
+        .and_then(|entry| entry.value.as_bytes())
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+
     let mut peers = Vec::new();
     if let Some(list) = entries
         .iter()
@@ -191,6 +228,8 @@ pub fn parse_http_answer(data: &[u8]) -> Result<TrackerResponse> {
         complete,
         incomplete,
         warning,
+        min_interval,
+        tracker_id,
     })
 }
 
@@ -448,21 +487,25 @@ pub fn parse_udp_connect(data: &[u8], transaction_id: u32) -> Result<u64> {
     ]))
 }
 
+/// The number of the peers that the client asks a tracker for.
+///
+/// The trackers of the network give fifty peers when the client says
+/// nothing.  The client asks for the same number: a client that asks
+/// for more makes the tracker work harder for a list that the client
+/// cannot talk to anyway.
+pub const NUM_WANT: u32 = 50;
+
 /// The query of an announcement over HTTP.
 ///
 /// The parameters are the ones that every tracker understands: the
 /// identifier of the content, the identifier of the client, the port on
-/// which the client listens and the numbers of the bytes that it has
-/// sent and received.
+/// which the client listens and the announcement itself.
 pub fn http_announce_query(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     port: u16,
-    uploaded: u64,
-    downloaded: u64,
-    left: u64,
     compact: bool,
-    event: AnnounceEvent,
+    announce: &Announce,
 ) -> String {
     let mut query = String::with_capacity(256);
     query.push_str("info_hash=");
@@ -470,11 +513,20 @@ pub fn http_announce_query(
     query.push_str("&peer_id=");
     query.push_str(&url_escape(&peer_id[..]));
     query.push_str(&format!(
-        "&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}"
+        "&port={port}&uploaded={}&downloaded={}&left={}",
+        announce.uploaded, announce.downloaded, announce.left
     ));
     query.push_str(if compact { "&compact=1" } else { "&compact=0" });
-    query.push_str("&supportcrypto=0&event=");
-    query.push_str(event.name());
+    query.push_str("&supportcrypto=0");
+    query.push_str(&format!("&numwant={NUM_WANT}"));
+    query.push_str("&event=");
+    query.push_str(announce.event.name());
+    // The identifier of the tracker is sent back: the tracker gave it
+    // with the answer of the last announcement.
+    if let Some(id) = &announce.tracker_id {
+        query.push_str("&trackerid=");
+        query.push_str(&url_escape(id.as_bytes()));
+    }
     query
 }
 
@@ -520,25 +572,48 @@ impl AnnounceEvent {
     }
 }
 
+/// The announcement that the client sends to a tracker.
+///
+/// The announcement carries the numbers of the bytes that the client
+/// has sent and received, the number of the bytes that it still needs,
+/// the event that tells the tracker what happened, and the identifier
+/// that the tracker gave to the client.
+///
+/// The numbers travel in one structure and not as many parameters: the
+/// numbers are all of the same kind, and a client that gives them in
+/// the wrong order sends a message that no tracker understands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announce {
+    /// The number of the bytes that the client has sent.
+    pub uploaded: u64,
+    /// The number of the bytes that the client has received.
+    pub downloaded: u64,
+    /// The number of the bytes that the client still needs.
+    pub left: u64,
+    /// The event that the client tells the tracker about.
+    pub event: AnnounceEvent,
+    /// The identifier that the tracker gave to the client.
+    ///
+    /// The client sends it back with the next announcement: the tracker
+    /// uses it to know that the client that comes back is the client
+    /// that was there before.
+    pub tracker_id: Option<String>,
+}
+
 /// The query of an announcement over HTTP for a later announcement.
+///
+/// The announcement that stops the client tells the tracker that the
+/// client is gone, and it carries the same numbers as the last
+/// announcement of the client.
 pub fn http_announce_query_stopped(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     port: u16,
-    uploaded: u64,
-    downloaded: u64,
-    left: u64,
+    announce: &Announce,
 ) -> String {
-    http_announce_query(
-        info_hash,
-        peer_id,
-        port,
-        uploaded,
-        downloaded,
-        left,
-        true,
-        AnnounceEvent::Stopped,
-    )
+    let mut announce = announce.clone();
+    announce.event = AnnounceEvent::Stopped;
+    http_announce_query(info_hash, peer_id, port, true, &announce)
 }
 
 /// Escape the bytes of a parameter of a query.
@@ -760,11 +835,14 @@ mod tests {
             &[0xab; 20],
             &[0xcd; 20],
             6881,
-            0,
-            0,
-            100,
             true,
-            AnnounceEvent::Started,
+            &Announce {
+                uploaded: 0,
+                downloaded: 0,
+                left: 100,
+                event: AnnounceEvent::Started,
+                tracker_id: None,
+            },
         );
         // The identifier of the content is twenty bytes long, and
         // every one of them is written as two hexadecimal digits.
@@ -780,12 +858,98 @@ mod tests {
             &[0xab; 20],
             &[0xcd; 20],
             6881,
-            0,
-            0,
-            100,
             true,
-            AnnounceEvent::None,
+            &Announce {
+                uploaded: 0,
+                downloaded: 0,
+                left: 100,
+                event: AnnounceEvent::None,
+                tracker_id: None,
+            },
         );
         assert!(query.contains("event=none"));
+    }
+
+    #[test]
+    fn the_query_of_an_announcement_asks_for_the_peers_and_says_the_name_of_the_tracker() {
+        // The tracker gives the client an identifier with its answer,
+        // and the client sends it back with the next announcement: the
+        // tracker uses it to know that the client that comes back is
+        // the client that was there before.
+        let query = http_announce_query(
+            &[0xab; 20],
+            &[0xcd; 20],
+            6881,
+            true,
+            &Announce {
+                uploaded: 0,
+                downloaded: 0,
+                left: 100,
+                event: AnnounceEvent::None,
+                tracker_id: Some("tracker id 1".to_string()),
+            },
+        );
+        // The client asks for a fair number of peers: a client that
+        // asks for none waits a long time for the swarm.
+        assert!(
+            query.contains("numwant=50"),
+            "the announcement does not ask for the peers: {query}"
+        );
+        // The identifier travels with the query, and a space in it
+        // does not break the query.
+        assert!(
+            query.contains("trackerid=tracker%20id%201"),
+            "the identifier of the tracker did not travel with the query: {query}"
+        );
+        // The announcement that stops the client also says the name of
+        // the tracker: the tracker has to know that the client that
+        // goes away is the client that was there before.
+        let query = http_announce_query_stopped(
+            &[0xab; 20],
+            &[0xcd; 20],
+            6881,
+            &Announce {
+                uploaded: 0,
+                downloaded: 0,
+                left: 100,
+                event: AnnounceEvent::None,
+                tracker_id: Some("tracker id 1".to_string()),
+            },
+        );
+        assert!(query.contains("event=stopped"));
+        assert!(
+            query.contains("trackerid=tracker%20id%201"),
+            "the identifier of the tracker did not travel with the stopped query: {query}"
+        );
+    }
+
+    #[test]
+    fn the_answer_of_a_tracker_says_the_smallest_time_and_the_name_of_the_tracker() {
+        // The tracker says how often the client has to come back, and it
+        // says how often the client must not come back, and it gives
+        // the client an identifier to send back.
+        let answer = parse_http_answer(
+            b"d8:completei5e10:downloadedi9e10:incompletei3e8:intervali1800e12:min intervali900e5:peers0:10:tracker id7:abc-123e",
+        );
+        let response = answer.expect("the answer of the tracker was not read");
+        assert_eq!(response.interval, 1800);
+        assert_eq!(
+            response.min_interval,
+            Some(900),
+            "the smallest time of the tracker was not read"
+        );
+        assert_eq!(
+            response.tracker_id.as_deref(),
+            Some("abc-123"),
+            "the name of the tracker was not read"
+        );
+        // A tracker that says nothing about the smallest time leaves
+        // the client free to come back when it likes.
+        let answer = parse_http_answer(
+            b"d8:completei5e10:downloadedi9e10:incompletei3e8:intervali1800e5:peers0:e",
+        );
+        let response = answer.expect("the answer of the tracker was not read");
+        assert_eq!(response.min_interval, None);
+        assert_eq!(response.tracker_id, None);
     }
 }

@@ -155,6 +155,58 @@ struct Torrent {
     /// The number of the peers that have a part of the content, as the
     /// tracker says it.
     leechers: u64,
+    /// The identifier that each tracker gave to the client.
+    ///
+    /// The tracker uses the identifier to know that the client that
+    /// comes back is the client that was there before, even when the
+    /// address of the client has changed.  The client sends it back
+    /// with the next announcement.
+    tracker_ids: BTreeMap<String, String>,
+    /// The smallest number of the seconds between two announcements.
+    ///
+    /// The tracker says how often the client must **not** come back: a
+    /// client that comes back too often is a client that the tracker
+    /// refuses.  The number is the largest one that the trackers of
+    /// the tier in use asked for.
+    min_interval: Option<u64>,
+    /// The number of the bytes of the content, when the link says it.
+    ///
+    /// The link of a magnet names the length of the content sometimes.
+    /// The number lets the tracker know that the client still needs
+    /// the content before the plan of the content arrives.
+    expected_length: Option<u64>,
+    /// Whether the trackers have already been told that the client has
+    /// the whole content.
+    ///
+    /// The event `completed` is told once, at the moment that the
+    /// content is whole.  A client that tells it again with every
+    /// announcement makes the tracker count one completion again and
+    /// again, and the statistics of the swarm are wrong.
+    completed_announced: bool,
+}
+
+impl Torrent {
+    /// The number of the bytes that the client still needs.
+    ///
+    /// The tracker wants to know how many bytes the client still
+    /// needs: a client that announces that it needs nothing is a seed,
+    /// and a tracker that is told otherwise counts the client as a
+    /// leecher that it never becomes.
+    ///
+    /// A client that does not know the plan of the content yet says
+    /// that it needs the whole of it: a tracker that is told that the
+    /// client needs nothing counts it as a seed, and a seed is not
+    /// given the peers that it needs to ask for the plan of the
+    /// content.
+    fn bytes_left(&self) -> u64 {
+        match self.swarm.as_ref() {
+            Some(swarm) => swarm
+                .metainfo
+                .total_length
+                .saturating_sub(swarm.downloaded),
+            None => self.expected_length.unwrap_or(UNKNOWN_LENGTH),
+        }
+    }
 }
 
 /// The configuration of a session.
@@ -347,6 +399,10 @@ impl Session {
                 warning: None,
                 seeders: 0,
                 leechers: 0,
+                tracker_ids: BTreeMap::new(),
+                min_interval: None,
+                expected_length: link.length,
+                completed_announced: false,
             },
         );
         Ok(link.info_hash)
@@ -388,6 +444,10 @@ impl Session {
                 warning: None,
                 seeders: 0,
                 leechers: 0,
+                tracker_ids: BTreeMap::new(),
+                min_interval: None,
+                expected_length: None,
+                completed_announced: false,
             },
         );
         // The plan of the content is set right away: the torrent is
@@ -428,8 +488,10 @@ impl Session {
         }
         torrent.connections.clear();
         let trackers = torrent.trackers.clone();
+        let tracker_ids = torrent.tracker_ids.clone();
+        let left = torrent.bytes_left();
         let hash = torrent.info_hash;
-        if let Err(error) = self.announce_stopped(&trackers, hash) {
+        if let Err(error) = self.announce_stopped(&trackers, &tracker_ids, left, hash) {
             torrent.error = Some(error.to_string());
         }
         // The client starts again when the torrent is resumed: the
@@ -479,8 +541,10 @@ impl Session {
                 None => continue,
             };
             let trackers = torrent.trackers.clone();
+            let tracker_ids = torrent.tracker_ids.clone();
+            let left = torrent.bytes_left();
             let info_hash = torrent.info_hash;
-            if let Err(error) = self.announce_stopped(&trackers, info_hash) {
+            if let Err(error) = self.announce_stopped(&trackers, &tracker_ids, left, info_hash) {
                 torrent.error = Some(error.to_string());
             }
             self.torrents.insert(hash, torrent);
@@ -504,21 +568,43 @@ impl Session {
     /// telling the other trackers: the reason of the first failure is
     /// given at the end, and the trackers that come after it are still
     /// told.
-    fn announce_stopped(&mut self, trackers: &TrackerTiers, info_hash: [u8; 20]) -> Result<()> {
+    fn announce_stopped(
+        &mut self,
+        trackers: &TrackerTiers,
+        tracker_ids: &BTreeMap<String, String>,
+        left: u64,
+        info_hash: [u8; 20],
+    ) -> Result<()> {
         let mut failure: Option<Error> = None;
         for url in trackers.iter() {
             let result = match tracker::kind_of(url) {
-                Ok(TrackerKind::Http) => self.announce_stopped_http(url, info_hash),
+                Ok(TrackerKind::Http) => {
+                    // The identifier of the tracker is sent back with
+                    // the last announcement: the tracker knows that the
+                    // client that is leaving is the client that was
+                    // there.
+                    let announce = tracker::Announce {
+                        uploaded: 0,
+                        downloaded: 0,
+                        left,
+                        event: tracker::AnnounceEvent::Stopped,
+                        tracker_id: tracker_ids.get(url).cloned(),
+                    };
+                    self.announce_stopped_http(url, info_hash, &announce)
+                }
                 Ok(TrackerKind::Udp) => {
                     // The tracker of the protocol without connection is
                     // told the same way.
                     self.announce_udp(
                         url,
                         info_hash,
-                        0,
-                        0,
-                        0,
-                        tracker::AnnounceEvent::Stopped,
+                        &tracker::Announce {
+                            uploaded: 0,
+                            downloaded: 0,
+                            left,
+                            event: tracker::AnnounceEvent::Stopped,
+                            tracker_id: None,
+                        },
                     )
                     .map(|_| ())
                 }
@@ -537,7 +623,12 @@ impl Session {
     }
 
     /// Tell one HTTP tracker that the client is gone.
-    fn announce_stopped_http(&mut self, url: &str, info_hash: [u8; 20]) -> Result<()> {
+    fn announce_stopped_http(
+        &mut self,
+        url: &str,
+        info_hash: [u8; 20],
+        announce: &tracker::Announce,
+    ) -> Result<()> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
             return Ok(());
@@ -546,9 +637,7 @@ impl Session {
             &info_hash,
             &self.config.peer_id,
             self.config.port,
-            0,
-            0,
-            0,
+            announce,
         );
         let request = transport::http_request(&host, &path, &query);
         use std::io::Write;
@@ -995,10 +1084,22 @@ impl Session {
                     store.mark_completed(*index)?;
                 }
             }
+            // The content may be whole now: the tracker has to be told
+            // that the client has it, and the tracker counts every
+            // event `completed` as a new download.
+            let mut whole = false;
             if let Some(swarm) = torrent.swarm.as_mut() {
                 for (index, _) in &finished {
                     swarm.completed.insert(*index);
                 }
+                whole = swarm.is_complete();
+            }
+            if whole && !torrent.completed_announced {
+                // The tracker is asked at the next round: the client
+                // does not wait for the time that the tracker asked for,
+                // because the tracker has to know that the client is a
+                // seed.
+                torrent.next_announce = 0;
             }
             torrent.store = Some(store);
             // The client tells the peers that it got the piece: a peer
@@ -1106,13 +1207,20 @@ impl Session {
             // needs: a client that announces that it needs nothing is a
             // seed, and a tracker that is told otherwise counts the
             // client as a leecher that it never becomes.
-            let (uploaded, downloaded, left) = match torrent.swarm.as_ref() {
-                Some(swarm) => (
-                    swarm.uploaded,
-                    swarm.downloaded,
-                    swarm.metainfo.total_length.saturating_sub(swarm.downloaded),
-                ),
-                None => (0, 0, 0),
+            let (uploaded, downloaded) = match torrent.swarm.as_ref() {
+                Some(swarm) => (swarm.uploaded, swarm.downloaded),
+                None => (0, 0),
+            };
+            let numbers = tracker::Announce {
+                uploaded,
+                downloaded,
+                left: torrent.bytes_left(),
+                // The event and the identifier of the tracker are
+                // chosen when the announcement is built: the event
+                // depends on what the client knows, and the identifier
+                // belongs to one tracker alone.
+                event: tracker::AnnounceEvent::None,
+                tracker_id: None,
             };
             // Whether the client has the whole content: the tracker is
             // told about it in the event of the announcement.
@@ -1121,23 +1229,25 @@ impl Session {
                 .as_ref()
                 .map(|swarm| swarm.is_complete())
                 .unwrap_or(false);
-            let peers = self.announce(
-                torrent,
-                &trackers,
-                info_hash,
-                uploaded,
-                downloaded,
-                left,
-                complete,
-            );
+            let peers = self.announce(torrent, &trackers, info_hash, &numbers, complete);
             // The trackers say how often the client has to come back.
             // The client obeys the smallest number of seconds that they
             // asked for, and falls back on the number of the ticks of
             // the configuration when no tracker answered.
-            torrent.next_announce = match torrent.announce_interval {
+            //
+            // The trackers also say how often the client must **not**
+            // come back: a client that comes back too often is a client
+            // that the tracker refuses, and a tracker that refuses the
+            // client does not name any peer.  The client waits the
+            // largest of the two numbers.
+            let mut ticks = match torrent.announce_interval {
                 Some(seconds) => ticks_of(seconds, config.tick_duration),
                 None => config.announce_interval,
             };
+            if let Some(seconds) = torrent.min_interval {
+                ticks = ticks.max(ticks_of(seconds, config.tick_duration));
+            }
+            torrent.next_announce = ticks;
             // A tracker names the peers that it knows with every
             // announcement.  The client keeps every peer once: a list
             // that grows with every announcement is a list that no
@@ -1264,6 +1374,11 @@ impl Session {
                 swarm.completed.insert(index);
             }
         }
+        // The content that is already whole was never downloaded by
+        // this client: the event `completed` is not told for it.
+        if swarm.is_complete() {
+            torrent.completed_announced = true;
+        }
         torrent.name = metainfo.name.clone();
         torrent.metainfo = Some(metainfo);
         torrent.info_bytes = info_bytes;
@@ -1303,9 +1418,7 @@ impl Session {
         torrent: &mut Torrent,
         trackers: &TrackerTiers,
         info_hash: [u8; 20],
-        uploaded: u64,
-        downloaded: u64,
-        left: u64,
+        numbers: &tracker::Announce,
         complete: bool,
     ) -> Vec<tracker::Peer> {
         let tiers = trackers.tiers();
@@ -1321,6 +1434,11 @@ impl Session {
         let mut seeders = 0u64;
         let mut leechers = 0u64;
         let mut warning: Option<String> = None;
+        // The smallest number of the seconds between two announcements:
+        // the tracker says how often the client must not come back, and
+        // the largest of those numbers is the one that the client
+        // obeys.
+        let mut min_interval: Option<u64> = None;
         let start = torrent.tier.min(tiers.len() - 1);
         for step in 0..tiers.len() {
             let index = (start + step) % tiers.len();
@@ -1329,16 +1447,29 @@ impl Session {
             // that is told that the client starts again and again does
             // not know whether the client is a new one.  A tier that
             // does not know the client yet is told that it starts.
+            //
+            // The event `completed` is told once, at the moment that
+            // the content becomes whole: a tracker counts every event
+            // `completed` as a new download, and the statistics of the
+            // swarm are wrong when the client tells it again.
             let event = if !torrent.announced || torrent.tier != index {
                 tracker::AnnounceEvent::Started
-            } else if complete {
+            } else if complete && !torrent.completed_announced {
                 tracker::AnnounceEvent::Completed
             } else {
                 tracker::AnnounceEvent::None
             };
             let mut answered = false;
             for url in &tiers[index] {
-                match self.announce_one(url, info_hash, uploaded, downloaded, left, event) {
+                // The identifier that this tracker gave is sent back:
+                // the tracker uses it to know that the client that
+                // comes back is the client that was there before.
+                let announce = tracker::Announce {
+                    event,
+                    tracker_id: torrent.tracker_ids.get(url).cloned(),
+                    ..numbers.clone()
+                };
+                match self.announce_one(url, info_hash, &announce) {
                     Ok(answer) => {
                         answered = true;
                         peers.extend(answer.peers);
@@ -1350,6 +1481,22 @@ impl Session {
                                 Some(current) => current.min(answer.interval),
                                 None => answer.interval,
                             });
+                        }
+                        // The smallest number of the seconds between
+                        // two announcements: the largest of the numbers
+                        // that the trackers asked for is the one that
+                        // the client obeys.
+                        if let Some(seconds) = answer.min_interval {
+                            min_interval = Some(match min_interval {
+                                Some(current) => current.max(seconds),
+                                None => seconds,
+                            });
+                        }
+                        // The identifier that the tracker gives is
+                        // remembered: the client sends it back with the
+                        // next announcement.
+                        if let Some(id) = answer.tracker_id {
+                            torrent.tracker_ids.insert(url.clone(), id);
                         }
                         // The trackers of the swarm all know how big it
                         // is: the numbers of the last one of them are
@@ -1380,11 +1527,22 @@ impl Session {
                 // the client has announced itself to it.
                 torrent.announced = true;
                 torrent.tier = index;
+                // The trackers know now that the client has the whole
+                // content: the event is not told again.
+                if event == tracker::AnnounceEvent::Completed {
+                    torrent.completed_announced = true;
+                }
                 break;
             }
         }
         if let Some(reason) = failure {
             torrent.error = Some(reason);
+        }
+        // The smallest number of the seconds between two announcements
+        // is kept with the torrent: the client does not come back
+        // before the tracker says that it may.
+        if let Some(seconds) = min_interval {
+            torrent.min_interval = Some(seconds);
         }
         // The size of the swarm and the warning of the trackers are
         // shown to the user.
@@ -1408,18 +1566,11 @@ impl Session {
         &mut self,
         url: &str,
         info_hash: [u8; 20],
-        uploaded: u64,
-        downloaded: u64,
-        left: u64,
-        event: tracker::AnnounceEvent,
+        announce: &tracker::Announce,
     ) -> Result<Answer> {
         match tracker::kind_of(url) {
-            Ok(TrackerKind::Udp) => {
-                self.announce_udp(url, info_hash, uploaded, downloaded, left, event)
-            }
-            Ok(TrackerKind::Http) => {
-                self.announce_http(url, info_hash, uploaded, downloaded, left, event)
-            }
+            Ok(TrackerKind::Udp) => self.announce_udp(url, info_hash, announce),
+            Ok(TrackerKind::Http) => self.announce_http(url, info_hash, announce),
             Ok(TrackerKind::Https) => {
                 // The client speaks plain HTTP.  A tracker that asks for
                 // TLS is not asked with a plaintext that it cannot read:
@@ -1438,10 +1589,7 @@ impl Session {
         &mut self,
         url: &str,
         info_hash: [u8; 20],
-        uploaded: u64,
-        downloaded: u64,
-        left: u64,
-        event: tracker::AnnounceEvent,
+        announce: &tracker::Announce,
     ) -> Result<Answer> {
         let (kind, host, port, path) = transport::tracker_address(url)?;
         if kind != TrackerKind::Http {
@@ -1451,11 +1599,8 @@ impl Session {
             &info_hash,
             &self.config.peer_id,
             self.config.port,
-            uploaded,
-            downloaded,
-            left,
             true,
-            event,
+            announce,
         );
         let request = transport::http_request(&host, &path, &query);
         use std::io::Write;
@@ -1477,6 +1622,8 @@ impl Session {
             seeders: answer.complete,
             leechers: answer.incomplete,
             warning: answer.warning,
+            min_interval: answer.min_interval,
+            tracker_id: answer.tracker_id,
         })
     }
 
@@ -1485,10 +1632,7 @@ impl Session {
         &mut self,
         url: &str,
         info_hash: [u8; 20],
-        uploaded: u64,
-        downloaded: u64,
-        left: u64,
-        event: tracker::AnnounceEvent,
+        announce: &tracker::Announce,
     ) -> Result<Answer> {
         use std::net::UdpSocket;
         let (kind, host, port, _) = transport::tracker_address(url)?;
@@ -1509,12 +1653,12 @@ impl Session {
             transaction_id: transaction,
             info_hash,
             peer_id: self.config.peer_id,
-            uploaded,
-            downloaded,
-            left,
-            event: event.into(),
+            uploaded: announce.uploaded,
+            downloaded: announce.downloaded,
+            left: announce.left,
+            event: announce.event.into(),
             address: None,
-            num_want: 50,
+            num_want: tracker::NUM_WANT,
             port: self.config.port,
         };
         socket.send(&tracker::udp_announce_request(&request))?;
@@ -1526,6 +1670,10 @@ impl Session {
             seeders: u64::from(answer.seeders),
             leechers: u64::from(answer.leechers),
             warning: None,
+            // The tracker of the protocol without connection says
+            // neither the smallest interval nor an identifier.
+            min_interval: None,
+            tracker_id: None,
         })
     }
 
@@ -1597,6 +1745,10 @@ struct Answer {
     leechers: u64,
     /// The warning of the tracker, if it gave one.
     warning: Option<String>,
+    /// The smallest number of the seconds between two announcements.
+    min_interval: Option<u64>,
+    /// The identifier that the tracker gave to the client.
+    tracker_id: Option<String>,
 }
 
 impl Answer {
@@ -1608,9 +1760,21 @@ impl Answer {
             seeders: 0,
             leechers: 0,
             warning: None,
+            min_interval: None,
+            tracker_id: None,
         }
     }
 }
+
+/// The number of the bytes that a client announces when it does not
+/// know the length of the content.
+///
+/// The client that asks for a magnet link does not know the length of
+/// the content until the plan of the content arrives.  It tells the
+/// tracker that it needs a byte of the content: a tracker that is told
+/// that the client needs nothing counts it as a seed, and a seed is
+/// not given the peers that it needs.
+pub const UNKNOWN_LENGTH: u64 = 1;
 
 /// Whether the client asks the table of the peers for this torrent.
 ///
@@ -2312,6 +2476,226 @@ mod tests {
             "the client did not tell the tracker that it is gone: {events:?}"
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_identifier_of_the_tracker_is_sent_back() {
+        // The tracker gives the client an identifier, and the client
+        // sends it back with the next announcement: the tracker uses it
+        // to know that the client that comes back is the client that
+        // was there before.
+        let tracker = Tracker::with_tracker_id("abc-123");
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-tracker-id");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let hash = session.add_metainfo(&document).unwrap();
+        session.tick();
+        // The first announcement carries no identifier: the client does
+        // not know it before the tracker gives it.
+        assert!(
+            tracker.tracker_ids().is_empty(),
+            "the client sent an identifier that it did not have"
+        );
+        // The client comes back, and the identifier travels with the
+        // announcement.
+        // The client comes back to the tracker right away: the test
+        // does not wait for the time that the tracker asked for.
+        session.torrents.get_mut(&hash).unwrap().next_announce = 0;
+        session.tick();
+        let ids = tracker.tracker_ids();
+        assert_eq!(
+            ids,
+            vec!["abc-123".to_string()],
+            "the identifier of the tracker was not sent back"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_client_does_not_come_back_before_the_tracker_says_it_may() {
+        // The tracker says how often the client has to come back, and
+        // it says how often the client must **not** come back: a client
+        // that comes back too often is a client that the tracker
+        // refuses.
+        let tracker = Tracker::with_min_interval(60, 900);
+        let (first, second) = crate::bt::testkit::sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            crate::bt::testkit::SAMPLE_PIECE_LENGTH,
+        );
+        let directory = std::env::temp_dir().join("blackbox-min-interval");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        // One tick of the session lasts a second, therefore the nine
+        // hundred seconds of the tracker are nine hundred ticks.
+        config.tick_duration = Duration::from_secs(1);
+        let mut session = Session::new(config);
+        session.add_metainfo(&document).unwrap();
+        session.tick();
+        let announced = tracker.announcements();
+        assert!(announced > 0, "the client did not announce itself");
+        // The client does not come back before the tracker says that it
+        // may, even though the interval alone would allow it sooner.
+        for _ in 0..100 {
+            session.tick();
+        }
+        assert_eq!(
+            tracker.announcements(),
+            announced,
+            "the client came back before the tracker allowed it"
+        );
+        // The client comes back when the smallest interval has passed.
+        for _ in 0..850 {
+            session.tick();
+        }
+        assert!(
+            tracker.announcements() > announced,
+            "the client did not come back when the tracker allowed it"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_client_that_does_not_know_the_length_of_the_content_is_not_a_seed() {
+        // A client that asks for a magnet link does not know the
+        // length of the content until the plan of the content arrives.
+        // A tracker that is told that the client needs nothing counts
+        // it as a seed, and a seed is not given the peers that it needs
+        // to ask for the plan of the content.
+        let tracker = Tracker::start();
+        let directory = std::env::temp_dir().join("blackbox-magnet-left");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = SessionConfig::default();
+        config.data_dir = directory.clone();
+        config.dht = false;
+        let mut session = Session::new(config);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr={}&xl=1048576",
+            "0123456789abcdef0123456789abcdef01234567",
+            tracker.announce()
+        );
+        session.add_magnet(&magnet).unwrap();
+        session.tick();
+        // The client says that it needs the content: the tracker must
+        // not count it as a seed.
+        let left = tracker.lefts().first().copied().unwrap_or(0);
+        assert!(
+            left > 0,
+            "the client told the tracker that it needs nothing: {left}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_event_of_the_completion_is_told_once() {
+        // The tracker counts every event `completed` as a new download.
+        // A client that tells it again with every announcement makes
+        // the statistics of the swarm wrong.
+        let piece_length = 16 * 1024u32;
+        let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
+        let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
+        // The tracker asks the clients to come back after two seconds:
+        // the tests do not wait for half an hour.
+        let tracker = Tracker::start_with_interval(2);
+        let document = document_with(&tracker.announce(), &[first.clone(), second.clone()], piece_length);
+        let hash = crate::bt::metainfo::parse(&document).unwrap().info_hash;
+
+        // The seed has the content already.
+        let seed_directory = std::env::temp_dir().join("blackbox-completed-seed");
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let metainfo = crate::bt::metainfo::parse(&document).unwrap();
+        let plan = document_info_bytes(&document).unwrap();
+        let root = seed_directory.join(hex::encode(&hash[..]));
+        let store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &first).unwrap());
+        assert!(store.write_piece(1, &second).unwrap());
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut seed = Session::new(seed_config);
+        seed.add_metainfo(&document).unwrap();
+
+        // The client that downloads has nothing.
+        let download_directory = std::env::temp_dir().join("blackbox-completed-download");
+        let _ = std::fs::remove_dir_all(&download_directory);
+        let download_config = SessionConfig {
+            data_dir: download_directory.clone(),
+            seed: false,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
+        let mut download = Session::new(download_config);
+        download.add_metainfo(&document).unwrap();
+
+        // The two clients talk to each other.
+        let total = (first.len() + second.len()) as u64;
+        for _ in 0..4000 {
+            seed.tick();
+            download.tick();
+            let progress = download.progress(&hash).unwrap();
+            if progress.downloaded >= total {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let progress = download.progress(&hash).unwrap();
+        assert_eq!(
+            progress.downloaded, total,
+            "the client did not download the whole content: {progress:?}"
+        );
+
+        // The client tells the tracker that it has the content, and it
+        // tells it once: the tracker counts every event `completed` as
+        // a new download.
+        let events = tracker.events();
+        let completions = events
+            .iter()
+            .filter(|event| *event == "completed")
+            .count();
+        assert_eq!(
+            completions, 1,
+            "the event of the completion was not told once: {events:?}"
+        );
+
+        // The client comes back many times, and the event is not told
+        // again.
+        for _ in 0..40 {
+            seed.tick();
+            download.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let events = tracker.events();
+        let completions = events
+            .iter()
+            .filter(|event| *event == "completed")
+            .count();
+        assert_eq!(
+            completions, 1,
+            "the event of the completion was told again: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&seed_directory);
+        let _ = std::fs::remove_dir_all(&download_directory);
     }
 
     #[test]
