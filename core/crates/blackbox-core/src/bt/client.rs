@@ -548,22 +548,12 @@ impl Session {
             }
         }
         let mut requests: Vec<(String, PeerMessage)> = Vec::new();
-        // The client tells every peer which pieces it has: a peer that
-        // does not know them does not know which of them it should ask
-        // for, and it asks for none of them.
-        for connection in &mut torrent.connections {
-            if connection.needs_bitfield() {
-                let bits = match torrent.swarm.as_ref() {
-                    Some(swarm) => swarm.bitfield(),
-                    None => continue,
-                };
-                connection.send(&PeerMessage::Bitfield { bits })?;
-            }
-        }
         // The client sends its extended handshake to the peers that
         // speak the extension protocol: a peer that does not read it
         // does not know that the client speaks it, and a peer that does
-        // not know it does not send the plan of a magnet link.
+        // not know it does not send the plan of a magnet link.  The
+        // extended handshake is the first message of the peer that
+        // speaks the extension protocol (BEP 10).
         let metadata_size = torrent.info_bytes.as_ref().map(|bytes| bytes.len() as u64);
         for connection in &mut torrent.connections {
             if connection.needs_extended_handshake() {
@@ -573,6 +563,32 @@ impl Session {
                     payload,
                 })?;
             }
+        }
+        // The client tells every peer which pieces it has: a peer that
+        // does not know them does not know which of them it should ask
+        // for, and it asks for none of them.  The bitfield stands
+        // behind the extended handshake: the peer protocol wants the
+        // extended handshake to be the first message that follows the
+        // handshake.
+        for connection in &mut torrent.connections {
+            if !connection.needs_bitfield() {
+                continue;
+            }
+            if connection.state != ConnectionState::Ready {
+                // The handshake is not done yet: the peer does not read
+                // a message before the handshake.
+                continue;
+            }
+            if connection.needs_extended_handshake() {
+                // The extended handshake of the client is still to be
+                // written: it stands before the bitfield.
+                continue;
+            }
+            let bits = match torrent.swarm.as_ref() {
+                Some(swarm) => swarm.bitfield(),
+                None => continue,
+            };
+            connection.send(&PeerMessage::Bitfield { bits })?;
         }
         // The extended handshake names the extensions of the peer, and
         // the extension of the metadata carries the plan of a magnet
