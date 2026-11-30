@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Check that the publisher of the lockfile writes the file of the lock.
 
-The lockfile of the build is published as an annotation of the run, so
-that the versions that produced the artefacts can be read from the API of
-GitHub without downloading anything.  A publisher that loses a line or a
-percent sign publishes a lockfile that is not the one of the build, so
-the publisher is proved here.
+The lockfile of the build is published as annotations of the run, so that
+the versions that produced the artefacts can be read from the API of
+GitHub without downloading anything.  A publisher that loses a line, a
+percent sign or a part publishes a lockfile that is not the one of the
+build, so the publisher is proved here.
 """
 import subprocess
 import sys
@@ -29,7 +29,7 @@ def unescape(text):
 
 
 def publish(content, name="Cargo.lock"):
-    """The annotation that the publisher writes for the given content."""
+    """The annotations that the publisher writes for the given content."""
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / name
         if content is not None:
@@ -43,6 +43,20 @@ def publish(content, name="Cargo.lock"):
     return result
 
 
+def published(result):
+    """The file of the lock that the annotations of the publisher hold."""
+    lines = result.stdout.splitlines()
+    notices = [line for line in lines if line.startswith("::notice title=")]
+    # The parts carry their number: they are put back in the order of the
+    # numbers, not in the order they were printed.
+    numbered = []
+    for line in notices:
+        title, message = line[len("::notice title=") :].split("::", 1)
+        numbered.append((title, unescape(message)))
+    numbered.sort(key=lambda entry: entry[0])
+    return "".join(message for _, message in numbered)
+
+
 def main():
     failures = []
 
@@ -52,13 +66,21 @@ def main():
         print("the publisher of the lockfile does not work")
         raise SystemExit(1)
 
-    prefix = "::notice title=the lockfile of the build::"
-    if not result.stdout.startswith(prefix):
+    if "the lockfile of the build" not in result.stdout:
         failures.append("the publisher does not write a notice")
-    else:
-        published = unescape(result.stdout[len(prefix) :].rstrip("\n"))
-        if published != SAMPLE:
-            failures.append("the published lockfile is not the file of the lock")
+    if published(result) != SAMPLE:
+        failures.append("the published lockfile is not the file of the lock")
+
+    # A file that is longer than the message of an annotation is
+    # published in parts: a publisher that cuts the file would publish a
+    # lockfile that is not the one of the build.
+    long_file = "".join(f"[[package]]\nname = \"crate-{index}\"\n" for index in range(400))
+    result = publish(long_file)
+    parts = [line for line in result.stdout.splitlines() if line.startswith("::notice")]
+    if len(parts) < 2:
+        failures.append("a long lockfile is published in one part")
+    if published(result) != long_file:
+        failures.append("the parts of a long lockfile do not hold the file")
 
     # A lockfile that is not there has to be an error, not a notice with
     # nothing in it: a run that publishes no lockfile looks like a run
