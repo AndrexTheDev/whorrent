@@ -548,9 +548,9 @@ fn the_client_refuses_to_ask_a_shard_without_a_relay() {
         route.hops.is_empty(),
         "the route of the shard has no relay: the overlay is too small"
     );
-    // The client knows the shard and the directory, and nothing else, so
-    // there is no relay for the safety route either.
-    client.add_node(shard_node.identity.info.clone());
+    // The client knows the directory and nothing else, so there is no
+    // relay for the safety route either: the only node of its table is
+    // the directory, and the directory is never a relay.
     let private = client
         .fetch_private_route(route.route_id)
         .expect("the route of the shard is fetched");

@@ -148,8 +148,8 @@ test.describe('BlackBox core in the browser', () => {
         await page.locator('#audit-button').click();
 
         const scenarios = page.locator('#audit-results .scenario');
-        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(8);
-        for (let index = 0; index < 8; index += 1) {
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(9);
+        for (let index = 0; index < 9; index += 1) {
             await expect(scenarios.nth(index)).toContainText('PASS');
         }
         await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
@@ -160,6 +160,7 @@ test.describe('BlackBox core in the browser', () => {
         await expect(scenarios.nth(5)).toContainText('A publisher that floods the directory');
         await expect(scenarios.nth(6)).toContainText('A peer that knows the route but not the secret');
         await expect(scenarios.nth(7)).toContainText('A peer that asks for a huge reply path');
+        await expect(scenarios.nth(8)).toContainText('A relay that is used to reach a host of the network');
     });
 
     test('the privacy level can be changed at runtime', async ({ page }) => {
