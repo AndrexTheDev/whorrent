@@ -141,6 +141,24 @@ jobs:
         run: |
           python3 "${{ github.workspace }}/scripts/emit-annotations.py" /tmp/build.log compiler --part 4 --parts 4
 
+      - name: Check the shape of the sources
+        id: fmt
+        working-directory: core
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log || true
+
+      - name: Publish the diagnostics of the formatter (1 of 2)
+        if: always() && steps.fmt.outcome != 'success'
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt | head -20
+
+      - name: Publish the diagnostics of the formatter (2 of 2)
+        if: always() && steps.fmt.outcome != 'success'
+        run: |
+          python3 "${{ github.workspace }}/scripts/emit-format-annotations.py" /tmp/fmt.log rustfmt | tail -n +21 | head -20
+
       - name: Run the unit and integration tests
         id: test
         working-directory: core

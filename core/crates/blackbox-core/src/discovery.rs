@@ -562,7 +562,7 @@ fn layout(keywords: &[([u8; KEYWORD_HASH_LEN], u32)]) -> DirectoryLayout {
             buckets: vec![Vec::new()],
         };
     }
-    let mut bucket_count = keywords.len().saturating_mul(2).max(1).min(MAX_BUCKETS);
+    let mut bucket_count = keywords.len().saturating_mul(2).clamp(1, MAX_BUCKETS);
     loop {
         let buckets = build_buckets(keywords, bucket_count);
         let largest = buckets.iter().map(|bucket| bucket.len()).max().unwrap_or(0);
