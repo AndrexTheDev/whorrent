@@ -394,6 +394,95 @@ fn the_split_pir_stays_split_over_the_overlay() {
 }
 
 #[test]
+fn the_answer_of_one_shard_is_not_the_block_of_the_bucket() {
+    // The privacy of the split PIR does not depend on the transport of the
+    // query: a single shard sees a mixture of all the buckets, and the
+    // block of the bucket that was asked for is there only once the two
+    // answers are combined.  The two shards are independent operators, and
+    // an operator that keeps the answer of its own query still learns
+    // nothing about the keyword.
+    let (_network, _nodes, shard_nodes, client) = overlay_for_the_blind_query(2);
+    let db = small_index();
+    client
+        .refresh_routing_table()
+        .expect("the routing table is refreshed");
+    let mut backends: Vec<Arc<dyn PirBackend>> = Vec::new();
+    for shard_node in &shard_nodes {
+        let backend = overlay_backend(&client, shard_node, &db);
+        backends.push(backend);
+    }
+    let hash = blackbox_core::discovery::keyword_hash("file3");
+    let bucket = blackbox_core::discovery::bucket_of(&hash, db.bucket_count());
+    let mut scalars_a = vec![0u8; db.bucket_count()];
+    for (index, scalar) in scalars_a.iter_mut().enumerate() {
+        *scalar = (index as u8).wrapping_mul(7).wrapping_add(3);
+    }
+    let mut scalars_b = scalars_a.clone();
+    scalars_b[bucket] ^= 0x01;
+    let answer_a = backends[0]
+        .blind_keyword_query(&scalars_a)
+        .expect("the first shard answers");
+    let answer_b = backends[1]
+        .blind_keyword_query(&scalars_b)
+        .expect("the second shard answers");
+    assert_eq!(answer_a.len(), answer_b.len());
+    let mut combined = vec![0u8; answer_a.len()];
+    for (index, byte) in combined.iter_mut().enumerate() {
+        *byte = answer_a[index] ^ answer_b[index];
+    }
+    // The combination of the two answers holds the keyword that was asked
+    // for.
+    let mut found = false;
+    for entry in 0..db.bucket_capacity() {
+        let start = entry * KEYWORD_ENTRY_LEN;
+        let mut candidate = [0u8; blackbox_core::discovery::KEYWORD_HASH_LEN];
+        candidate.copy_from_slice(&combined[start..start + candidate.len()]);
+        if candidate == hash {
+            found = true;
+        }
+    }
+    assert!(found, "the combination of the two answers holds the keyword");
+    // The answer of a single shard does not.
+    let mut leaked = false;
+    for entry in 0..db.bucket_capacity() {
+        let start = entry * KEYWORD_ENTRY_LEN;
+        let mut candidate = [0u8; blackbox_core::discovery::KEYWORD_HASH_LEN];
+        candidate.copy_from_slice(&answer_a[start..start + candidate.len()]);
+        if candidate == hash {
+            leaked = true;
+        }
+    }
+    assert!(
+        !leaked,
+        "the answer of a single shard must not hold the keyword that was asked for"
+    );
+}
+
+#[test]
+fn a_shard_that_holds_another_index_is_refused_over_the_overlay() {
+    // The client compares the commitments and the layout of the two shards
+    // before it asks for anything, and it does so over the overlay as
+    // well: a shard that drifted is named before the client trusts it.
+    let (_network, _nodes, shard_nodes, client) = overlay_for_the_blind_query(2);
+    let db = small_index();
+    // The second shard holds another directory.
+    let mut other_keywords = std::collections::HashMap::new();
+    other_keywords.insert("file0".to_string(), 0u32);
+    let other = Arc::new(ShardDb::build(db.slots.clone(), &other_keywords));
+    client
+        .refresh_routing_table()
+        .expect("the routing table is refreshed");
+    let first = overlay_backend(&client, &shard_nodes[0], &db);
+    let second = overlay_backend(&client, &shard_nodes[1], &other);
+    let error = DiscoveryClient::new(DiscoveryMode::SplitPir, vec![first, second], [5u8; 32])
+        .expect_err("the shards do not hold the same index");
+    assert!(
+        error.to_string().contains("directory"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn the_engine_does_not_ask_a_shard_over_tcp() {
     // The blind query of the client travels through the overlay.  A
     // client that asks a shard over TCP hands its address to the operator
