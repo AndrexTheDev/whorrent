@@ -198,6 +198,11 @@ impl PieceStore {
             }
         }
         let state_path = store.root.join(STATE_FILE);
+        // Whether the state of the disk names the pieces of this
+        // content.  A state that names them is the truth: the client
+        // does not read the content again, piece by piece, every time
+        // that it starts.
+        let mut state_named = false;
         if state_path.exists() {
             let text = std::fs::read_to_string(&state_path)?;
             let state = PieceState::parse(&text)?;
@@ -216,18 +221,21 @@ impl PieceStore {
                 && state.piece_length == store.piece_length
             {
                 store.completed = state.completed;
+                state_named = true;
             }
         }
         // The pieces that lie on the disk are taken up as well: a user
         // that has the content already is a seed, and a client that does
         // not see the pieces on the disk downloads them again and writes
         // them over the files of the user.
-        for index in 0..store.piece_count() {
-            if store.completed.contains(&index) {
-                continue;
-            }
-            if store.piece_is_there(index).unwrap_or(false) {
-                store.completed.insert(index);
+        if !state_named {
+            for index in 0..store.piece_count() {
+                if store.completed.contains(&index) {
+                    continue;
+                }
+                if store.piece_is_there(index).unwrap_or(false) {
+                    store.completed.insert(index);
+                }
             }
         }
         Ok(store)

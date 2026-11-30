@@ -1198,7 +1198,7 @@ mod tests {
         info.push(b'e');
         info.extend_from_slice(format!("6:pieces{}:", pieces.len() * 20).as_bytes());
         for piece in pieces {
-            info.extend_from_slice(&sha1::digest(piece));
+            info.extend_from_slice(&crate::bt::sha1::digest(piece));
         }
         info.push(b'e');
         let mut document = Vec::new();
@@ -1260,17 +1260,19 @@ mod tests {
         let metainfo = crate::bt::metainfo::parse(&document).unwrap();
         let plan = document_info_bytes(&document).unwrap();
         let root = seed_directory.join(hex::encode(&hash[..]));
-        let mut store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
+        let store = crate::bt::store::PieceStore::open(&root, &metainfo, &plan).unwrap();
         store.create_files().unwrap();
         assert!(store.write_piece(0, &first).unwrap());
         assert!(store.write_piece(1, &second).unwrap());
 
-        let mut seed_config = SessionConfig::default();
-        seed_config.data_dir = seed_directory.clone();
-        seed_config.seed = true;
-        seed_config.dht = false;
-        seed_config.announce_interval = 2;
-        seed_config.connect_interval = 1;
+        let seed_config = SessionConfig {
+            data_dir: seed_directory.clone(),
+            seed: true,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
         let mut seed = Session::new(seed_config);
         seed.add_metainfo(&document).unwrap();
 
@@ -1278,12 +1280,14 @@ mod tests {
         // the peers and takes the pieces from the seed.
         let download_directory = std::env::temp_dir().join("blackbox-loopback-download");
         let _ = std::fs::remove_dir_all(&download_directory);
-        let mut download_config = SessionConfig::default();
-        download_config.data_dir = download_directory.clone();
-        download_config.seed = false;
-        download_config.dht = false;
-        download_config.announce_interval = 2;
-        download_config.connect_interval = 1;
+        let download_config = SessionConfig {
+            data_dir: download_directory.clone(),
+            seed: false,
+            dht: false,
+            announce_interval: 2,
+            connect_interval: 1,
+            ..SessionConfig::default()
+        };
         let mut download = Session::new(download_config);
         download.add_metainfo(&document).unwrap();
 
