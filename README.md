@@ -422,7 +422,11 @@ pretending to work.
 The client asks for one permission: the network.  The state of the network
 is not asked for, because the client does not read it.  The backup of the
 application is switched off, so that the blinded store is not copied
-somewhere else by the system.
+somewhere else by the system.  The transfer from one device to another is
+a separate switch on Android 12 and later: the rules of the extraction
+(`res/xml/data_extraction_rules.xml`) exclude every domain from it as
+well, because the data of the application is copied to the new device
+without the permission of the user.
 
 The numbers of the settings screen are read as they are written.  A shard
 count that is too small and a rate that is not a number are named on the
