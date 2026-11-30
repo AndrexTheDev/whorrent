@@ -31,6 +31,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// fills the buffer of the peer and the peers of the swarm slow down.
 pub const MAX_OUTSTANDING: usize = 16;
 
+/// The number of the requests of a peer that the client keeps.
+pub const MAX_PEER_REQUESTS: usize = 32;
+
 /// The number of the peers that a client talks to at the same time.
 pub const MAX_PEERS: usize = 50;
 
@@ -102,6 +105,12 @@ pub struct Swarm {
     /// The number of the pieces that were dropped because their hash was
     /// not the one of the plan.
     pub corrupt: u64,
+    /// Whether the client shares the pieces that it has.
+    ///
+    /// A client that does not share does not let a peer download from
+    /// it: it stays choked and it does not answer the requests of the
+    /// peers.
+    sharing: bool,
 }
 
 impl Swarm {
@@ -118,7 +127,28 @@ impl Swarm {
             downloaded: 0,
             uploaded: 0,
             corrupt: 0,
+            sharing: true,
         }
+    }
+
+    /// Say whether the client shares the pieces that it has.
+    ///
+    /// A client that does not share keeps every peer choked and refuses
+    /// the requests of the peers: a peer that is unchoked and gets
+    /// nothing is a peer that waits for nothing.
+    pub fn set_sharing(&mut self, sharing: bool) {
+        self.sharing = sharing;
+        if !sharing {
+            for peer in self.peers.values_mut() {
+                peer.choking = true;
+                peer.requests.clear();
+            }
+        }
+    }
+
+    /// Whether the client shares the pieces that it has.
+    pub fn sharing(&self) -> bool {
+        self.sharing
     }
 
     /// The number of the pieces of the content.
@@ -274,7 +304,13 @@ impl Swarm {
                             "the peer asked for a block that is too long".into(),
                         ));
                     }
-                    peer.requests.push((*index, *begin, *length));
+                    // The queue of the requests of a peer is bounded: a
+                    // peer that asks for a million blocks does not make
+                    // the client keep them all in the memory.  A client
+                    // that does not share does not keep them at all.
+                    if self.sharing && peer.requests.len() < MAX_PEER_REQUESTS {
+                        peer.requests.push((*index, *begin, *length));
+                    }
                 }
                 PeerMessage::Cancel {
                     index,
@@ -337,8 +373,9 @@ impl Swarm {
         // The client lets the peer download from it when the peer is
         // interested and the client has something to share.  A client
         // that chokes every peer that asks for a piece is a client that
-        // the swarm loses.
-        if self.has_pieces_to_share() {
+        // the swarm loses.  A client that does not share keeps every
+        // peer choked.
+        if self.sharing && self.has_pieces_to_share() {
             let peer = self.peers.get(address).expect("the peer is there");
             if peer.peer_interested && peer.choking {
                 if let Some(peer) = self.peers.get_mut(address) {
@@ -765,6 +802,63 @@ mod tests {
         // The request is answered once: a peer that asks again asks
         // again.
         assert!(swarm.take_requests().is_empty());
+    }
+
+    #[test]
+    fn a_client_that_does_not_share_keeps_every_peer_choked() {
+        let mut swarm = Swarm::new(sample());
+        swarm.set_sharing(false);
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm.completed.insert(0);
+        // The peer says that it wants to download: a client that does
+        // not share does not let it.
+        let out = swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Interested)
+            .unwrap();
+        assert!(!out.contains(&PeerMessage::Unchoke));
+        // The peer asks for a block anyway: the request is not kept.
+        swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Request {
+                    index: 0,
+                    begin: 0,
+                    length: 1024,
+                },
+            )
+            .unwrap();
+        assert!(swarm.take_requests().is_empty());
+    }
+
+    #[test]
+    fn the_requests_of_a_peer_are_bounded() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        // A peer that asks for a million blocks does not make the client
+        // keep them all in the memory.
+        for _ in 0..(MAX_PEER_REQUESTS * 4) {
+            swarm
+                .apply(
+                    "127.0.0.1:6881",
+                    &PeerMessage::Request {
+                        index: 0,
+                        begin: 0,
+                        length: 1024,
+                    },
+                )
+                .unwrap();
+        }
+        // The client answers them in rounds, and the rounds together
+        // hold every request that the peer sent and no more.
+        let mut answered = 0;
+        loop {
+            let round = swarm.take_requests();
+            if round.is_empty() {
+                break;
+            }
+            answered += round.len();
+        }
+        assert_eq!(MAX_PEER_REQUESTS, answered);
     }
 
     #[test]

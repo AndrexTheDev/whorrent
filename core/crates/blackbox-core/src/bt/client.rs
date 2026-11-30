@@ -784,6 +784,9 @@ impl Session {
         let bytes = info_bytes.clone().unwrap_or_default();
         let store = PieceStore::open(&directory, &metainfo, &bytes)?;
         let mut swarm = Swarm::new(metainfo.clone());
+        // A client that does not share does not let a peer download from
+        // it.
+        swarm.set_sharing(self.config.seed);
         // The pieces that the store already has are not asked again.
         for index in 0..metainfo.piece_count() {
             if store.has(index) {
