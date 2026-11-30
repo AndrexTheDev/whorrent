@@ -68,8 +68,63 @@ pub struct Metainfo {
     pub is_private: bool,
     /// The number of the bytes of the `info` dictionary.
     pub metadata_size: usize,
-    /// The trackers of the torrent.
-    pub trackers: Vec<String>,
+    /// The trackers of the torrent, in the tiers of the protocol.
+    pub trackers: TrackerTiers,
+}
+
+/// The trackers of a torrent, in the tiers of the protocol.
+///
+/// The protocol writes the trackers of a torrent in tiers: the trackers
+/// of a tier are used one after the other, and the next tier is used
+/// only when the trackers of the tier that is in use do not answer.
+/// A torrent that names no tier at all has one tier with every tracker
+/// of it.
+///
+/// The tiers are not decoration: a client that flattens them asks every
+/// tracker of every tier at every announcement, and a tracker that is
+/// slow or that is down holds the client back instead of letting it
+/// fall over to the tier that works.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackerTiers {
+    /// The tiers, in the order of the protocol.
+    tiers: Vec<Vec<String>>,
+}
+
+impl TrackerTiers {
+    /// No tracker at all.
+    pub fn new() -> TrackerTiers {
+        TrackerTiers { tiers: Vec::new() }
+    }
+
+    /// The trackers of a torrent that does not name its tiers.
+    ///
+    /// Every tracker gets a tier of its own: a tracker that does not
+    /// answer does not keep the client from asking the next one.
+    pub fn from_flat(urls: Vec<String>) -> TrackerTiers {
+        TrackerTiers {
+            tiers: urls.into_iter().map(|url| vec![url]).collect(),
+        }
+    }
+
+    /// The tiers, in the order of the protocol.
+    pub fn tiers(&self) -> &[Vec<String>] {
+        &self.tiers
+    }
+
+    /// Every tracker of every tier, in the order of the protocol.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.tiers.iter().flatten().map(|url| url.as_str())
+    }
+
+    /// The number of trackers of every tier.
+    pub fn len(&self) -> usize {
+        self.tiers.iter().map(|tier| tier.len()).sum()
+    }
+
+    /// Whether there is no tracker at all.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl Metainfo {
@@ -212,7 +267,7 @@ pub fn parse_info(info_bytes: &[u8]) -> Result<Metainfo> {
         total_length,
         is_private,
         metadata_size,
-        trackers: Vec::new(),
+        trackers: TrackerTiers::new(),
     })
 }
 
@@ -361,15 +416,20 @@ fn read_files(entries: &[bencode::Entry]) -> Result<Vec<FileEntry>> {
 }
 
 /// Read the trackers of a torrent.
-fn read_trackers(entries: &[bencode::Entry]) -> Vec<String> {
-    let mut trackers = Vec::new();
-    if let Some(announce) = entries
+///
+/// The tiers of the protocol are kept: the trackers of `announce-list`
+/// are written in tiers, and a client that asks every tracker of every
+/// tier at once does not fail over to the tier that works.  The tracker
+/// of the older `announce` key is the first tier of the torrent when
+/// the torrent names its tiers as well: a torrent that names a tracker
+/// only in that key is still asked that tracker.
+fn read_trackers(entries: &[bencode::Entry]) -> TrackerTiers {
+    let announce = entries
         .iter()
         .find(|entry| entry.has_key(b"announce"))
         .and_then(|entry| entry.value.as_bytes())
-    {
-        trackers.push(String::from_utf8_lossy(announce).into_owned());
-    }
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let mut tiers: Vec<Vec<String>> = Vec::new();
     if let Some(list) = entries
         .iter()
         .find(|entry| entry.has_key(b"announce-list"))
@@ -380,14 +440,29 @@ fn read_trackers(entries: &[bencode::Entry]) -> Vec<String> {
                 Value::List(items) => items.as_slice(),
                 other => std::slice::from_ref(other),
             };
+            let mut urls = Vec::new();
             for item in tier {
                 if let Some(bytes) = item.as_bytes() {
-                    trackers.push(String::from_utf8_lossy(bytes).into_owned());
+                    urls.push(String::from_utf8_lossy(bytes).into_owned());
                 }
+            }
+            // A tier without a tracker is not a tier: it would be a
+            // step of the failover that leads nowhere.
+            if !urls.is_empty() {
+                tiers.push(urls);
             }
         }
     }
-    trackers
+    if let Some(announce) = announce {
+        // A tracker that is named twice is not asked twice.
+        let named = tiers
+            .iter()
+            .any(|tier| tier.iter().any(|url| *url == announce));
+        if !named {
+            tiers.insert(0, vec![announce]);
+        }
+    }
+    TrackerTiers { tiers }
 }
 
 /// A magnet link of a torrent (BEP 9).
@@ -632,7 +707,10 @@ mod tests {
         assert_eq!(metainfo.total_length, 307_200);
         assert_eq!(metainfo.files.len(), 1);
         assert_eq!(metainfo.files[0].path, vec!["sample.txt".to_string()]);
-        assert_eq!(metainfo.trackers, vec!["http://tracker.example/ann"]);
+        assert_eq!(
+            metainfo.trackers.tiers(),
+            &[vec!["http://tracker.example/ann".to_string()]]
+        );
         assert!(!metainfo.is_private);
         assert_eq!(metainfo.info_hash_hex().len(), 40);
     }
@@ -798,6 +876,92 @@ mod tests {
         let link =
             MagnetLink::parse("magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU").unwrap();
         assert_eq!(link.info_hash_hex().len(), 40);
+    }
+
+    #[test]
+    fn the_tiers_of_the_trackers_are_kept() {
+        // A torrent that names its trackers in tiers keeps the tiers: a
+        // client that flattens them asks every tracker of every tier at
+        // once and never fails over to the tier that works.
+        let mut info = Vec::new();
+        info.push(b'd');
+        bencode_key(&mut info, "length");
+        bencode_int(&mut info, 307_200);
+        bencode_key(&mut info, "name");
+        bencode_bytes(&mut info, b"sample.txt");
+        bencode_key(&mut info, "piece length");
+        bencode_int(&mut info, 262_144);
+        bencode_key(&mut info, "pieces");
+        bencode_bytes(&mut info, &[0u8; 40]);
+        info.push(b'e');
+
+        let mut document = Vec::new();
+        document.push(b'd');
+        bencode_key(&mut document, "announce");
+        bencode_bytes(&mut document, b"http://tracker.example/ann");
+        bencode_key(&mut document, "announce-list");
+        document.push(b'l');
+        // The first tier holds one tracker and the second one holds two.
+        document.push(b'l');
+        bencode_bytes(&mut document, b"http://first.example/ann");
+        document.push(b'e');
+        document.push(b'l');
+        bencode_bytes(&mut document, b"http://second.example/ann");
+        bencode_bytes(&mut document, b"http://third.example/ann");
+        document.push(b'e');
+        document.push(b'e');
+        bencode_key(&mut document, "info");
+        document.extend_from_slice(&info);
+        document.push(b'e');
+
+        let metainfo = parse(&document).unwrap();
+        let tiers = metainfo.trackers.tiers();
+        // The tracker of the older key is asked first, and it is not
+        // asked twice: it is not named again in the tiers.
+        assert_eq!(tiers.len(), 3, "the tiers were flattened: {:?}", tiers);
+        assert_eq!(tiers[0], vec!["http://tracker.example/ann".to_string()]);
+        assert_eq!(tiers[1], vec!["http://first.example/ann".to_string()]);
+        assert_eq!(
+            tiers[2],
+            vec![
+                "http://second.example/ann".to_string(),
+                "http://third.example/ann".to_string()
+            ]
+        );
+        assert_eq!(metainfo.trackers.len(), 4);
+    }
+
+    #[test]
+    fn a_tracker_that_is_named_twice_is_not_asked_twice() {
+        let mut info = Vec::new();
+        info.push(b'd');
+        bencode_key(&mut info, "length");
+        bencode_int(&mut info, 307_200);
+        bencode_key(&mut info, "name");
+        bencode_bytes(&mut info, b"sample.txt");
+        bencode_key(&mut info, "piece length");
+        bencode_int(&mut info, 262_144);
+        bencode_key(&mut info, "pieces");
+        bencode_bytes(&mut info, &[0u8; 40]);
+        info.push(b'e');
+
+        let mut document = Vec::new();
+        document.push(b'd');
+        bencode_key(&mut document, "announce");
+        bencode_bytes(&mut document, b"http://tracker.example/ann");
+        bencode_key(&mut document, "announce-list");
+        document.push(b'l');
+        document.push(b'l');
+        bencode_bytes(&mut document, b"http://tracker.example/ann");
+        document.push(b'e');
+        document.push(b'e');
+        bencode_key(&mut document, "info");
+        document.extend_from_slice(&info);
+        document.push(b'e');
+
+        let metainfo = parse(&document).unwrap();
+        assert_eq!(metainfo.trackers.len(), 1);
+        assert_eq!(metainfo.trackers.tiers().len(), 1);
     }
 
     #[test]

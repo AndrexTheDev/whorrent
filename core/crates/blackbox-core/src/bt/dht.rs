@@ -24,6 +24,10 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 pub const NODE_ID_LEN: usize = 20;
 
 /// The address of a node of the table.
+///
+/// The node is not a tracker: the client does not announce itself to it
+/// as if it were, and the table of the peers has its own list of the
+/// nodes that it starts with.
 pub const BOOTSTRAP_URL: &str = "dht://router.bittorrent.com:6881";
 
 /// The nodes that the table of a client starts with.

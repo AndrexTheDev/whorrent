@@ -9,6 +9,7 @@
 #![cfg(test)]
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 
 /// A tracker that collects the peers that announce themselves.
 ///
@@ -21,16 +22,54 @@ pub struct Tracker {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// The events that the clients announced.
+    ///
+    /// The tracker remembers the events of the clients: a test that
+    /// wants to know that the client told the tracker that it is gone
+    /// looks at them.
+    events: Arc<Mutex<Vec<String>>>,
+    /// The number of the announcements that the tracker received.
+    announcements: Arc<Mutex<u64>>,
+    /// The number of the seconds that the tracker asks the client to
+    /// wait.
+    interval: u64,
 }
 
 impl Tracker {
     /// Start a tracker on a port of the local host.
+    ///
+    /// The tracker asks the clients to come back after the half of an
+    /// hour, which is what the trackers of the network do.
     pub fn start() -> Tracker {
+        Tracker::start_with_interval(1800)
+    }
+
+    /// Start a tracker that asks the clients to come back after the
+    /// given number of seconds.
+    pub fn start_with_interval(interval: u64) -> Tracker {
+        Tracker::start_inner(interval, false)
+    }
+
+    /// Start a tracker that refuses every client.
+    ///
+    /// The tracker answers with an error instead of with peers: a test
+    /// that wants to know that the client fails over to the next tier
+    /// of the trackers puts one of these in the first tier.
+    pub fn refusing() -> Tracker {
+        Tracker::start_inner(1800, true)
+    }
+
+    /// Start the tracker with the given behaviour.
+    fn start_inner(interval: u64, refuse: bool) -> Tracker {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = std::sync::Arc::clone(&stop);
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let announcements: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+        let thread_events = Arc::clone(&events);
+        let thread_announcements = Arc::clone(&announcements);
         let handle = std::thread::spawn(move || {
             // The peers that announced themselves, by their address.
             let mut peers: Vec<[u8; 6]> = Vec::new();
@@ -73,6 +112,21 @@ impl Tracker {
                         peers.push(peer);
                     }
                 }
+                // The tracker remembers what the client told it.
+                if let Ok(mut events) = thread_events.lock() {
+                    events.push(event_of_the_request(&text));
+                }
+                if let Ok(mut count) = thread_announcements.lock() {
+                    *count += 1;
+                }
+                if refuse {
+                    // The tracker refuses the client: the answer is an
+                    // error and not a list of peers.
+                    let answer =
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec();
+                    let _ = stream.write_all(&answer);
+                    continue;
+                }
                 // The answer names every peer but the one that asked.
                 let others: Vec<[u8; 6]> = peers
                     .iter()
@@ -81,7 +135,7 @@ impl Tracker {
                     .collect();
                 let mut body = Vec::new();
                 body.push(b'd');
-                body.extend_from_slice(b"8:intervali1800e");
+                body.extend_from_slice(format!("8:intervali{interval}e").as_bytes());
                 body.extend_from_slice(format!("5:peers{}:", others.len() * 6).as_bytes());
                 for known in &others {
                     body.extend_from_slice(known);
@@ -98,12 +152,34 @@ impl Tracker {
             port,
             stop,
             handle: Some(handle),
+            events,
+            announcements,
+            interval,
         }
     }
 
     /// The address of the tracker.
     pub fn announce(&self) -> String {
         format!("http://127.0.0.1:{}/announce", self.port)
+    }
+
+    /// The number of the seconds that the tracker asks the clients to
+    /// wait.
+    pub fn interval(&self) -> u64 {
+        self.interval
+    }
+
+    /// The events that the clients announced.
+    pub fn events(&self) -> Vec<String> {
+        self.events.lock().map(|events| events.clone()).unwrap_or_default()
+    }
+
+    /// The number of the announcements that the tracker received.
+    pub fn announcements(&self) -> u64 {
+        match self.announcements.lock() {
+            Ok(count) => *count,
+            Err(_) => 0,
+        }
     }
 }
 
@@ -118,8 +194,8 @@ impl Drop for Tracker {
 
 /// The address of the peer that sent the request.
 ///
-/// The peers of the test are on the local host, and the client tells
-/// the tracker the port that it listens on.
+/// The peers of the test are on the local host, and the client tells the
+/// tracker the port that it listens on.
 fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
     let port = request
         .split("&port=")
@@ -129,6 +205,24 @@ fn peer_of_the_request(request: &str) -> Option<[u8; 6]> {
         .parse::<u16>()
         .ok()?;
     Some([127, 0, 0, 1, (port >> 8) as u8, (port & 0xff) as u8])
+}
+
+/// The event that the client told the tracker.
+///
+/// A client that says nothing is a client that is alive, and the
+/// tracker remembers the events that it was told.
+fn event_of_the_request(request: &str) -> String {
+    request
+        .split("&event=")
+        .nth(1)
+        .map(|value| {
+            value
+                .split('&')
+                .next()
+                .unwrap_or("none")
+                .to_string()
+        })
+        .unwrap_or_else(|| "none".to_string())
 }
 
 /// The document of a torrent of one file with the given pieces.
@@ -157,6 +251,39 @@ pub fn document_with(announce: &str, pieces: &[Vec<u8>], piece_length: u32) -> V
     document
 }
 
+/// The document of a torrent that names its trackers in tiers.
+///
+/// The document is the one of [`document_with`] with the trackers of
+/// the tiers added to it: the first tier holds the trackers that are
+/// asked first, and the client asks the next tier only when the
+/// trackers of the tier that is in use do not answer.
+pub fn document_with_tiers(
+    tiers: &[Vec<String>],
+    pieces: &[Vec<u8>],
+    piece_length: u32,
+) -> Vec<u8> {
+    let mut document = document_with(&tiers[0][0], pieces, piece_length);
+    // The list of the tiers is written before the plan of the content:
+    // the order of the keys of a dictionary does not matter.
+    let mut list = Vec::new();
+    list.push(b'l');
+    for tier in tiers {
+        list.push(b'l');
+        for url in tier {
+            list.extend_from_slice(format!("{}:", url.len()).as_bytes());
+            list.extend_from_slice(url.as_bytes());
+        }
+        list.push(b'e');
+    }
+    list.push(b'e');
+    let mut with_tiers = Vec::new();
+    with_tiers.push(b'd');
+    with_tiers.extend_from_slice(b"13:announce-list");
+    with_tiers.extend_from_slice(&list);
+    with_tiers.extend_from_slice(&document[1..]);
+    with_tiers
+}
+
 /// The content of two pieces of sixteen kilobytes.
 ///
 /// The bytes of the two pieces are different, so that a piece that is
@@ -164,9 +291,7 @@ pub fn document_with(announce: &str, pieces: &[Vec<u8>], piece_length: u32) -> V
 pub fn sample_content() -> (Vec<u8>, Vec<u8>) {
     let piece_length = 16 * 1024u32;
     let first: Vec<u8> = (0..piece_length).map(|byte| byte as u8).collect();
-    let second: Vec<u8> = (0..piece_length)
-        .map(|byte| (byte as u8).wrapping_add(7))
-        .collect();
+    let second: Vec<u8> = (0..piece_length).map(|byte| (byte as u8).wrapping_add(7)).collect();
     (first, second)
 }
 
@@ -193,4 +318,19 @@ pub fn seed_with_content(
     assert!(store.write_piece(0, first).unwrap());
     assert!(store.write_piece(1, second).unwrap());
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tracker_asks_the_clients_to_come_back_after_half_an_hour() {
+        // The tracker of the network asks the clients to come back after
+        // the half of an hour, and the client that asks more often is a
+        // client that the tracker refuses.
+        let tracker = Tracker::start();
+        assert_eq!(tracker.interval(), 1800);
+        assert!(tracker.announce().starts_with("http://127.0.0.1:"));
+    }
 }

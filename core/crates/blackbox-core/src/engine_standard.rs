@@ -176,6 +176,11 @@ impl StandardSession {
             data_dir: self.data_dir.clone(),
             seed,
             dht,
+            // The session has no clock of its own: it counts the rounds
+            // of the worker of the engine, and it needs to know how long
+            // a round lasts to obey the number of the seconds that a
+            // tracker asks for.
+            tick_duration: crate::engine::WORKER_PERIOD,
             ..SessionConfig::default()
         };
         let session = Session::new(config);

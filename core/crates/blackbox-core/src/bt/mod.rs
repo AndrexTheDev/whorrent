@@ -42,7 +42,7 @@ pub mod transport;
 
 pub use client::{Session, SessionConfig, TorrentProgress, TorrentState};
 pub use metadata::MetadataCollector;
-pub use metainfo::{MagnetLink, Metainfo};
+pub use metainfo::{MagnetLink, Metainfo, TrackerTiers};
 pub use peer::{PeerMessage, PeerState};
 pub use piece::{BLOCK_SIZE, MAX_PIECE_LEN};
 pub use store::PieceStore;

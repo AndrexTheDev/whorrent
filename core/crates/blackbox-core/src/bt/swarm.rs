@@ -714,7 +714,7 @@ mod tests {
             total_length: 64 * 1024,
             is_private: false,
             metadata_size: 0,
-            trackers: Vec::new(),
+            trackers: crate::bt::metainfo::TrackerTiers::new(),
         }
     }
 

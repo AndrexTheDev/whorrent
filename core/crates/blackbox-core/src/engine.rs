@@ -170,6 +170,14 @@ pub const MAX_TRANSFER_FAILURES: u32 = 3;
 /// entries is bounded: a client that searches a million keywords must not
 /// fill the memory of the process with the answers.
 pub const MAX_SEARCH_CACHE: usize = 256;
+/// The time that the worker of the engine waits between two rounds.
+///
+/// The worker moves the transfers and the session of the standard
+/// protocol.  The session of the standard protocol has no clock of its
+/// own: it counts the rounds of the worker, and it needs to know how
+/// long a round lasts to turn the number of the seconds that a tracker
+/// asks for into a number of rounds.
+pub const WORKER_PERIOD: Duration = Duration::from_millis(25);
 
 impl EngineConfig {
     /// A configuration with a random seed.
@@ -770,7 +778,7 @@ impl Engine {
                             "the transfer worker stopped unexpectedly, resume the transfer",
                         );
                     }
-                    crate::net::sleep(Duration::from_millis(25));
+                    crate::net::sleep(WORKER_PERIOD);
                 }
             });
         }
@@ -3210,7 +3218,9 @@ mod tests {
             document_with, sample_content, seed_with_content, Tracker, SAMPLE_PIECE_LENGTH,
         };
 
-        let tracker = Tracker::start();
+        // The tracker asks the clients to come back after a second: the
+        // test does not wait for half an hour.
+        let tracker = Tracker::start_with_interval(1);
         let (first, second) = sample_content();
         let document = document_with(
             &tracker.announce(),

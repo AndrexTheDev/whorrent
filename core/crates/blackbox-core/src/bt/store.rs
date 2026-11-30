@@ -228,7 +228,15 @@ impl PieceStore {
         // that has the content already is a seed, and a client that does
         // not see the pieces on the disk downloads them again and writes
         // them over the files of the user.
-        if !state_named {
+        if state_named {
+            // The state of the disk is only a memory of what the client
+            // wrote the last time.  The content may have been changed or
+            // removed behind the back of the client, and a client that
+            // believes the state would ask for nothing and would hand
+            // out pieces that it does not have.  The pieces that the
+            // state names are therefore checked against the files.
+            store.check_completed()?;
+        } else {
             for index in 0..store.piece_count() {
                 if store.completed.contains(&index) {
                     continue;
@@ -239,6 +247,36 @@ impl PieceStore {
             }
         }
         Ok(store)
+    }
+
+    /// Check the pieces that the state names against the content.
+    ///
+    /// A piece that cannot be read, or that does not match the hash of
+    /// the plan, is removed from the state: the content was changed
+    /// behind the back of the client and the piece has to be fetched
+    /// again.
+    ///
+    /// The check reads the whole content that the state names, and it
+    /// costs the time that the hashing of the content costs.  A client
+    /// that starts with a big content therefore spends a moment on the
+    /// check before it asks for the pieces that it misses.
+    ///
+    /// The number of the pieces that were dropped is given back.
+    fn check_completed(&mut self) -> Result<u64> {
+        let mut broken = Vec::new();
+        for index in self.completed.clone() {
+            if !self.piece_is_there(index).unwrap_or(false) {
+                broken.push(index);
+            }
+        }
+        let count = broken.len() as u64;
+        for index in broken {
+            self.completed.remove(&index);
+        }
+        if count > 0 {
+            self.write_state()?;
+        }
+        Ok(count)
     }
 
     /// Whether the piece with the given index lies on the disk and is
@@ -602,18 +640,76 @@ mod tests {
     fn the_state_of_the_content_is_used() {
         let directory = std::env::temp_dir().join("blackbox-store-own");
         let _ = std::fs::remove_dir_all(&directory);
-        let metainfo = sample();
-        let mut own = PieceState::default();
-        own.info_hash = Some(hex::encode(&metainfo.info_hash[..]));
-        own.total_length = metainfo.total_length;
-        own.piece_length = metainfo.piece_length;
-        own.completed.insert(0);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join(STATE_FILE), own.to_text()).unwrap();
+        let mut info = sample_info();
+        // The hash of the first piece is the hash of its bytes.
+        let data: Vec<u8> = (0..64u8).collect();
+        let hash = sha1::digest(&data);
+        let position = info
+            .windows(3)
+            .position(|window| window == b"60:")
+            .unwrap()
+            + 3;
+        info[position..position + 20].copy_from_slice(&hash);
+        let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
+        // The piece is on the disk and the state names it.
+        let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &data).unwrap());
+        store.mark_completed(0).unwrap();
 
-        let store = PieceStore::open(&directory, &metainfo, &sample_info()).unwrap();
+        let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
         assert_eq!(1, store.completed_count());
         assert!(store.has(0));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_state_that_names_a_piece_that_is_not_there_anymore_is_not_used() {
+        // The state of the disk is a memory of what the client wrote the
+        // last time.  The content may have been changed or removed
+        // behind the back of the client, and a client that believes the
+        // state asks for nothing and hands out pieces that it does not
+        // have.
+        let directory = std::env::temp_dir().join("blackbox-store-changed");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut info = sample_info();
+        let data: Vec<u8> = (0..64u8).collect();
+        let hash = sha1::digest(&data);
+        let position = info
+            .windows(3)
+            .position(|window| window == b"60:")
+            .unwrap()
+            + 3;
+        info[position..position + 20].copy_from_slice(&hash);
+        let metainfo = crate::bt::metainfo::parse_info(&info).unwrap();
+        let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &data).unwrap());
+        store.mark_completed(0).unwrap();
+
+        // The content is changed behind the back of the client.
+        std::fs::write(store.root().join("a.bin"), &[9u8; 100]).unwrap();
+        let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        assert_eq!(
+            0,
+            store.completed_count(),
+            "the client believes a state that names a piece that is not there"
+        );
+        assert!(!store.has(0));
+
+        // The file of the content is removed behind the back of the
+        // client: the piece is gone as well.
+        let mut store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        store.create_files().unwrap();
+        assert!(store.write_piece(0, &data).unwrap());
+        store.mark_completed(0).unwrap();
+        std::fs::remove_file(store.root().join("a.bin")).unwrap();
+        let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
+        assert_eq!(
+            0,
+            store.completed_count(),
+            "the client believes a state that names a piece whose file is gone"
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -702,12 +798,14 @@ mod tests {
         std::fs::write(directory.join(STATE_FILE), text).unwrap();
         let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
         assert_eq!(0, store.completed_count());
-        // The state of the content itself is used.
+        // The state of the content itself is used, but the piece that it
+        // names is not on the disk: the client does not believe a state
+        // that lies about the content.
         let mut own = std::fs::read_to_string(directory.join(STATE_FILE)).unwrap();
         own.replace_range(0..40, &hex::encode(&metainfo.info_hash[..]));
         std::fs::write(directory.join(STATE_FILE), own).unwrap();
         let store = PieceStore::open(&directory, &metainfo, &info).unwrap();
-        assert_eq!(1, store.completed_count());
+        assert_eq!(0, store.completed_count());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
