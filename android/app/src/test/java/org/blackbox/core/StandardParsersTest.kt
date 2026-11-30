@@ -21,7 +21,8 @@ class StandardParsersTest {
               {"info_hash": "0123456789abcdef0123456789abcdef01234567",
                "name": "debian.iso", "state": "downloading",
                "total_length": 1048576, "downloaded": 524288,
-               "piece_count": 4, "completed": 2, "peers": 3, "error": null}
+               "piece_count": 4, "completed": 2, "peers": 3, "error": null,
+               "warning": "the tracker is not happy", "seeders": 7, "leechers": 5}
             ]}
         """.trimIndent()
         val parsed = Parsers.parseStandardTorrents(raw)
@@ -37,12 +38,17 @@ class StandardParsersTest {
         assertEquals(2L, torrents[0].completed)
         assertEquals(3, torrents[0].peers)
         assertNull(torrents[0].error)
-        // The progress is the share of the pieces that the client has.
+        // The progress is the share of the bytes that the client has.
         assertEquals(0.5f, torrents[0].progress, 0.001f)
+        // The warning of the trackers and the size of the swarm travel
+        // with the answer: the user has to know them.
+        assertEquals("the tracker is not happy", torrents[0].warning)
+        assertEquals(7L, torrents[0].seeders)
+        assertEquals(5L, torrents[0].leechers)
     }
 
     @Test
-    fun `a torrent without pieces has no progress`() {
+    fun `a torrent without a length has no progress`() {
         val raw = """
             {"ok": true, "torrents": [
               {"info_hash": "aa", "name": "", "state": "resolving",
@@ -52,6 +58,23 @@ class StandardParsersTest {
         """.trimIndent()
         val parsed = Parsers.parseStandardTorrents(raw) as NativeResult.Success
         assertEquals(0f, parsed.value[0].progress, 0.001f)
+    }
+
+    @Test
+    fun `an answer of an older core is understood`() {
+        // The warning and the size of the swarm are new: an answer that
+        // does not carry them is still an answer that the client reads.
+        val raw = """
+            {"ok": true, "torrents": [
+              {"info_hash": "aa", "name": "", "state": "resolving",
+               "total_length": 0, "downloaded": 0,
+               "piece_count": 0, "completed": 0, "peers": 0, "error": null}
+            ]}
+        """.trimIndent()
+        val parsed = Parsers.parseStandardTorrents(raw) as NativeResult.Success
+        assertNull(parsed.value[0].warning)
+        assertEquals(0L, parsed.value[0].seeders)
+        assertEquals(0L, parsed.value[0].leechers)
     }
 
     @Test

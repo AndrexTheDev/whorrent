@@ -73,14 +73,32 @@ data class StandardTorrentStatus(
     /** The number of the peers that the client talks to. */
     val peers: Int,
     /** The reason of the last failure. */
-    val error: String?
+    val error: String?,
+    /**
+     * The warning of the trackers, if they gave one.
+     *
+     * A tracker that is not happy with the client says why, and the
+     * user has to know it: the client finds nobody and does not know
+     * why.
+     */
+    val warning: String?,
+    /** The number of the peers that have the whole content. */
+    val seeders: Long,
+    /** The number of the peers that have a part of the content. */
+    val leechers: Long
 ) {
-    /** Progress in percent. */
+    /**
+     * Progress in percent.
+     *
+     * The progress is the share of the bytes that the client has: the
+     * number of the pieces jumps at the end of the content, because the
+     * last piece is smaller than the others.
+     */
     val progress: Float
-        get() = if (pieceCount <= 0L) {
+        get() = if (totalLength <= 0L) {
             0f
         } else {
-            (completed.toFloat() / pieceCount.toFloat()).coerceIn(0f, 1f)
+            (downloaded.toFloat() / totalLength.toFloat()).coerceIn(0f, 1f)
         }
 }
 
@@ -333,7 +351,10 @@ object Parsers {
                 pieceCount = item.optLong("piece_count"),
                 completed = item.optLong("completed"),
                 peers = item.optInt("peers"),
-                error = if (item.isNull("error")) null else item.optString("error")
+                error = if (item.isNull("error")) null else item.optString("error"),
+                warning = if (item.isNull("warning")) null else item.optString("warning"),
+                seeders = item.optLong("seeders"),
+                leechers = item.optLong("leechers")
             )
         })
     }
