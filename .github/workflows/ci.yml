@@ -144,9 +144,13 @@ jobs:
       - name: Check the shape of the sources
         id: fmt
         working-directory: core
-        continue-on-error: true
         run: |
           set -o pipefail
+          # The formatter is the one of the toolchain of the file
+          # core/rust-toolchain.toml.  A source that the formatter would
+          # change is a source that two people would write differently,
+          # and the diff of the formatter says where the two of them
+          # differ.
           cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log
 
       - name: Publish the diagnostics of the formatter (1 of 2)
