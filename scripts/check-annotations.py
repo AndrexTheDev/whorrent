@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 READER = Path(__file__).resolve().parent / "emit-annotations.py"
+WORKFLOW = Path(__file__).resolve().parent / "check-workflow.py"
 
 KOTLIN_LOG = """
 > Task :app:compileDebugKotlin
@@ -129,5 +130,38 @@ def main():
     print("the reader names every diagnostic of a log that has more than ten")
 
 
+def check_workflow():
+    """The workflow of the pipeline has to be able to start.
+
+    A workflow file that the pipeline cannot read is not run at all:
+    the run shows no job and no reason.  The reader of the log has to
+    be found by every step that calls it, and every expression of the
+    workflow has to be one that the pipeline can resolve.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        broken = Path(folder) / "ci.yml"
+        broken.write_text(
+            "jobs:\n"
+            "  core:\n"
+            "    steps:\n"
+            "      - name: Broken\n"
+            "        run: |\n"
+            "          status=${{PIPESTATUS[0]}}\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(WORKFLOW), str(broken)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if result.returncode == 0:
+        raise SystemExit("the reader of the workflow accepts a workflow that cannot start")
+    if "PIPESTATUS" not in result.stdout:
+        raise SystemExit(f"the reader of the workflow does not name the expression: {result.stdout}")
+    print("the reader of the workflow names the expression that the pipeline cannot read")
+
+
 if __name__ == "__main__":
+    check_workflow()
     main()

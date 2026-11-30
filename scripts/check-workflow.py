@@ -20,6 +20,7 @@ resolve.  An expression that names something that the pipeline does
 not know is refused here, before the push, and not by the reader of
 the run.
 """
+import os
 import re
 import sys
 from pathlib import Path
@@ -63,6 +64,11 @@ EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 # A name in an expression: a word, and the parts that follow it.
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
 
+# The script that a step calls: the word that names it, and the path
+# that follows it.  The path may be between quotes, and it may hold an
+# expression of the pipeline.
+SCRIPT = re.compile(r"""python3\s+("[^"]*"|'[^']*'|\S+)""")
+
 
 def expressions(text):
     """The expressions of a text, with the line that they are on."""
@@ -96,22 +102,99 @@ def known(expression):
 
 def main():
     failures = []
-    files = sorted(ROOT.glob(".github/workflows/*.yml"))
-    files += sorted(ROOT.glob(".github/workflows/*.yaml"))
+    if len(sys.argv) > 1:
+        # The file that is read is named on the command line: the check
+        # can therefore be made against a file that is not the one of
+        # the repository.
+        files = [Path(argument) for argument in sys.argv[1:]]
+    else:
+        files = sorted(ROOT.glob(".github/workflows/*.yml"))
+        files += sorted(ROOT.glob(".github/workflows/*.yaml"))
     if not files:
         failures.append("the repository has no workflow file")
     for path in files:
         text = path.read_text(encoding="utf-8")
         for line, expression in expressions(text):
             if not known(expression):
-                failures.append(
-                    f"{path.relative_to(ROOT)}:{line}: the pipeline cannot read {{{expression}}}"
-                )
+                failures.append(f"{name(path)}:{line}: the pipeline cannot read {{{expression}}}")
     for failure in failures:
         print(f"the pipeline cannot start: {failure}")
     if failures:
         raise SystemExit(1)
-    print("the pipeline can start: every expression of the workflows can be read")
+
+    missing = scripts_of_the_workflows(files)
+    for failure in missing:
+        print(f"the step cannot find its reader: {failure}")
+    if missing:
+        raise SystemExit(1)
+    print(
+        "the pipeline can start: every expression of the workflows can be read, "
+        "and every step finds the reader of the log"
+    )
+
+
+def name(path):
+    """The name of a file, as the reader of the repository knows it."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return path.name
+
+
+def scripts_of_the_workflows(files):
+    """The failures of the scripts that the steps of the workflows call.
+
+    A step runs in the directory that it names, and in the root of the
+    repository when it names none.  A step that calls a script of the
+    repository therefore has to name it in a way that leads to it from
+    the directory of the step: a step that runs in the root of the
+    repository and calls "../scripts/reader.py" looks for the script
+    outside of the repository, where it is not, and the step fails with
+    a message that names nothing.
+
+    The file of the workflow is read as a text, and not as a document
+    of yaml: the check has to run on every machine that runs the
+    pipeline, and the reader of the yaml is not on every one of them.
+    """
+    failures = []
+    for path in files:
+        directory = None
+        step_indent = None
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+            if stripped.startswith("- ") and (step_indent is None or indent <= step_indent):
+                # A new step of a job: its keys are written two spaces
+                # further to the right.
+                step_indent = indent
+                directory = None
+                continue
+            if step_indent is None:
+                continue
+            if indent == step_indent + 2 and stripped.startswith("working-directory:"):
+                directory = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+                continue
+            if "emit-annotations.py" not in stripped:
+                continue
+            found = SCRIPT.search(stripped)
+            if not found:
+                continue
+            script = found.group(1).strip('"').strip("'")
+            if script.startswith("${{"):
+                # The step names the workspace of the pipeline: the
+                # reader of the log is looked for there, and the
+                # directory of the step does not matter.
+                script = script.split("/", 1)[1] if "/" in script else script
+                resolved = os.path.normpath(script)
+            else:
+                resolved = os.path.normpath(os.path.join(directory or ".", script))
+            if not (ROOT / resolved).is_file():
+                failures.append(
+                    f"{name(path)}:{number}: the step looks for {script} "
+                    f"in {directory or 'the root of the repository'}, where the reader "
+                    "of the log is not"
+                )
+    return failures
 
 
 if __name__ == "__main__":

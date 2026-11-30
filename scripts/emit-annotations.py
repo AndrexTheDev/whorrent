@@ -17,6 +17,7 @@ names a file and a line is worth more than the summary of the build,
 and a summary that only says that the build failed is worth the least:
 a reader who only sees the summary does not know what to change.
 """
+import os
 import re
 import sys
 
@@ -37,6 +38,14 @@ for index, argument in enumerate(sys.argv):
         parts = int(sys.argv[index + 1])
 if part < 1 or parts < 1 or part > parts:
     raise SystemExit("the part of the diagnostics is not a part of them")
+
+if not os.path.exists(log_path):
+    # The log of a step that never ran is not there.  The reader says
+    # so, instead of leaving the reader of the run with a step that
+    # published nothing and failed for a reason that nobody can see.
+    if part == 1:
+        print(f"::error title={title}::there is no log at {log_path}")
+    raise SystemExit(0)
 
 with open(log_path, "r", errors="replace") as handle:
     lines = handle.read().splitlines()
