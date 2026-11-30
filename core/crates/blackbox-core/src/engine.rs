@@ -762,7 +762,9 @@ impl Engine {
                     // protocol as well: without it the trackers are
                     // never asked, the peers are never connected and no
                     // piece of the standard mode ever changes hands.
-                    let survived = worker_step(|| engine.pump());
+                    let survived = worker_step(|| {
+                        engine.pump();
+                    });
                     if !survived {
                         engine.note_failure(
                             "the transfer worker stopped unexpectedly, resume the transfer",
