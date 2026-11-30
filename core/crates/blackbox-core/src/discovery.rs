@@ -28,6 +28,38 @@
 //! privacy is **information theoretic** and holds against every single shard
 //! operator, not only against a curious one.
 //!
+//! # The keyword itself
+//!
+//! The construction above hides the *slot* of a keyword, but the client has
+//! to know the slot before it can ask for it.  A client that downloads the
+//! whole keyword directory learns every keyword of the overlay, and every
+//! operator of a shard learns that the client did so.  The directory of a
+//! private overlay is therefore **never handed out**: the protocol has no
+//! operation that returns it, and the keyword of a client is found with a
+//! second blind query.
+//!
+//! The keyword directory of a shard is cut into **buckets**.  The bucket of
+//! a keyword is a public function of its hash,
+//!
+//! ```text
+//! bucket(h) = h mod N
+//! ```
+//!
+//! so that the client can compute the position of its own keyword without
+//! knowing the directory.  The client sends a blind query over the buckets
+//! in exactly the same way as over the slots, with one scalar per bucket,
+//! and the answer is the fixed size block of the bucket that holds the
+//! keyword.  The block holds the hashes of the keywords of the bucket and
+//! the positions of their slots; the client picks the entry whose hash is
+//! the one it looked for, and asks for the slot with the blind query of the
+//! slots.
+//!
+//! A bucket holds at most [`BUCKET_CAPACITY`] keywords, and the number of
+//! buckets is chosen so that no bucket overflows; a directory that needs
+//! more announces a bigger capacity, so that no keyword is ever lost.  A
+//! keyword that is not found in the block of its bucket is not in the
+//! index.
+//!
 //! # What the operator of a shard does learn
 //!
 //! The keyword stays hidden, and the rest does not.  A shard that is
@@ -73,8 +105,36 @@ pub const SLOT_DIGEST_LEN: usize = 32;
 pub const KEYWORD_ENTRY_LEN: usize = 20;
 /// Number of bytes of the keyword hash kept in the directory.
 pub const KEYWORD_HASH_LEN: usize = 16;
+/// Number of keywords that fit into one bucket of the keyword directory.
+///
+/// The bucket is the unit of the blind keyword query: the answer of a
+/// shard is the fixed size block of one bucket, so the size of the block
+/// may not depend on the keyword that is looked for.  The capacity of a
+/// directory is at least this number, and it is announced together with
+/// the number of buckets: a directory whose buckets do not fit into this
+/// number grows its capacity instead of losing a keyword.
+pub const BUCKET_CAPACITY: usize = 8;
+/// Largest capacity a keyword directory may have.
+///
+/// The capacity is the size of the block of a bucket, so a capacity that
+/// is announced as huge must not make the client allocate that amount of
+/// memory.
+pub const MAX_BUCKET_CAPACITY: usize = 4096;
+/// Largest number of buckets a keyword directory may have.
+///
+/// The blind keyword query carries one scalar per bucket, so the number of
+/// buckets is the size of the query.  A shard that announces a huge number
+/// of buckets must not make the client allocate that amount of memory.
+pub const MAX_BUCKETS: usize = 1 << 21;
+/// Largest number of keywords a keyword directory may hold.
+pub const MAX_KEYWORDS: usize = 1 << 20;
 /// Magic bytes of the shard wire protocol.
-pub const SHARD_MAGIC: &[u8; 4] = b"WPIR";
+///
+/// The magic names the version of the protocol.  The second version is the
+/// one without the operations that handed out the keyword directory: a
+/// client of the first version and a shard of the second one do not talk
+/// to each other, and neither of them believes that it does.
+pub const SHARD_MAGIC: &[u8; 4] = b"WPR2";
 /// Largest index the client accepts.
 ///
 /// The size of the index decides the size of the blind query: there is one
@@ -82,8 +142,6 @@ pub const SHARD_MAGIC: &[u8; 4] = b"WPIR";
 /// client allocate that amount of memory, so the announced size is bounded
 /// before anything is allocated.
 pub const MAX_INDEX_SLOTS: usize = 1 << 20;
-/// Largest keyword directory the client accepts (16 MiB).
-pub const MAX_KEYWORD_DIRECTORY: usize = 16 * 1024 * 1024;
 /// Size of the piece that a framed body is read in.
 pub const FRAME_PIECE: usize = 64 * 1024;
 
@@ -225,12 +283,39 @@ pub fn keyword_hash(keyword: &str) -> [u8; KEYWORD_HASH_LEN] {
 }
 
 /// The replicated index database of one shard.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ShardDb {
     /// Slots in a stable order (the position inside this vector is the PIR index).
     pub slots: Vec<IndexSlot>,
     /// Keyword directory, sorted by keyword hash.
     pub keywords: Vec<([u8; KEYWORD_HASH_LEN], u32)>,
+    /// The keyword directory cut into buckets.
+    ///
+    /// The buckets are the units of the blind keyword query.  The bucket of
+    /// a keyword is a public function of its hash, so a client finds the
+    /// bucket of its own keyword without knowing the directory.
+    buckets: Vec<Vec<([u8; KEYWORD_HASH_LEN], u32)>>,
+    /// The number of buckets of the keyword directory.
+    bucket_count: usize,
+    /// The number of keywords that fit into one bucket.
+    ///
+    /// The capacity is the size of the block that the blind keyword query
+    /// answers with, and it is the same for every shard of the index: it
+    /// is a property of the directory, and the directory is the same for
+    /// every shard.
+    bucket_capacity: usize,
+}
+
+impl Default for ShardDb {
+    fn default() -> Self {
+        ShardDb {
+            slots: Vec::new(),
+            keywords: Vec::new(),
+            buckets: vec![Vec::new()],
+            bucket_count: 1,
+            bucket_capacity: BUCKET_CAPACITY,
+        }
+    }
 }
 
 impl ShardDb {
@@ -244,12 +329,54 @@ impl ShardDb {
             .map(|(word, slot)| (keyword_hash(word), *slot))
             .collect();
         keywords.sort_by_key(|(hash, _)| *hash);
-        ShardDb { slots, keywords }
+        // Two words that normalise to the same keyword have the same hash,
+        // and only one of them can be in the directory.
+        let mut unique: Vec<([u8; KEYWORD_HASH_LEN], u32)> = Vec::with_capacity(keywords.len());
+        for entry in keywords {
+            if unique.last().map(|last| last.0) != Some(entry.0) {
+                unique.push(entry);
+            }
+        }
+        let layout = layout(&unique);
+        ShardDb {
+            slots,
+            keywords: unique,
+            buckets: layout.buckets,
+            bucket_count: layout.bucket_count,
+            bucket_capacity: layout.bucket_capacity,
+        }
     }
 
     /// Number of slots.
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Number of keywords in the directory.
+    pub fn keyword_count(&self) -> usize {
+        self.keywords.len()
+    }
+
+    /// The number of buckets of the keyword directory.
+    ///
+    /// The number is public: it is the length of the blind keyword query
+    /// and it says nothing about the keywords themselves.
+    pub fn bucket_count(&self) -> usize {
+        self.bucket_count
+    }
+
+    /// The number of keywords that fit into one bucket.
+    ///
+    /// The number is public: it is the size of the block that the blind
+    /// keyword query answers with, and it says nothing about the keywords
+    /// themselves.
+    pub fn bucket_capacity(&self) -> usize {
+        self.bucket_capacity
+    }
+
+    /// The bucket of a keyword hash.
+    pub fn bucket_of(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> usize {
+        bucket_of(hash, self.bucket_count)
     }
 
     /// Answer a PIR query (see the module documentation for the construction).
@@ -274,14 +401,29 @@ impl ShardDb {
         Ok(accumulator)
     }
 
-    /// Serialise the public keyword directory.
-    pub fn keyword_directory(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.keywords.len() * KEYWORD_ENTRY_LEN);
-        for (hash, slot) in &self.keywords {
-            out.extend_from_slice(hash);
-            out.extend_from_slice(&slot.to_le_bytes());
+    /// Answer a blind keyword query (see the module documentation).
+    ///
+    /// The answer is the fixed size block of one bucket: the hashes of the
+    /// keywords of the bucket and the positions of their slots.
+    pub fn answer_buckets(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        if scalars.len() != self.buckets.len() {
+            return Err(Error::InvalidArgument(format!(
+                "keyword query length {} does not match the number of buckets {}",
+                scalars.len(),
+                self.buckets.len()
+            )));
         }
-        out
+        let mut accumulator = vec![0u8; self.bucket_capacity * KEYWORD_ENTRY_LEN];
+        for (bucket, scalar) in self.buckets.iter().zip(scalars.iter()) {
+            if *scalar == 0 {
+                continue;
+            }
+            let scaled = gf256_mul_slice(*scalar, &bucket_block(bucket, self.bucket_capacity));
+            for (acc, byte) in accumulator.iter_mut().zip(scaled.iter()) {
+                *acc ^= *byte;
+            }
+        }
+        Ok(accumulator)
     }
 
     /// The commitment of the slot vector.
@@ -305,6 +447,132 @@ impl ShardDb {
         out.copy_from_slice(&digest[..SLOT_DIGEST_LEN]);
         out
     }
+
+    /// The commitment of the keyword directory.
+    ///
+    /// The digest is taken over the directory in the order of the hashes.
+    /// It reveals nothing about the keywords: it is a digest of them, and
+    /// the directory itself is never handed out.  It lets the client see
+    /// that the shards hold the same directory before it asks for
+    /// anything.
+    pub fn directory_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
+        let mut buffer = Vec::with_capacity(self.keywords.len() * KEYWORD_ENTRY_LEN);
+        for (hash, slot) in &self.keywords {
+            buffer.extend_from_slice(hash);
+            buffer.extend_from_slice(&slot.to_le_bytes());
+        }
+        let digest = sha3_512(&buffer);
+        let mut out = [0u8; SLOT_DIGEST_LEN];
+        out.copy_from_slice(&digest[..SLOT_DIGEST_LEN]);
+        out
+    }
+}
+
+/// The bucket of a keyword hash.
+///
+/// The bucket is a public function of the hash: the client computes it
+/// without knowing the directory, and every shard of the index computes
+/// the same one.  The hash of a keyword is a truncated digest, so it is
+/// spread over the buckets evenly.
+pub fn bucket_of(hash: &[u8; KEYWORD_HASH_LEN], bucket_count: usize) -> usize {
+    if bucket_count <= 1 {
+        return 0;
+    }
+    let mut wide = [0u8; 16];
+    wide.copy_from_slice(&hash[..]);
+    let value = u128::from_le_bytes(wide);
+    (value % bucket_count as u128) as usize
+}
+
+/// The layout of a keyword directory.
+///
+/// The layout is the number of buckets, the capacity of a bucket and the
+/// buckets themselves.  It depends on the directory alone, so every shard
+/// of the same index lays it out in the same way.
+struct DirectoryLayout {
+    bucket_count: usize,
+    bucket_capacity: usize,
+    buckets: Vec<Vec<([u8; KEYWORD_HASH_LEN], u32)>>,
+}
+
+/// Lay a keyword directory out in buckets.
+///
+/// The directory is spread over twice as many buckets as it has keywords,
+/// so that a bucket holds a few keywords at most.  A bucket that holds
+/// more than [`BUCKET_CAPACITY`] keywords does not fit into the block of
+/// the blind query, so the number of buckets is doubled until every bucket
+/// fits.  When even the largest number of buckets is not enough, the
+/// capacity grows instead: a keyword is never lost, and the capacity is
+/// announced to the client, which knows the size of the block from it.
+fn layout(keywords: &[([u8; KEYWORD_HASH_LEN], u32)]) -> DirectoryLayout {
+    if keywords.is_empty() {
+        return DirectoryLayout {
+            bucket_count: 1,
+            bucket_capacity: BUCKET_CAPACITY,
+            buckets: vec![Vec::new()],
+        };
+    }
+    let mut bucket_count = keywords.len().saturating_mul(2).max(1).min(MAX_BUCKETS);
+    loop {
+        let buckets = build_buckets(keywords, bucket_count);
+        let largest = buckets.iter().map(|bucket| bucket.len()).max().unwrap_or(0);
+        if largest <= BUCKET_CAPACITY || bucket_count >= MAX_BUCKETS {
+            return DirectoryLayout {
+                bucket_count,
+                bucket_capacity: largest.max(BUCKET_CAPACITY),
+                buckets,
+            };
+        }
+        bucket_count = bucket_count.saturating_mul(2).min(MAX_BUCKETS);
+    }
+}
+
+/// Cut the keyword directory into buckets.
+///
+/// The entries of a bucket keep the order of the directory, so that every
+/// shard of the same index cuts the directory in the same way.
+fn build_buckets(
+    keywords: &[([u8; KEYWORD_HASH_LEN], u32)],
+    bucket_count: usize,
+) -> Vec<Vec<([u8; KEYWORD_HASH_LEN], u32)>> {
+    let mut buckets: Vec<Vec<([u8; KEYWORD_HASH_LEN], u32)>> = vec![Vec::new(); bucket_count];
+    for entry in keywords {
+        buckets[bucket_of(&entry.0, bucket_count)].push(*entry);
+    }
+    buckets
+}
+
+/// The fixed size block of a bucket.
+///
+/// The block holds the hashes of the keywords of the bucket and the
+/// positions of their slots, and it is padded with zeros when the bucket
+/// is not full.  The size of the block does not depend on the keyword that
+/// is looked for: that is what makes the blind query of the directory
+/// possible.
+fn bucket_block(bucket: &[([u8; KEYWORD_HASH_LEN], u32)], capacity: usize) -> Vec<u8> {
+    let mut block = Vec::with_capacity(capacity * KEYWORD_ENTRY_LEN);
+    for (hash, slot) in bucket {
+        block.extend_from_slice(hash);
+        block.extend_from_slice(&slot.to_le_bytes());
+    }
+    block.resize(capacity * KEYWORD_ENTRY_LEN, 0);
+    block
+}
+
+/// The public parameters of the keyword directory of a shard.
+///
+/// The three numbers say nothing about the keywords themselves: the first
+/// one is the length of the blind keyword query, the second one is the
+/// size of the block that the query answers with, and the third one is the
+/// size of the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexParameters {
+    /// The number of buckets of the keyword directory.
+    pub bucket_count: usize,
+    /// The number of keywords that fit into one bucket.
+    pub bucket_capacity: usize,
+    /// The number of keywords in the keyword directory.
+    pub keyword_count: usize,
 }
 
 /// Transport used to talk to an index shard.
@@ -313,20 +581,31 @@ pub trait PirBackend: Send + Sync {
     fn slot_count(&self) -> Result<usize>;
     /// Perform a blinded query and return the raw answer.
     fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
-    /// Download the public keyword directory (hashed keywords only).
-    fn keyword_directory(&self) -> Result<Vec<u8>>;
     /// The commitment of the slot vector of the shard.
     ///
     /// Two shards that hold the same index have the same commitment.  The
     /// client compares the commitments when it starts, so that a shard
     /// that drifted is named before it is asked for anything.
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]>;
-    /// Resolve a keyword *hash* directly and return the raw slot (single
-    /// operator fallback).
+    /// The public parameters of the keyword directory of the shard.
     ///
-    /// This leaks the keyword hash to the operator, which is why the split PIR
-    /// mode is the default and the recommended configuration.
-    fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>>;
+    /// The client compares them when it starts, so that a shard that holds
+    /// another layout of the directory is named before it asks for
+    /// anything.
+    fn index_parameters(&self) -> Result<IndexParameters>;
+    /// The commitment of the keyword directory of the shard.
+    ///
+    /// Two shards that hold the same index have the same commitment.  The
+    /// client compares the commitments when it starts, so that a shard
+    /// that drifted is named before it is asked for anything.  The
+    /// commitment replaces the comparison of the directories themselves:
+    /// the directory is never handed out.
+    fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]>;
+    /// Perform a blinded keyword query and return the raw answer.
+    ///
+    /// The answer is the fixed size block of one bucket of the keyword
+    /// directory of the shard.
+    fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// An in-process shard, used by the loopback overlay and by the tests.
@@ -350,27 +629,24 @@ impl PirBackend for InProcessShard {
         self.db.answer(scalars)
     }
 
-    fn keyword_directory(&self) -> Result<Vec<u8>> {
-        Ok(self.db.keyword_directory())
-    }
-
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
         Ok(self.db.slot_digest())
     }
 
-    fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
-        let index = self
-            .db
-            .keywords
-            .binary_search_by(|entry| entry.0.cmp(hash))
-            .map_err(|_| Error::NotFound("keyword is not present in the index".into()))?;
-        let slot = self.db.keywords[index].1 as usize;
-        // A database whose keyword map points outside of the slot vector is
-        // broken, it must not take the process down with it.
-        let entry = self.db.slots.get(slot).ok_or_else(|| {
-            Error::Protocol("the keyword points outside of the index".into())
-        })?;
-        Ok(entry.to_bytes().to_vec())
+    fn index_parameters(&self) -> Result<IndexParameters> {
+        Ok(IndexParameters {
+            bucket_count: self.db.bucket_count(),
+            bucket_capacity: self.db.bucket_capacity(),
+            keyword_count: self.db.keyword_count(),
+        })
+    }
+
+    fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        Ok(self.db.directory_digest())
+    }
+
+    fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        self.db.answer_buckets(scalars)
     }
 }
 
@@ -447,10 +723,6 @@ impl PirBackend for TcpShard {
         self.request(0x02, scalars)
     }
 
-    fn keyword_directory(&self) -> Result<Vec<u8>> {
-        self.request(0x03, &[])
-    }
-
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
         let raw = self.request(0x05, &[])?;
         if raw.len() != SLOT_DIGEST_LEN {
@@ -463,76 +735,83 @@ impl PirBackend for TcpShard {
         Ok(digest)
     }
 
-    fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
-        self.request(0x04, hash)
-    }
-}
-
-/// The public keyword directory of the index.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeywordDirectory {
-    entries: Vec<([u8; KEYWORD_HASH_LEN], u32)>,
-}
-
-impl KeywordDirectory {
-    /// Parse the serialised directory.
-    pub fn parse(raw: &[u8]) -> Result<Self> {
-        if raw.len() % KEYWORD_ENTRY_LEN != 0 {
-            return Err(Error::Protocol("keyword directory has a broken length".into()));
+    fn index_parameters(&self) -> Result<IndexParameters> {
+        let raw = self.request(0x06, &[])?;
+        if raw.len() != 12 {
+            return Err(Error::Protocol(
+                "the shard returned malformed index parameters".into(),
+            ));
         }
-        let mut entries = Vec::with_capacity(raw.len() / KEYWORD_ENTRY_LEN);
-        for chunk in raw.chunks(KEYWORD_ENTRY_LEN) {
-            let mut hash = [0u8; KEYWORD_HASH_LEN];
-            hash.copy_from_slice(&chunk[0..KEYWORD_HASH_LEN]);
-            let slot = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-            entries.push((hash, slot));
+        Ok(IndexParameters {
+            bucket_count: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize,
+            bucket_capacity: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize,
+            keyword_count: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize,
+        })
+    }
+
+    fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        let raw = self.request(0x07, &[])?;
+        if raw.len() != SLOT_DIGEST_LEN {
+            return Err(Error::Protocol(
+                "the shard returned a malformed directory commitment".into(),
+            ));
         }
-        entries.sort_by_key(|(hash, _)| *hash);
-        Ok(KeywordDirectory { entries })
+        let mut digest = [0u8; SLOT_DIGEST_LEN];
+        digest.copy_from_slice(&raw);
+        Ok(digest)
     }
 
-    /// Look up a keyword and return the slot position inside the index.
-    pub fn lookup(&self, keyword: &str) -> Option<u32> {
-        let hash = keyword_hash(keyword);
-        self.entries
-            .binary_search_by(|entry| entry.0.cmp(&hash))
-            .ok()
-            .map(|index| self.entries[index].1)
-    }
-
-    /// Number of indexed keywords.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether the directory is empty.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        self.request(0x08, scalars)
     }
 }
 
 /// How the client talks to the index.
+///
+/// There is one mode: the split PIR over two independent shards.  A
+/// single operator would learn the hash of the keyword, and the hash of a
+/// file name is found again by trying the words of a dictionary.  The mode
+/// is therefore not a setting of the client: it is a property of the
+/// protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMode {
     /// Two (or more) independent shards, information theoretically blind queries.
     SplitPir,
-    /// A single operator: only allowed when the operator is trusted, the
-    /// keyword is hashed before it leaves the device.
-    HashedSingle,
+}
+
+impl DiscoveryMode {
+    /// The name of the mode as the interface shows it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            DiscoveryMode::SplitPir => "split_pir",
+        }
+    }
 }
 
 /// Client side of the discovery plane.
 pub struct DiscoveryClient {
     mode: DiscoveryMode,
     shards: Vec<Arc<dyn PirBackend>>,
-    directory: KeywordDirectory,
+    /// The number of buckets of the keyword directory.
+    ///
+    /// The number is read once, when the client is built: the blind
+    /// keyword query carries one scalar per bucket, and the client sends
+    /// the same query to the two shards it picked.
+    bucket_count: usize,
+    /// The number of keywords that fit into one bucket.
+    ///
+    /// The number is read once, when the client is built: it is the size
+    /// of the block that the blind keyword query answers with.
+    bucket_capacity: usize,
     /// The number of slots that every shard of the index holds.
     ///
     /// The number is read once, when the client is built: the blind
     /// query carries one scalar per slot, and the client sends the same
     /// query to the two shards it picked.
     slot_count: usize,
+    /// The number of keywords of the index.
+    keyword_count: usize,
     rng: std::sync::Mutex<SeededRng>,
 }
 
@@ -542,39 +821,50 @@ impl DiscoveryClient {
         if shards.is_empty() {
             return Err(Error::InvalidArgument("no index shard configured".into()));
         }
-        if mode == DiscoveryMode::SplitPir && shards.len() < 2 {
+        // The split PIR needs two independent operators.  With a single
+        // operator the blind query is answered by the very party that it
+        // is supposed to hide from.
+        if shards.len() < 2 {
             return Err(Error::InvalidArgument(
                 "split PIR needs at least two independent index shards".into(),
             ));
         }
-        let directory_raw = shards[0].keyword_directory()?;
-        if directory_raw.len() > MAX_KEYWORD_DIRECTORY {
+        // The public parameters of the keyword directory.  The number of
+        // buckets is the length of the blind keyword query, and the number
+        // of keywords is the size of the index.  Neither of them says
+        // anything about the keywords themselves.
+        let parameters = shards[0].index_parameters()?;
+        if parameters.bucket_count == 0 || parameters.bucket_count > MAX_BUCKETS {
             return Err(Error::Protocol(format!(
-                "the keyword directory is {} bytes, at most {MAX_KEYWORD_DIRECTORY} are allowed",
-                directory_raw.len()
+                "the index announces {} buckets, at most {MAX_BUCKETS} are allowed",
+                parameters.bucket_count
             )));
         }
-        let directory = KeywordDirectory::parse(&directory_raw)?;
-        // The shards have to hold the same directory.  The client combines
-        // the answers of two of them, and the combination only describes
-        // the slot that was asked for if both of them place the keywords
-        // at the same places.  A shard that is behind would answer for
-        // another keyword, and the client would not see it at the moment
-        // of the query.
+        if parameters.keyword_count > MAX_KEYWORDS {
+            return Err(Error::Protocol(format!(
+                "the index announces {} keywords, at most {MAX_KEYWORDS} are allowed",
+                parameters.keyword_count
+            )));
+        }
+        if parameters.bucket_capacity == 0 || parameters.bucket_capacity > MAX_BUCKET_CAPACITY {
+            return Err(Error::Protocol(format!(
+                "the index announces a capacity of {} keywords per bucket, at most \
+                 {MAX_BUCKET_CAPACITY} are allowed",
+                parameters.bucket_capacity
+            )));
+        }
+        // The shards have to cut the directory in the same way.  The
+        // client combines the answers of two of them, and the combination
+        // only describes the bucket that was asked for if both of them
+        // place the keywords at the same places.  A shard that is behind
+        // would answer for another keyword, and the client would not see
+        // it at the moment of the query.
         for (number, shard) in shards.iter().enumerate().skip(1) {
-            let raw = shard.keyword_directory()?;
-            if raw.len() > MAX_KEYWORD_DIRECTORY {
+            let other = shard.index_parameters()?;
+            if other != parameters {
                 return Err(Error::Protocol(format!(
-                    "the keyword directory of the shard {number} is {} bytes, at most \
-                     {MAX_KEYWORD_DIRECTORY} are allowed",
-                    raw.len()
-                )));
-            }
-            let other = KeywordDirectory::parse(&raw)?;
-            if other != directory {
-                return Err(Error::Protocol(format!(
-                    "the index shard {number} holds a different keyword directory than the \
-                     first one: the shards have to hold the same index"
+                    "the index shard {number} announces another layout of the keyword \
+                     directory than the first one: the shards have to hold the same index"
                 )));
             }
         }
@@ -617,11 +907,29 @@ impl DiscoveryClient {
                 )));
             }
         }
+        // The shards have to hold the same keyword directory as well.  The
+        // commitment of the directory is a digest of it: it reveals
+        // nothing about the keywords, and it replaces the comparison of
+        // the directories themselves.  The directory of a private overlay
+        // is never handed out, and a client that does not have it cannot
+        // be found out by an operator.
+        let directory = shards[0].directory_digest()?;
+        for (number, shard) in shards.iter().enumerate().skip(1) {
+            let other = shard.directory_digest()?;
+            if other != directory {
+                return Err(Error::Protocol(format!(
+                    "the index shard {number} holds another copy of the keyword directory \
+                     than the first one: the shards have to hold the same index"
+                )));
+            }
+        }
         Ok(DiscoveryClient {
             mode,
             shards,
-            directory,
+            bucket_count: parameters.bucket_count,
+            bucket_capacity: parameters.bucket_capacity,
             slot_count,
+            keyword_count: parameters.keyword_count,
             rng: std::sync::Mutex::new(SeededRng::from_seed(seed)),
         })
     }
@@ -638,36 +946,83 @@ impl DiscoveryClient {
 
     /// Number of indexed keywords.
     pub fn keyword_count(&self) -> usize {
-        self.directory.len()
-    }
-
-    /// The raw public keyword directory.
-    pub fn keyword_directory(&self) -> Result<Vec<u8>> {
-        self.shards[0].keyword_directory()
+        self.keyword_count
     }
 
     /// Resolve a keyword into an index slot without revealing the keyword.
+    ///
+    /// The keyword is found with a blind query over the buckets of the
+    /// keyword directory, and its slot is asked for with a blind query over
+    /// the slots.  Neither of the two shards that are asked sees which
+    /// keyword or which slot was wanted.
     pub fn resolve_keyword(&self, keyword: &str) -> Result<IndexSlot> {
-        match self.mode {
-            DiscoveryMode::SplitPir => {
-                let slot_index = self.directory.lookup(keyword).ok_or_else(|| {
-                    Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
-                })?;
-                self.resolve_slot(slot_index)
+        let hash = keyword_hash(keyword);
+        let slot_index = self.resolve_keyword_slot(&hash)?.ok_or_else(|| {
+            Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
+        })?;
+        self.resolve_slot(slot_index)
+    }
+
+    /// Find the position of a keyword in the index, without revealing it.
+    ///
+    /// The bucket of the keyword is a public function of its hash, so the
+    /// client knows which bucket to ask for without knowing the
+    /// directory.  The blind query over the buckets returns the block of
+    /// that bucket, and the block holds the position of the keyword.
+    fn resolve_keyword_slot(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Option<u32>> {
+        let bucket = bucket_of(hash, self.bucket_count);
+        let count = self.bucket_count;
+        // Pick two distinct shards at random for every query so that the
+        // operator cannot correlate queries by shard selection.
+        //
+        // A poisoned lock is recovered here: the generator is a stream of
+        // bytes, a panic in the middle of a draw leaves it in a state that
+        // is still a valid state.  Refusing the query instead would give a
+        // caller a reason to retry a query that cannot fail.
+        //
+        // The lock is only held while the numbers are drawn.  The two
+        // queries of the shards are round trips over the network, and a
+        // lock that is held across them would serialise every query of
+        // the client behind the slowest one.
+        let (first, second, scalars_a) = {
+            let mut rng = crate::guard::lock(&self.rng);
+            let first = rng.below(self.shards.len());
+            let mut second = rng.below(self.shards.len());
+            if second == first {
+                second = (first + 1) % self.shards.len();
             }
-            DiscoveryMode::HashedSingle => {
-                // Single operator: the operator learns the keyword *hash* (and
-                // can brute force it against a word list), never the keyword
-                // itself.  Documented as the degraded fallback.
-                let raw = self.shards[0].slot_by_keyword_hash(&keyword_hash(keyword))?;
-                if raw.len() != SLOT_LEN {
-                    return Err(Error::Protocol("unexpected slot length".into()));
-                }
-                let mut slot = [0u8; SLOT_LEN];
-                slot.copy_from_slice(&raw);
-                Ok(IndexSlot::from_bytes(&slot))
-            }
+            let mut scalars_a = vec![0u8; count];
+            rng.fill_bytes(&mut scalars_a);
+            (first, second, scalars_a)
+        };
+        let mut scalars_b = scalars_a.clone();
+        scalars_b[bucket] ^= 0x01;
+        let answer_a = self.shards[first].blind_keyword_query(&scalars_a)?;
+        let answer_b = self.shards[second].blind_keyword_query(&scalars_b)?;
+        let expected = self.bucket_capacity * KEYWORD_ENTRY_LEN;
+        if answer_a.len() != expected || answer_b.len() != expected {
+            return Err(Error::Protocol("unexpected PIR answer length".into()));
         }
+        let mut block = vec![0u8; expected];
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte = answer_a[index] ^ answer_b[index];
+        }
+        for entry in 0..self.bucket_capacity {
+            let start = entry * KEYWORD_ENTRY_LEN;
+            let mut found = [0u8; KEYWORD_HASH_LEN];
+            found.copy_from_slice(&block[start..start + KEYWORD_HASH_LEN]);
+            if found != *hash {
+                continue;
+            }
+            let position = start + KEYWORD_HASH_LEN;
+            return Ok(Some(u32::from_le_bytes([
+                block[position],
+                block[position + 1],
+                block[position + 2],
+                block[position + 3],
+            ])));
+        }
+        Ok(None)
     }
 
     /// Resolve a slot position without revealing it.
@@ -679,12 +1034,7 @@ impl DiscoveryClient {
         if slot_index as usize >= count {
             return Err(Error::NotFound("slot index out of range".into()));
         }
-        match self.mode {
-            DiscoveryMode::SplitPir => self.resolve_slot_split(slot_index, count),
-            DiscoveryMode::HashedSingle => Err(Error::Unsupported(
-                "slot resolution requires a second independent index shard".into(),
-            )),
-        }
+        self.resolve_slot_split(slot_index, count)
     }
 
     fn resolve_slot_split(&self, slot_index: u32, count: usize) -> Result<IndexSlot> {
@@ -804,12 +1154,127 @@ mod tests {
     }
 
     #[test]
-    fn keyword_directory_lookup_works() {
+    fn the_blind_keyword_query_finds_the_keyword() {
+        // The client does not know the directory: it asks for the bucket of
+        // its keyword with a blind query, and the block of that bucket
+        // holds the position of the keyword.
         let db = demo_db();
-        let dir = KeywordDirectory::parse(&db.keyword_directory()).unwrap();
-        assert_eq!(dir.lookup("file3"), Some(3));
-        assert_eq!(dir.lookup("FILE3"), Some(3));
-        assert_eq!(dir.lookup("unknown"), None);
+        let shard_a = Arc::new(InProcessShard::new(db.clone()));
+        let shard_b = Arc::new(InProcessShard::new(db.clone()));
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![shard_a, shard_b],
+            [9u8; 32],
+        )
+        .unwrap();
+        assert_eq!(client.resolve_keyword_slot(&keyword_hash("file3")).unwrap(), Some(3));
+        // The keyword is normalised before it is hashed.
+        assert_eq!(client.resolve_keyword_slot(&keyword_hash("FILE3")).unwrap(), Some(3));
+        // A keyword that is not in the index is not found.
+        assert_eq!(client.resolve_keyword_slot(&keyword_hash("unknown")).unwrap(), None);
+    }
+
+    #[test]
+    fn the_answer_of_a_bucket_is_the_block_of_that_bucket() {
+        // A query that carries the scalar one in a single bucket returns
+        // the block of that bucket and nothing else.
+        let db = demo_db();
+        let bucket = db.bucket_of(&keyword_hash("file5"));
+        let mut scalars = vec![0u8; db.bucket_count()];
+        scalars[bucket] = 1;
+        let answer = db.answer_buckets(&scalars).unwrap();
+        assert_eq!(answer.len(), db.bucket_capacity() * KEYWORD_ENTRY_LEN);
+        let mut found = false;
+        for entry in 0..db.bucket_capacity() {
+            let start = entry * KEYWORD_ENTRY_LEN;
+            let mut hash = [0u8; KEYWORD_HASH_LEN];
+            hash.copy_from_slice(&answer[start..start + KEYWORD_HASH_LEN]);
+            if hash == keyword_hash("file5") {
+                found = true;
+            }
+        }
+        assert!(found, "the block holds the keyword that was asked for");
+    }
+
+    #[test]
+    fn the_bucket_of_a_keyword_is_a_public_function_of_its_hash() {
+        // The client computes the bucket of its keyword without knowing
+        // the directory, and the shard computes the same one.
+        let db = demo_db();
+        let hash = keyword_hash("file11");
+        assert_eq!(bucket_of(&hash, db.bucket_count()), db.bucket_of(&hash));
+        // The bucket of a keyword is inside the directory.
+        assert!(db.bucket_of(&hash) < db.bucket_count());
+    }
+
+    #[test]
+    fn every_bucket_of_the_directory_fits_into_its_block() {
+        // The blind query answers with a fixed size block, so a bucket
+        // that holds more keywords than the block has room for would make
+        // a keyword unfindable.
+        let db = demo_db();
+        assert!(db.bucket_count() > 0);
+        for bucket in 0..db.bucket_count() {
+            let mut scalars = vec![0u8; db.bucket_count()];
+            scalars[bucket] = 1;
+            assert_eq!(
+                db.answer_buckets(&scalars).unwrap().len(),
+                db.bucket_capacity() * KEYWORD_ENTRY_LEN
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_answers_of_the_buckets_add_up_to_the_block_that_was_asked_for() {
+        // The construction of the split PIR: the client sends the same
+        // random vector to the two shards and flips the scalar of the
+        // bucket it wants in one of them.  The combination of the two
+        // answers is the block of that bucket and nothing else.
+        let db = demo_db();
+        let bucket = db.bucket_of(&keyword_hash("file5"));
+        let mut scalars_a = vec![0u8; db.bucket_count()];
+        for (index, scalar) in scalars_a.iter_mut().enumerate() {
+            *scalar = (index as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let mut scalars_b = scalars_a.clone();
+        scalars_b[bucket] ^= 0x01;
+        let answer_a = db.answer_buckets(&scalars_a).unwrap();
+        let answer_b = db.answer_buckets(&scalars_b).unwrap();
+        let mut combined = vec![0u8; answer_a.len()];
+        for (index, byte) in combined.iter_mut().enumerate() {
+            *byte = answer_a[index] ^ answer_b[index];
+        }
+        let mut found = false;
+        for entry in 0..db.bucket_capacity() {
+            let start = entry * KEYWORD_ENTRY_LEN;
+            let mut hash = [0u8; KEYWORD_HASH_LEN];
+            hash.copy_from_slice(&combined[start..start + KEYWORD_HASH_LEN]);
+            if hash == keyword_hash("file5") {
+                found = true;
+            }
+        }
+        assert!(
+            found,
+            "the combination of the two answers is the block of the bucket"
+        );
+    }
+
+    #[test]
+    fn the_answer_of_one_shard_is_not_the_block_of_the_bucket() {
+        // The privacy of the split PIR: every shard sees a mixture of all
+        // the buckets, and the block of the bucket that was asked for is
+        // there only once the two answers are combined.
+        let db = demo_db();
+        let bucket = db.bucket_of(&keyword_hash("file5"));
+        let mut scalars = vec![0u8; db.bucket_count()];
+        for (index, scalar) in scalars.iter_mut().enumerate() {
+            *scalar = (index as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let answer = db.answer_buckets(&scalars).unwrap();
+        assert_ne!(
+            answer,
+            bucket_block(&db.buckets[bucket], db.bucket_capacity())
+        );
     }
 
     #[test]
@@ -835,16 +1300,24 @@ mod tests {
             self.db.answer(scalars)
         }
 
-        fn keyword_directory(&self) -> Result<Vec<u8>> {
-            Ok(self.db.keyword_directory())
-        }
-
         fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
             Ok(self.db.slot_digest())
         }
 
-        fn slot_by_keyword_hash(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
-            InProcessShard::new(self.db.clone()).slot_by_keyword_hash(hash)
+        fn index_parameters(&self) -> Result<IndexParameters> {
+            Ok(IndexParameters {
+                bucket_count: self.db.bucket_count(),
+                bucket_capacity: self.db.bucket_capacity(),
+                keyword_count: self.db.keyword_count(),
+            })
+        }
+
+        fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+            Ok(self.db.directory_digest())
+        }
+
+        fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+            self.db.answer_buckets(scalars)
         }
     }
 
@@ -1008,35 +1481,49 @@ mod tests {
         let db = Arc::new(ShardDb::build(slots.clone(), &keyword_map));
         // The broken keyword is dropped when the database is built.
         assert_eq!(db.keywords.len(), 1);
-        let shard = InProcessShard::new(db);
-        assert!(shard
-            .slot_by_keyword_hash(&keyword_hash("broken"))
-            .is_err());
         // The intact keyword still resolves.
-        assert!(shard
-            .slot_by_keyword_hash(&keyword_hash("fine"))
-            .is_ok());
+        let shard_a = Arc::new(InProcessShard::new(db.clone()));
+        let shard_b = Arc::new(InProcessShard::new(db));
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![shard_a, shard_b],
+            [6u8; 32],
+        )
+        .expect("the client is built");
+        assert!(client.resolve_keyword("broken").is_err());
+        let slot = client.resolve_keyword("fine").expect("the keyword resolves");
+        assert_eq!(slot.size, 1024);
 
         // A database that is built by hand and points outside of the slot
         // vector is refused as well, it does not panic either.
-        let broken = ShardDb {
+        let broken = Arc::new(ShardDb {
             slots,
             keywords: vec![(keyword_hash("broken"), 99)],
-        };
-        let shard = InProcessShard::new(Arc::new(broken));
-        let error = shard
-            .slot_by_keyword_hash(&keyword_hash("broken"))
-            .expect_err("the keyword points outside of the index");
+            buckets: vec![vec![(keyword_hash("broken"), 99)]],
+            bucket_count: 1,
+            bucket_capacity: BUCKET_CAPACITY,
+        });
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(InProcessShard::new(broken.clone())),
+                Arc::new(InProcessShard::new(broken)),
+            ],
+            [7u8; 32],
+        )
+        .expect("the client is built");
         assert!(
-            error.to_string().contains("outside"),
-            "unexpected error: {error}"
+            client.resolve_keyword("broken").is_err(),
+            "the keyword points outside of the index"
         );
     }
 
     #[test]
-    fn a_keyword_directory_that_is_too_large_is_refused() {
-        // The directory is a download from the shard, it is bounded before
-        // it is parsed.
+    fn a_directory_with_too_many_buckets_is_refused() {
+        // The number of buckets is the length of the blind keyword query:
+        // a shard that announces a huge number of buckets must not make
+        // the client allocate that amount of memory.  The refusal happens
+        // when the client is built, before a single scalar is sent.
         struct HugeDirectory;
         impl PirBackend for HugeDirectory {
             fn slot_count(&self) -> Result<usize> {
@@ -1045,14 +1532,21 @@ mod tests {
             fn blind_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
                 Ok(vec![0u8; SLOT_LEN])
             }
-            fn keyword_directory(&self) -> Result<Vec<u8>> {
-                Ok(vec![0u8; MAX_KEYWORD_DIRECTORY + 1])
-            }
             fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
                 Ok([0u8; SLOT_DIGEST_LEN])
             }
-            fn slot_by_keyword_hash(&self, _hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u8>> {
-                Ok(vec![0u8; SLOT_LEN])
+            fn index_parameters(&self) -> Result<IndexParameters> {
+                Ok(IndexParameters {
+                    bucket_count: MAX_BUCKETS + 1,
+                    bucket_capacity: BUCKET_CAPACITY,
+                    keyword_count: 1,
+                })
+            }
+            fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok([0u8; SLOT_DIGEST_LEN])
+            }
+            fn blind_keyword_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
+                Ok(vec![0u8; BUCKET_CAPACITY * KEYWORD_ENTRY_LEN])
             }
         }
         let shard = Arc::new(HugeDirectory);
@@ -1065,7 +1559,55 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            error.to_string().contains("directory"),
+            error.to_string().contains("buckets"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_shard_that_announces_another_layout_of_the_directory_is_refused() {
+        // The shards have to cut the directory in the same way, or the
+        // combination of their answers is a mixture and the keyword of the
+        // client is not found in it.
+        struct OtherLayout {
+            db: Arc<ShardDb>,
+        }
+        impl PirBackend for OtherLayout {
+            fn slot_count(&self) -> Result<usize> {
+                Ok(self.db.slot_count())
+            }
+            fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer(scalars)
+            }
+            fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.slot_digest())
+            }
+            fn index_parameters(&self) -> Result<IndexParameters> {
+                Ok(IndexParameters {
+                    bucket_count: self.db.bucket_count() + 1,
+                    bucket_capacity: self.db.bucket_capacity(),
+                    keyword_count: self.db.keyword_count(),
+                })
+            }
+            fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.directory_digest())
+            }
+            fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer_buckets(scalars)
+            }
+        }
+        let db = demo_db();
+        let shard = Arc::new(OtherLayout { db: db.clone() });
+        let error = match DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![shard.clone(), shard],
+            [5u8; 32],
+        ) {
+            Ok(_) => panic!("the shards do not hold the same index"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("same index"),
             "unexpected error: {error}"
         );
     }

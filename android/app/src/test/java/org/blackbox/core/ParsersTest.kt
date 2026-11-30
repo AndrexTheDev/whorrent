@@ -19,7 +19,7 @@ class ParsersTest {
         val raw = """
             {"ok": true, "hits": [
               {"magnet": "aabb", "magnet_uri": "magnet:?xt=blackbox", "descriptor_id": "ccdd",
-               "size": 1048576, "source": "splitpir"}
+               "size": 1048576, "source": "split_pir"}
             ]}
         """.trimIndent()
         val parsed = Parsers.parseSearch(raw)
@@ -30,7 +30,7 @@ class ParsersTest {
         assertEquals("magnet:?xt=blackbox", hits[0].magnetUri)
         assertEquals("ccdd", hits[0].descriptorId)
         assertEquals(1048576L, hits[0].size)
-        assertEquals("splitpir", hits[0].source)
+        assertEquals("split_pir", hits[0].source)
     }
 
     @Test

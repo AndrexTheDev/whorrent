@@ -54,9 +54,11 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             title = "Discovery",
             // The blind query hides the keyword and nothing else: the
             // operator of a shard still sees the address of the client,
-            // the size of the query and the time of it.
+            // the size of the query and the time of it.  The catalogue of
+            // the overlay is never handed out to anybody.
             subtitle = "Metadata lookups are information theoretically blind against every " +
-                "single shard - the keyword stays hidden, the address of the client does not."
+                "single shard - the keyword stays hidden, the address of the client does not. " +
+                "The catalogue of the overlay is never handed out."
         ) {
             LabelValue("Mode", value?.discoveryMode ?: "-")
             LabelValue("Index shards", "${value?.indexShards ?: 0}")
@@ -75,7 +77,7 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
 
         SectionCard(
             title = "Storage",
-            subtitle = "Every byte on disk is XOR blinded - the store is indistinguishable from noise."
+            subtitle = "Every byte on disk is XOR blinded - the audit finds no known hash and no readable text."
         ) {
             LabelValue("Blinded blocks", "${value?.storeBlocks ?: 0}")
             LabelValue("Shared mask blocks", "${value?.storePoolBlocks ?: 0}")

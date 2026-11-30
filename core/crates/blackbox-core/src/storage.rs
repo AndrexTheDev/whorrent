@@ -10,13 +10,19 @@
 //! and stored under a random file name.  The reconstruction information
 //! (which pool blocks belong to which chunk) lives in a descriptor that is
 //! itself encrypted *and* blinded, so a forensic analysis of the file system
-//! finds nothing but indistinguishable noise:
+//! finds no readable content:
 //!
 //! * no file name contains the torrent name,
 //! * no file contains a plaintext chunk,
 //! * no file hash matches the hash of a known chunk,
-//! * pool blocks are shared between different contents, which makes the
-//!   storage indistinguishable from a cache of random data.
+//! * pool blocks are shared between different contents.
+//!
+//! The audit of the store ([`BlindedStore::audit`]) proves the first three
+//! of them for the chunks and for the names that the caller knows about,
+//! and it measures the entropy of the files.  It does **not** prove that
+//! the store is indistinguishable from random data: that is a claim about
+//! every possible observer, and nobody outside this project has audited
+//! it.
 //!
 //! The only place where cleartext appears is the final file that the user
 //! explicitly exports - that is the single documented exception of the

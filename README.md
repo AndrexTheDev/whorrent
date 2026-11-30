@@ -3,7 +3,9 @@
 BlackBox - anonymous torrents is an experimental **private content client**
 for Android.  It is built around one idea: the metadata lookup and the data
 transfer must not reveal who is talking to whom — not to the index, not to
-the peers and not to the network operator.
+the peers and not to the relays.  The operator of the local network is the
+exception, and the [honest limitations](#honest-limitations) section names
+it: it sees the address of the client and the first hop.
 
 The project is a *research prototype*.  It is written to be audited, not to be
 trusted blindly.  Read the [Honest limitations](#honest-limitations) section
@@ -133,10 +135,21 @@ construction over `GF(2^8)`.
 
 This is **not** a single server PIR scheme in the strict sense: the client
 talks to two operators, and the two operators must not collude.  A *single
-server* lattice PIR with client hints is **not** implemented; the code returns
-`unsupported` instead of pretending otherwise.  The degraded fallback (a
-keyword hash sent to one operator) exists, is labelled as such in the user
-interface and is never used silently.
+server* lattice PIR with client hints is **not** implemented; the
+configuration has no mode for it, so a caller cannot ask for one.  There is
+no degraded fallback either: a single operator would learn the hash of the
+keyword, and the hash of a file name is found again by trying the words of a
+dictionary.  A configuration that asks for fewer than two shards is refused
+with a reason.
+
+The client does not download the keyword directory.  The catalogue of a
+private overlay is not handed out: the directory is cut into buckets, the
+bucket of a keyword is a public function of its hash (`bucket(h) = h mod N`),
+and the client finds its keyword with a blind query over the buckets, in
+exactly the same way as it asks for the slot.  An operator that is asked for
+the directory gets nothing.  The two shards of the index are compared with
+the commitment of their directory, which is a digest of it and hands out no
+keyword.
 
 The blind query hides the **keyword** and nothing else.  A shard is
 reached over TCP today, so the operator of a shard sees the address of the
@@ -149,9 +162,10 @@ inside the overlay, the way the chunks travel; the
 The operators are not trusted to be well behaved.  The size of the index is
 a number of the shard, and it decides the size of the blind query (one
 scalar per slot), so the client refuses an index that announces more than
-`2^20` slots — before anything is allocated.  The keyword directory that the
-shard hands out is bounded as well, and a keyword that points outside of the
-slot vector is refused with a reason instead of taking the process down.
+`2^20` slots — before anything is allocated.  The number of buckets of the
+keyword directory is bounded as well, because it decides the size of the
+blind keyword query, and a keyword that points outside of the slot vector is
+refused with a reason instead of taking the process down.
 
 The client keeps the provider of every content that was found, so that a
 magnet link without a provider can be resolved.  That cache is bounded: a
@@ -292,7 +306,8 @@ compute what the chunk would look like for a file they suspect.  With a
 short nonce that repeats, the remainder of such an attempt is the nonce,
 which is recognisable — the attacker would be able to *confirm* that the
 store holds the file they suspect and to read it.  A keystream that only the
-holder of the secret can compute leaves them with indistinguishable noise.
+holder of the secret can compute leaves them with bytes that do not confirm
+the file they suspect.
 The `disk_forensics` scenario runs that attack against the store and fails
 if a pair of blocks confirms the suspected file.
 
@@ -301,8 +316,11 @@ content id: the content id is public, and a key that was derived from it
 would let anybody who knows the content id compute the names of the blinded
 files.  File names are the SHA3-512 digest of that secret, the descriptor is
 encrypted *and* blinded (`[32 byte random padding][blinded ciphertext]`).  A
-forensic analysis of the directory finds nothing but indistinguishable noise
-— that is the property the `disk_forensics` scenario asserts.
+forensic analysis of the directory finds no readable name and no plaintext
+chunk, and the pool of the masks does not confirm a suspected file — those
+are the properties the `disk_forensics` scenario asserts.  They are not a
+proof that the store is indistinguishable from random data: nobody outside
+this project has audited that claim.
 
 A store that was written by an older version cannot be read by a newer one:
 the mask of a chunk is derived from the secret of the content now, so such a
@@ -655,13 +673,20 @@ of being reserved, and the answer of a shard names the operation it belongs
 to — an answer of another operation is refused by the client instead of
 being read as the answer of the query.
 
-The shard answers five operations: the number of the slots (`0x01`), a
-blind query (`0x02`), the public keyword directory (`0x03`), the slot of a
-keyword hash for the single operator fallback (`0x04`) and the commitment
-of the slot vector (`0x05`).  The commitment is a digest of the slots in
-the order of the vector: it reveals nothing about the slots, and it lets
-the client see that the shards hold the same index before it asks for
-anything.
+The shard answers six operations: the number of the slots (`0x01`), a
+blind query over the slots (`0x02`), the commitment of the slot vector
+(`0x05`), the public parameters of the keyword directory (`0x06`), the
+commitment of the keyword directory (`0x07`) and a blind query over the
+buckets of the keyword directory (`0x08`).  The commitments are digests: they
+reveal nothing about the slots or about the keywords, and they let the client
+see that the shards hold the same index before it asks for anything.
+
+The first version of the protocol had two more operations: the public
+keyword directory (`0x03`) and the slot of a keyword hash (`0x04`).  They are
+gone — a shard that is asked for them answers with an empty body — and the
+magic of the protocol names the version, so a client of the first version and
+a shard of the second one do not talk to each other.  The catalogue of a
+private overlay is not handed out to anybody.
 
 The two shards of a split PIR query are drawn at random for every query,
 so that the operator cannot correlate the queries by the shard that was
@@ -751,9 +776,15 @@ The transport and the store have their own regressions, they are part of
 | `torrent::tests::a_magnet_with_a_broken_provider_field_is_refused` | the fields of a magnet that the client understands are read strictly: a provider that is dropped in silence leaves a magnet without a provider, and the transfer fails later with a reason that does not name the field that was broken |
 | `discovery::tests::a_body_is_read_in_pieces_and_is_not_reserved` | the length of a body comes from the network: a peer that announces sixteen megabytes and sends nine bytes does not make the reader hold sixteen megabytes of memory |
 | `discovery::tests::a_shard_that_answers_another_operation_is_refused` | the answer of a shard names the operation it belongs to: an answer of another operation is refused instead of being read as the answer of the query |
-| `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the directories of the shards when it starts |
+| `discovery::tests::a_shard_that_holds_another_index_is_refused` | the shards have to hold the same index: a shard that is behind would answer for another keyword, and the client compares the commitments of the directories of the shards when it starts |
 | `discovery::tests::a_shard_that_holds_another_number_of_slots_is_refused` | the shards have to hold the same number of slots: the blind query carries one scalar per slot, and a shard that holds another number of slots would answer with a vector of another length |
 | `discovery::tests::a_shard_that_holds_another_copy_of_the_slots_is_refused` | the shards have to hold the same slots and not only the same directory: the commitment of the slot vector names a shard that drifted before the client asks for anything |
+| `discovery::tests::the_blind_keyword_query_finds_the_keyword` | the client does not know the directory: it asks for the bucket of its keyword with a blind query, and the block of that bucket holds the position of the keyword |
+| `discovery::tests::the_two_answers_of_the_buckets_add_up_to_the_block_that_was_asked_for` | the construction of the split PIR over the buckets: the client sends the same random vector to the two shards and flips the scalar of the bucket it wants in one of them, and the combination of the two answers is the block of that bucket |
+| `discovery::tests::the_answer_of_one_shard_is_not_the_block_of_the_bucket` | every shard sees a mixture of all the buckets: the block of the bucket that was asked for is there only once the two answers are combined |
+| `discovery::tests::a_directory_with_too_many_buckets_is_refused` | the number of buckets is the length of the blind keyword query: a shard that announces a huge number of buckets is refused before anything is allocated |
+| `discovery::tests::a_shard_that_announces_another_layout_of_the_directory_is_refused` | the shards have to cut the directory in the same way, or the combination of their answers is a mixture and the keyword of the client is not found in it |
+| `blackbox-node::tests::the_shard_does_not_hand_out_the_catalogue_of_the_overlay` | the operations of the first version of the protocol are gone: a client that asks a shard for the keyword directory or for the slot of a keyword hash gets nothing at all |
 | `blackbox-node::tests::a_shard_without_an_address_is_refused` | a mistake of the command line is named instead of being turned into an empty address that fails later with a cryptic reason |
 | `blackbox-node::tests::the_wipe_of_a_store_that_is_not_there_creates_nothing` | the command that erases the store does not create it: a path that was typed wrong leaves no directory behind, and a second path is named instead of being ignored |
 | `blackbox-node::tests::the_port_of_the_index_shard_is_read` | the port of the index shard is the port that was asked for: a port that is not a number is named instead of being turned into the default port, and an argument that is not understood is named as well |
@@ -864,11 +895,12 @@ These are not footnotes, they are the most important part of this document.
    access patterns, the behaviour of the operating system) are not covered.
 5. **The discovery plane is a split PIR, not a single server PIR.**  Two
    independent operators are required.  If they collude, the keyword is
-   exposed.  The single operator fallback hashes the keyword, which protects
-   the keyword but not the query pattern.  A configuration that asks for
-   fewer than two shards is refused with a reason: a single operator sees
-   the whole query, and a client that was raised to two shards in silence
-   would believe in a privacy it does not have.
+   exposed.  There is no single operator mode at all: a single operator
+   would learn the hash of the keyword, and the hash of a file name is
+   found again by trying the words of a dictionary.  A configuration that
+   asks for fewer than two shards is refused with a reason: a single
+   operator sees the whole query, and a client that was raised to two
+   shards in silence would believe in a privacy it does not have.
 6. **The network operator still sees the addresses of the first hop.**  A
    safety route hides the sender from the *receiver*, not from the operator
    that observes the first packet.  Without a network level anonymiser, the
