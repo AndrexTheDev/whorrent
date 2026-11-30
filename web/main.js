@@ -20,6 +20,14 @@ const state = {
     torrents: null,
     // The results of the last search, for the same reason.
     hits: null,
+    // The reason of the last search that did not answer.  It belongs to
+    // the search and to nothing else: a refused download does not
+    // replace it, and a download that is refused does not put a reason
+    // on the screen of the search.
+    searchReason: null,
+    // The reason of the last download that was refused, for the same
+    // reason.
+    addReason: null,
     // The start of the engine is a function of the state, and not a call
     // that is written where it is used: the test suite has to be able to
     // make a start fail, because a refused start has to show its reason
@@ -76,7 +84,7 @@ function describeError(payload) {
 
 // ---------------------------------------------------------------- search ---
 
-function renderSearch(hits, reason) {
+function renderSearch(hits, reason, addReason = null) {
     const box = $('search-results');
     box.replaceChildren();
     if (reason) {
@@ -85,6 +93,15 @@ function renderSearch(hits, reason) {
         const line = document.createElement('p');
         line.className = 'empty error';
         line.textContent = reason;
+        box.appendChild(line);
+    }
+    if (addReason) {
+        // The reason of a refused download belongs to the download and to
+        // nothing else: it is named next to the button that started it,
+        // and a search that failed does not take its place.
+        const line = document.createElement('p');
+        line.className = 'empty error';
+        line.textContent = addReason;
         box.appendChild(line);
     }
     if (!hits || hits.length === 0) {
@@ -137,13 +154,17 @@ async function runSearch() {
     if (!payload.ok) {
         // The search failed: the results that are on the screen are the
         // ones of the last search, and the reason is shown next to them.
-        renderSearch(state.hits, describeError(payload));
+        state.searchReason = describeError(payload);
+        renderSearch(state.hits, state.searchReason, state.addReason);
         setEngineState(describeError(payload), 'error');
         return;
     }
     state.hits = payload.value;
     window.__blackboxHits = payload.value;
-    renderSearch(state.hits, null);
+    // The search worked: an old reason must not stay on the screen.  The
+    // reason of a refused download belongs to the download and stays.
+    state.searchReason = null;
+    renderSearch(state.hits, null, state.addReason);
     setEngineState('ready', 'ok');
 }
 
@@ -412,6 +433,10 @@ async function applySettings() {
     state.hits = null;
     state.torrents = null;
     state.diagnostics = null;
+    // The reasons belong to the engine that produced them: they must not
+    // stay on the screen of the new one.
+    state.searchReason = null;
+    state.addReason = null;
     window.__blackboxHits = null;
     window.__blackboxTorrents = null;
     window.__blackboxDiagnostics = null;
@@ -520,9 +545,18 @@ function connectActions() {
         if (action === 'download') {
             const payload = parse(state.engine.addTorrent(target.dataset.magnet));
             if (!payload.ok) {
+                // The reason of a refused download is named next to the
+                // button that started it: the search that answered is not
+                // the reason of the refusal.
+                state.addReason = describeError(payload);
+                renderSearch(state.hits, state.searchReason, state.addReason);
                 setEngineState(describeError(payload), 'error');
                 return;
             }
+            // The download worked: an old reason must not stay on the
+            // screen.
+            state.addReason = null;
+            renderSearch(state.hits, state.searchReason, null);
             document.querySelector('.tab[data-tab="transfers"]').click();
             refreshTransfers();
         } else if (action === 'pause' || action === 'resume' || action === 'cancel') {

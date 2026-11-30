@@ -203,6 +203,32 @@ test.describe('BlackBox core in the browser', () => {
         await expect(results).not.toContainText('No result');
     });
 
+    test('a refused download names its reason next to the button', async ({ page }) => {
+        // The reason of a refused download belongs to the download and to
+        // nothing else: the search that answered is not the reason of the
+        // refusal, and a refused search does not take its place.
+        await page.locator('#search-input').fill('blackbox');
+        await page.locator('#search-button').click();
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+
+        await page.evaluate(() => {
+            window.__blackboxState.engine.addTorrent = () =>
+                JSON.stringify({
+                    ok: false,
+                    code: 'refused',
+                    message: 'the magnet was refused by the core',
+                });
+        });
+        await page.locator('#search-results button[data-action="download"]').click();
+
+        const results = page.locator('#search-results');
+        await expect(results).toContainText('the magnet was refused by the core');
+        // The results of the search that answered are still on the screen:
+        // the refusal of the download does not empty them and does not
+        // claim that the index found nothing.
+        await expect(page.locator('#search-results .result')).toHaveCount(1);
+    });
+
     test('a refused restart shows its reason', async ({ page }) => {
         // A start that the core refuses has to name the reason: the user
         // has to know what to change.  The console that ignored the
