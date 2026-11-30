@@ -88,7 +88,10 @@ jobs:
         working-directory: core
         run: |
           set -o pipefail
-          cargo build --workspace --all-targets --message-format=short 2>&1 | tee /tmp/build.log || {
+          # The versions of the dependencies are pinned in the file of the
+          # lock: a build that resolves a new version of a dependency on
+          # its own is a build whose bytes nobody audited.
+          cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee /tmp/build.log || {
             echo "::error title=cargo build failed::see the compiler diagnostics below"
             python3 ../scripts/emit-annotations.py /tmp/build.log compiler
             exit 1
@@ -99,7 +102,7 @@ jobs:
         run: |
           set -o pipefail
           # A test that deadlocks must not block the runner for hours.
-          timeout 900 cargo test --workspace 2>&1 | tee /tmp/test.log || {
+          timeout 900 cargo test --workspace --locked 2>&1 | tee /tmp/test.log || {
             echo "::error title=cargo test failed::see the test output below"
             python3 ../scripts/emit-annotations.py /tmp/test.log test
             exit 1
@@ -124,7 +127,7 @@ jobs:
           # the client and the WebAssembly bundle are built with it.  A
           # setting that only the release profile carries has to be proved
           # here, the development profile does not use it.
-          cargo build --workspace --release --message-format=short 2>&1 | tee /tmp/release.log || {
+          cargo build --workspace --release --locked --message-format=short 2>&1 | tee /tmp/release.log || {
             echo "::error title=the release build failed::see the compiler diagnostics below"
             python3 ../scripts/emit-annotations.py /tmp/release.log compiler
             exit 1

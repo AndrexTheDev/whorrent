@@ -387,6 +387,12 @@ not ask for, and the caller has no way of knowing that the argument was
 dropped.  The commands that take no argument at all (`demo`, `bench`,
 `selftest`, `panic-probe`, `info`) say so as well.
 
+The versions of the dependencies are pinned in `core/Cargo.lock`, and the
+pipeline builds with `--locked`: a build that resolves a new version of a
+dependency on its own is a build whose bytes nobody audited.  The file of
+the lock is published with every run of the pipeline, so that the reader
+of a run knows which versions produced the artefacts of that run.
+
 ### The Android application
 
 The application needs JDK 17 and the Android SDK (platform 34, build tools
