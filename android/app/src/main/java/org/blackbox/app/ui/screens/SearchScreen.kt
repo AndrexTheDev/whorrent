@@ -37,11 +37,18 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     var query by remember { mutableStateOf("") }
     val hits by viewModel.hits.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
+    val running by viewModel.running.collectAsStateWithLifecycle()
     // The reason of the last search.  It belongs to the search and to
     // nothing else: a read of the transfers that failed says so on the
     // screen of the transfers and not here.
     val error by viewModel.searchFailure.collectAsStateWithLifecycle()
     val addError by viewModel.addFailure.collectAsStateWithLifecycle()
+    // The reason why the engine is not running.  The reason of a refused
+    // start is named on the screen of the settings as well, but the client
+    // opens on the search: a search that cannot work has to say why it
+    // cannot work, otherwise the user is left with a button that does
+    // nothing and a reason that is hidden behind another screen.
+    val startError by viewModel.startFailure.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -79,6 +86,16 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     text = if (status == "idle") "ready" else status,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            // The engine that is not running is the reason of every search
+            // that cannot work, so it comes before the reason of the
+            // search itself.
+            if (!running && startError != null) {
+                Text(
+                    text = "The engine is not running: ${startError.orEmpty()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
             if (error != null) {

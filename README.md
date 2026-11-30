@@ -442,6 +442,11 @@ the transfers, a command of a transfer, the diagnostics, the start of the
 engine, the erasure of the store and the self test — and every screen
 reads the reasons of its own subjects.
 
+The client opens on the screen of the search, so a reason that stops the
+engine from running is named there as well: a search that cannot work
+says why it cannot work, otherwise the user is left with a button that
+does nothing and a reason that is hidden behind another screen.
+
 ### The site and the browser QA console
 
 The site of the project has two pages: the **landing page** at the root of
