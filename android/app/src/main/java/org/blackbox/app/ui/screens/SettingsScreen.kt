@@ -37,6 +37,9 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val running by viewModel.running.collectAsStateWithLifecycle()
     val failure by viewModel.startFailure.collectAsStateWithLifecycle()
+    // The reason of the last erasure of the store.  It belongs to the
+    // settings, where the button that starts it is.
+    val wipeError by viewModel.wipeFailure.collectAsStateWithLifecycle()
     var directory by remember(settings) { mutableStateOf(settings.dataDirectory) }
     var jitter by remember(settings) { mutableStateOf(settings.jitterRate.toString()) }
     var shards by remember(settings) { mutableStateOf(settings.indexShards.toString()) }
@@ -152,6 +155,16 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                 modifier = Modifier.padding(top = 4.dp)
             ) {
                 Text("Erase the blinded store")
+            }
+            // An erasure that was refused says so here: the button that
+            // started it is on this screen.
+            if (wipeError != null) {
+                Text(
+                    text = wipeError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             }
         }
 

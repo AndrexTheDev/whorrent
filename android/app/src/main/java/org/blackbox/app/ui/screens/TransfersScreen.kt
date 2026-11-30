@@ -28,7 +28,10 @@ import org.blackbox.core.TransferState
 @Composable
 fun TransfersScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     val torrents by viewModel.torrents.collectAsStateWithLifecycle()
-    val error by viewModel.lastError.collectAsStateWithLifecycle()
+    // The reasons of the transfers, and nothing else: a search that
+    // failed says so on the screen of the search and not here.
+    val readError by viewModel.transferListFailure.collectAsStateWithLifecycle()
+    val commandError by viewModel.transferCommandFailure.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -44,7 +47,7 @@ fun TransfersScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier)
                 Text(
                     // A read that failed did not answer: the screen must
                     // not claim that there is nothing on the disk.
-                    text = if (error != null) {
+                    text = if (readError != null) {
                         "The last read of the transfers did not answer, the reason is below."
                     } else {
                         "No transfers yet - start with a blind search."
@@ -53,11 +56,21 @@ fun TransfersScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier)
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            // A read that failed leaves the list of the last read on the
+            // screen: the reason is shown here, so that the user does not
+            // read the list as the state of the engine now.
+            if (readError != null) {
+                Text(
+                    text = readError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             // A cancellation that could not remove the blinded data leaves
             // the torrent in the list, the reason is shown here.
-            if (error != null) {
+            if (commandError != null) {
                 Text(
-                    text = error!!,
+                    text = commandError!!,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )

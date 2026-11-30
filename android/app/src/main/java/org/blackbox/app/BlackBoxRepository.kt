@@ -21,6 +21,8 @@ import org.blackbox.core.NativeBridge
 import org.blackbox.core.NativeResult
 import org.blackbox.core.Parsers
 import org.blackbox.core.SearchHit
+import org.blackbox.core.ScreenFailures
+import org.blackbox.core.FailureTopic
 import org.blackbox.core.SelfTestReport
 import org.blackbox.core.TorrentStatus
 import org.blackbox.core.BlackBoxNative
@@ -90,8 +92,16 @@ class BlackBoxRepository(context: Context) {
     private val _status = MutableStateFlow("idle")
     val status: StateFlow<String> = _status.asStateFlow()
 
-    private val _lastError = MutableStateFlow<String?>(null)
-    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+    /**
+     * The reasons of the failures, one per subject.
+     *
+     * Every screen reads the reasons of its own subjects.  The client
+     * used to keep one reason for all of them: a failed read of the
+     * transfers said on the screen of the search that the search did not
+     * answer, and the user read a reason that belonged to another
+     * operation.
+     */
+    private val failures = ScreenFailures()
 
     /**
      * The reason why the last start of the engine failed.
@@ -100,8 +110,7 @@ class BlackBoxRepository(context: Context) {
      * it is shown on the screen of the settings and not on the screens of
      * the search and of the transfers, which have their own reasons.
      */
-    private val _startFailure = MutableStateFlow<String?>(null)
-    val startFailure: StateFlow<String?> = _startFailure.asStateFlow()
+    val startFailure: StateFlow<String?> = failures.of(FailureTopic.START)
 
     /**
      * The reason why the last read of the diagnostics failed.
@@ -110,8 +119,25 @@ class BlackBoxRepository(context: Context) {
      * the screen are the ones of the last read, and a read that failed has
      * to say so there.  The other screens have their own reasons.
      */
-    private val _diagnosticsFailure = MutableStateFlow<String?>(null)
-    val diagnosticsFailure: StateFlow<String?> = _diagnosticsFailure.asStateFlow()
+    val diagnosticsFailure: StateFlow<String?> = failures.of(FailureTopic.DIAGNOSTICS)
+
+    /** The reason why the last search did not answer. */
+    val searchFailure: StateFlow<String?> = failures.of(FailureTopic.SEARCH)
+
+    /** The reason why the last torrent could not be added. */
+    val addFailure: StateFlow<String?> = failures.of(FailureTopic.ADD)
+
+    /** The reason why the last read of the transfers did not answer. */
+    val transferListFailure: StateFlow<String?> = failures.of(FailureTopic.TRANSFER_LIST)
+
+    /** The reason why the last command of a transfer was refused. */
+    val transferCommandFailure: StateFlow<String?> = failures.of(FailureTopic.TRANSFER_COMMAND)
+
+    /** The reason why the last erasure of the store was refused. */
+    val wipeFailure: StateFlow<String?> = failures.of(FailureTopic.WIPE)
+
+    /** The reason why the last self test did not answer. */
+    val selfTestFailure: StateFlow<String?> = failures.of(FailureTopic.SELF_TEST)
 
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
@@ -136,9 +162,9 @@ class BlackBoxRepository(context: Context) {
         _hits.value = emptyList()
         _torrents.value = emptyList()
         _diagnostics.value = null
-        // The reason of a failed read of the last engine belongs to that
-        // engine: it must not stay on the screen of the new one.
-        _diagnosticsFailure.value = null
+        // The reasons of the last engine belong to that engine: they must
+        // not stay on the screen of the new one.
+        failures.forgetAll()
 
         // The engine of a previous start is released first.  The whole
         // change happens inside the session, so that two starts that
@@ -191,13 +217,14 @@ class BlackBoxRepository(context: Context) {
         }
         if (run == null) {
             _status.value = "the engine could not be started"
-            _lastError.value = failure ?: "the native engine refused to start"
-            _startFailure.value = _lastError.value
+            failures.record(
+                FailureTopic.START,
+                failure ?: "the native engine refused to start"
+            )
             return@withContext false
         }
         _status.value = "connected"
-        _lastError.value = null
-        _startFailure.value = null
+        failures.forget(FailureTopic.START)
         refresh()
         true
     }
@@ -222,7 +249,7 @@ class BlackBoxRepository(context: Context) {
     /** Run a blind search. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.SEARCH, "the core is not running")
             return@withContext emptyList()
         }
         _status.value = "searching"
@@ -234,12 +261,12 @@ class BlackBoxRepository(context: Context) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
                 _status.value = "idle"
-                _lastError.value = answer.message
+                failures.record(FailureTopic.SEARCH, answer.message)
                 return@withContext emptyList()
             }
             is NativeBridge.Outcome.Failed -> {
                 _status.value = "idle"
-                _lastError.value = answer.message
+                failures.record(FailureTopic.SEARCH, answer.message)
                 return@withContext emptyList()
             }
         }
@@ -247,12 +274,17 @@ class BlackBoxRepository(context: Context) {
             is NativeResult.Success -> {
                 _status.value = "idle"
                 _hits.value = parsed.value
+                // The search worked: an old reason must not stay on the
+                // screen.
+                failures.forget(FailureTopic.SEARCH)
                 parsed.value
             }
             is NativeResult.Failure -> {
                 _status.value = "idle"
-                _lastError.value = parsed.message
-                _hits.value = emptyList()
+                failures.record(FailureTopic.SEARCH, parsed.message)
+                // The results of the last search that answered stay on the
+                // screen: they are the results of that search, and the
+                // reason of the failed one is shown next to them.
                 emptyList()
             }
         }
@@ -261,7 +293,7 @@ class BlackBoxRepository(context: Context) {
     /** Add a torrent and start the transfer. */
     suspend fun addTorrent(magnet: String): Boolean = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.ADD, "the core is not running")
             return@withContext false
         }
         val raw = when (
@@ -271,20 +303,24 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.ADD, answer.message)
                 return@withContext false
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.ADD, answer.message)
                 return@withContext false
             }
         }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root != null && root.optBoolean("ok", false)) {
+            failures.forget(FailureTopic.ADD)
             refresh()
             true
         } else {
-            _lastError.value = root?.optString("message") ?: "the torrent could not be added"
+            failures.record(
+                FailureTopic.ADD,
+                root?.optString("message") ?: "the torrent could not be added"
+            )
             false
         }
     }
@@ -297,7 +333,7 @@ class BlackBoxRepository(context: Context) {
      */
     suspend fun pause(id: String) = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.TRANSFER_COMMAND, "the core is not running")
             return@withContext
         }
         val raw = when (
@@ -307,22 +343,22 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
         }
-        reportFailure(raw, "the transfer could not be paused")
+        reportFailure(raw, "the transfer could not be paused", FailureTopic.TRANSFER_COMMAND)
         refresh()
     }
 
     /** Resume a transfer. */
     suspend fun resume(id: String) = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.TRANSFER_COMMAND, "the core is not running")
             return@withContext
         }
         val raw = when (
@@ -332,15 +368,15 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
         }
-        reportFailure(raw, "the transfer could not be resumed")
+        reportFailure(raw, "the transfer could not be resumed", FailureTopic.TRANSFER_COMMAND)
         refresh()
     }
 
@@ -354,7 +390,7 @@ class BlackBoxRepository(context: Context) {
      */
     suspend fun cancel(id: String) = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.TRANSFER_COMMAND, "the core is not running")
             return@withContext
         }
         val raw = when (
@@ -364,22 +400,25 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_COMMAND, answer.message)
                 return@withContext
             }
         }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root == null || !root.optBoolean("ok", false)) {
-            _lastError.value = root?.optString("message")
-                ?: "the blinded data of the torrent could not be removed"
+            failures.record(
+                FailureTopic.TRANSFER_COMMAND,
+                root?.optString("message")
+                    ?: "the blinded data of the torrent could not be removed"
+            )
         } else {
             // The blinded data is gone, an old reason must not stay on the
             // screen.
-            _lastError.value = null
+            failures.forget(FailureTopic.TRANSFER_COMMAND)
         }
         refresh()
     }
@@ -399,7 +438,7 @@ class BlackBoxRepository(context: Context) {
      */
     suspend fun wipeStore(): Int = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: run {
-            _lastError.value = "the core is not running"
+            failures.record(FailureTopic.WIPE, "the core is not running")
             return@withContext -1
         }
         val raw = when (
@@ -409,21 +448,23 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.WIPE, answer.message)
                 return@withContext -1
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.WIPE, answer.message)
                 return@withContext -1
             }
         }
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root == null || !root.optBoolean("ok", false)) {
-            _lastError.value = root?.optString("message")
-                ?: "the blinded data could not be removed"
+            failures.record(
+                FailureTopic.WIPE,
+                root?.optString("message") ?: "the blinded data could not be removed"
+            )
             return@withContext -1
         }
-        _lastError.value = null
+        failures.forget(FailureTopic.WIPE)
         // The transfers are gone, the screen must not show them any more.
         _torrents.value = emptyList()
         root.optInt("forgotten", 0)
@@ -438,23 +479,28 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.SELF_TEST, answer.message)
                 return@withContext null
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.SELF_TEST, answer.message)
                 return@withContext null
             }
         }
         when (val parsed = Parsers.parseSelfTest(raw)) {
-            is NativeResult.Success -> parsed.value
+            is NativeResult.Success -> {
+                // The self test worked: an old reason must not stay on the
+                // screen.
+                failures.forget(FailureTopic.SELF_TEST)
+                parsed.value
+            }
             is NativeResult.Failure -> {
                 // The self test is the answer to the question whether the
                 // client defends itself: a failure that is only written
                 // into the log of the process is a failure the user never
                 // sees.
                 Log.w(TAG, "the self test failed: ${parsed.message}")
-                _lastError.value = parsed.message
+                failures.record(FailureTopic.SELF_TEST, parsed.message)
                 null
             }
         }
@@ -470,20 +516,26 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_LIST, answer.message)
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
+                failures.record(FailureTopic.TRANSFER_LIST, answer.message)
                 return@withContext
             }
         }
         when (val torrents = Parsers.parseTorrents(listed)) {
-            is NativeResult.Success -> _torrents.value = torrents.value
+            is NativeResult.Success -> {
+                _torrents.value = torrents.value
+                // The read worked: an old reason must not stay on the
+                // screen.
+                failures.forget(FailureTopic.TRANSFER_LIST)
+            }
             // The list that is on the screen is the one of the last read:
             // the reason of the failed read is shown, so that the user
             // does not read it as the list of the transfers now.
-            is NativeResult.Failure -> _lastError.value = torrents.message
+            is NativeResult.Failure ->
+                failures.record(FailureTopic.TRANSFER_LIST, torrents.message)
         }
         val answered = when (
             val answer = NativeBridge.call("diagnostics") {
@@ -492,13 +544,11 @@ class BlackBoxRepository(context: Context) {
         ) {
             is NativeBridge.Outcome.Ok -> answer.value
             is NativeBridge.Outcome.Missing -> {
-                _lastError.value = answer.message
-                _diagnosticsFailure.value = answer.message
+                failures.record(FailureTopic.DIAGNOSTICS, answer.message)
                 return@withContext
             }
             is NativeBridge.Outcome.Failed -> {
-                _lastError.value = answer.message
-                _diagnosticsFailure.value = answer.message
+                failures.record(FailureTopic.DIAGNOSTICS, answer.message)
                 return@withContext
             }
         }
@@ -507,15 +557,13 @@ class BlackBoxRepository(context: Context) {
                 _diagnostics.value = diagnostics.value
                 // The read worked: an old reason must not stay on the
                 // screen.
-                _diagnosticsFailure.value = null
+                failures.forget(FailureTopic.DIAGNOSTICS)
             }
             // The numbers of the privacy screen are the ones of the last
             // read: the reason of the failed read is shown, so that the
             // user does not read them as the state of the engine now.
-            is NativeResult.Failure -> {
-                _lastError.value = diagnostics.message
-                _diagnosticsFailure.value = diagnostics.message
-            }
+            is NativeResult.Failure ->
+                failures.record(FailureTopic.DIAGNOSTICS, diagnostics.message)
         }
     }
 
@@ -523,14 +571,15 @@ class BlackBoxRepository(context: Context) {
      * Show the reason of a failed native call.
      *
      * The native core answers every call with a JSON document that says
-     * whether it worked.  A call that failed has to reach the user.
+     * whether it worked.  A call that failed has to reach the user, and
+     * the reason belongs to the subject of the call.
      */
-    private fun reportFailure(raw: String, fallback: String) {
+    private fun reportFailure(raw: String, fallback: String, topic: FailureTopic) {
         val root = runCatching { JSONObject(raw) }.getOrNull()
         if (root == null || !root.optBoolean("ok", false)) {
-            _lastError.value = root?.optString("message") ?: fallback
+            failures.record(topic, root?.optString("message") ?: fallback)
         } else {
-            _lastError.value = null
+            failures.forget(topic)
         }
     }
 

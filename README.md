@@ -431,6 +431,17 @@ transfers say the same about a read that did not answer: they do not claim
 that the index found nothing and that the disk is empty, because nobody
 knows that after a failed read.
 
+Every reason belongs to the operation that produced it.  The client used
+to keep one reason for all of them: a failed read of the transfers then
+said on the screen of the search that the *search* did not answer, and a
+search that was refused said on the screen of the transfers that the list
+of the transfers could not be read.  The user read a reason that belonged
+to another operation and had no way of knowing that.  The reasons are
+kept per subject now — the search, the addition of a torrent, the list of
+the transfers, a command of a transfer, the diagnostics, the start of the
+engine, the erasure of the store and the self test — and every screen
+reads the reasons of its own subjects.
+
 ### The site and the browser QA console
 
 The site of the project has two pages: the **landing page** at the root of
@@ -669,6 +680,7 @@ The transport and the store have their own regressions, they are part of
 | `console.spec.js: the engine that is replaced is released` | the engine of the console lives in the memory of the module of the browser: an engine that is replaced but not released stays there for the whole life of the tab |
 | `console.spec.js: a restart removes the results of the engine that was replaced` | the magnet links of the last search name the provider of the engine that answered it: a restart leaves the console with another engine, and the results of the old one have to leave the screen |
 | `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
+| `ScreenFailuresTest` | the reasons of the failures belong to the operation that produced them: a failed read of the transfers does not say on the screen of the search that the search did not answer |
 | `ffi::tests::a_start_that_is_refused_names_its_reason` | a start that the core refuses answers with `-1` and nothing else, but the reason of the refusal is asked for with `bb_last_start_failure`: the user has to know what to change |
 | `ffi::tests::a_refusal_carries_its_own_reason` | the reason of a refusal travels with the refusal: a caller that starts engines from several threads gets the reason of its own refusal and not the reason of a refusal that happened in between |
 

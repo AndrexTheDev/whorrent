@@ -29,14 +29,29 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
     /** The status line of the engine. */
     val status = repository.status
 
-    /** The last error message. */
-    val lastError = repository.lastError
-
     /** The reason why the last start of the engine failed. */
     val startFailure = repository.startFailure
 
     /** The reason why the last read of the diagnostics failed. */
     val diagnosticsFailure = repository.diagnosticsFailure
+
+    /** The reason why the last search did not answer. */
+    val searchFailure = repository.searchFailure
+
+    /** The reason why the last torrent could not be added. */
+    val addFailure = repository.addFailure
+
+    /** The reason why the last read of the transfers did not answer. */
+    val transferListFailure = repository.transferListFailure
+
+    /** The reason why the last command of a transfer was refused. */
+    val transferCommandFailure = repository.transferCommandFailure
+
+    /** The reason why the last erasure of the store was refused. */
+    val wipeFailure = repository.wipeFailure
+
+    /** The reason why the last self test did not answer. */
+    val selfTestFailure = repository.selfTestFailure
 
     /** The report of the last self test. */
     private val _selfTest = MutableStateFlow<SelfTestReport?>(null)

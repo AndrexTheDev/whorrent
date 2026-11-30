@@ -37,7 +37,11 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     var query by remember { mutableStateOf("") }
     val hits by viewModel.hits.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
-    val error by viewModel.lastError.collectAsStateWithLifecycle()
+    // The reason of the last search.  It belongs to the search and to
+    // nothing else: a read of the transfers that failed says so on the
+    // screen of the transfers and not here.
+    val error by viewModel.searchFailure.collectAsStateWithLifecycle()
+    val addError by viewModel.addFailure.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -84,6 +88,16 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.error
                 )
             }
+            // A torrent that could not be added is a refusal of its own:
+            // it is named here, on the screen of the button that started
+            // it.
+            if (addError != null) {
+                Text(
+                    text = addError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
 
         if (hits.isEmpty()) {
@@ -100,7 +114,16 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
         } else {
             SectionCard(
                 title = "Results",
-                subtitle = "${hits.size} hit(s) - the index operator only saw random vectors."
+                // The results that are on the screen are the ones of the
+                // last search that answered.  A search that failed does
+                // not answer, and the screen must not present the old
+                // results as the answer of the index now.
+                subtitle = if (error != null) {
+                    "${hits.size} hit(s) of the last search that answered - " +
+                        "the search that failed did not answer, the reason is above."
+                } else {
+                    "${hits.size} hit(s) - the index operator only saw random vectors."
+                }
             ) {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(hits) { hit ->
