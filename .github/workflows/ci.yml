@@ -80,6 +80,17 @@ jobs:
             -I core/crates/blackbox-core/include \
             -c /tmp/abi_probe.c -o /tmp/abi_probe.o
 
+      - name: Check the claims of the texts
+        run: |
+          set -o pipefail
+          # The product speaks one network: the private overlay of
+          # BlackBox.  The public network of BitTorrent gives the
+          # address of the client to a tracker and to every peer of a
+          # swarm, so it is not part of the client.  The sources and the
+          # texts are read here, so that a path to the public network
+          # and a text that overstates the privacy fail the build.
+          python3 scripts/check-anonymity-claims.py
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

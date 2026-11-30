@@ -256,7 +256,7 @@ fn demo(args: &[String]) -> Result<(), String> {
 ///
 /// The measurement runs inside the simulator of the engine: no socket is
 /// opened, so the numbers describe the protocol and not the machine.  The
-/// privacy level is `standard`, so the numbers describe the protocol and
+/// privacy level is `fast`, so the numbers describe the protocol and
 /// not the traffic analysis defence: the frames are not padded and the
 /// sender does not wait.
 ///
@@ -272,7 +272,7 @@ fn bench(args: &[String]) -> Result<(), String> {
     remove_previous_run(&data_dir)?;
     let config = EngineConfig {
         data_dir: data_dir.to_string_lossy().to_string(),
-        privacy: PrivacyLevel::Standard,
+        privacy: PrivacyLevel::Fast,
         background_threads: true,
         ..EngineConfig::randomised().map_err(|error| error.to_string())?
     };

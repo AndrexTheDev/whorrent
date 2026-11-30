@@ -111,5 +111,17 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        // The screen that talks about the privacy says what the client
+        // does not do: the public network of BitTorrent is never
+        // contacted, because a tracker and the peers of a public swarm
+        // would see the address of the client.
+        Text(
+            text = "The client speaks one network: the private overlay of BlackBox.  The public " +
+                "network of BitTorrent is never contacted, so no tracker and no peer of a " +
+                "public swarm ever sees your address.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp)
+        )
     }
 }

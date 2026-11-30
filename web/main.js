@@ -584,11 +584,16 @@ async function boot() {
         state.config = config;
         state.engine = state.startEngine(config);
         $('core-version').textContent = `core ${BlackBoxEngine.version()}`;
+        // The console drives the private overlay, and it says so: the
+        // public network of BitTorrent is never contacted, because a
+        // tracker and the peers of a public swarm would see the address
+        // of the client.
         $('settings-about').textContent =
-            'BlackBox - anonymous torrents does not implement the BitTorrent wire protocol. Content is ' +
-            'exchanged over private routed channels; the metadata index is queried with information ' +
-            'theoretically blind queries. Absolute anonymity, low overhead and low latency cannot be ' +
-            'guaranteed at the same time.';
+            'This console drives the private overlay of BlackBox - anonymous torrents: content is ' +
+            'exchanged over private routed channels and the metadata index is queried with ' +
+            'information theoretically blind queries. The public network of BitTorrent is never ' +
+            'contacted, so no tracker and no peer of a public swarm sees your address. Absolute ' +
+            'anonymity, low overhead and low latency cannot be guaranteed at the same time.';
         connectTabs();
         connectActions();
         // The rendering of a transfer is exposed for the test suite: the

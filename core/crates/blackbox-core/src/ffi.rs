@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::{Engine, EngineConfig};
-use crate::engine_standard::{StandardConfig, StandardSessionInfo};
 use crate::error::{Error, Result};
 
 static ENGINES: OnceLock<Mutex<HashMap<i64, Arc<Engine>>>> = OnceLock::new();
@@ -210,13 +209,15 @@ pub unsafe extern "C" fn bb_engine_start_reasoned(
         map.insert(handle, engine);
         Ok(handle)
     });
+    // The match is the last expression of the function: the arms return
+    // the buffer, and the return of the caller is the buffer itself.
     match outcome {
         Ok(handle) => {
             let payload = serde_json::json!({ "ok": true, "handle": handle });
             if !out_handle.is_null() {
                 *out_handle = handle;
             }
-            return return_json(&payload, out_len);
+            return_json(&payload, out_len)
         }
         Err(error) => {
             // The reason is kept for the callers that ask for it later,
@@ -230,7 +231,7 @@ pub unsafe extern "C" fn bb_engine_start_reasoned(
             if !out_handle.is_null() {
                 *out_handle = -1;
             }
-            return return_json(&payload, out_len);
+            return_json(&payload, out_len)
         }
     }
 }
@@ -475,258 +476,6 @@ pub unsafe extern "C" fn bb_wipe(handle: i64, out_len: *mut usize) -> *mut u8 {
         }
         Err(error) => return_error(&error, out_len),
     }
-}
-
-/// Start the standard mode of the engine.
-///
-/// The standard mode speaks the **public** protocol of BitTorrent: the
-/// trackers and the peers of a swarm see the address of the client and
-/// the content of the swarm is public to everybody who knows its
-/// identifier.  The caller has to show this to the user; the warning of
-/// the core is asked for with [`bb_standard_warning`].
-///
-/// The document carries the number of the port that the client listens
-/// on and the identifier of the client.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_start(
-    handle: i64,
-    config: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(config, len);
-    let parsed: StandardConfig = match serde_json::from_slice(raw) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            let error = Error::InvalidArgument(
-                "the configuration of the standard mode is not valid".into(),
-            );
-            return return_error(&error, out_len);
-        }
-    };
-    let outcome = crate::guard::guard(|| -> Result<StandardSessionInfo> {
-        let engine = engine_of(handle)?;
-        engine.standard_start(parsed)
-    });
-    match outcome {
-        Ok(info) => {
-            let payload = serde_json::json!({ "ok": true, "standard": info });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// Stop the standard mode of the engine.
-#[no_mangle]
-pub extern "C" fn bb_standard_stop(handle: i64) -> i32 {
-    let outcome = crate::guard::guard(|| -> Result<bool> {
-        let engine = engine_of(handle)?;
-        Ok(engine.standard_stop())
-    });
-    match outcome {
-        Ok(stopped) => i32::from(stopped),
-        Err(_) => -1,
-    }
-}
-
-/// Add a torrent of the standard mode by magnet link.
-///
-/// The document carries the identifier of the content.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_add(
-    handle: i64,
-    magnet: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(magnet, len);
-    let magnet = String::from_utf8_lossy(raw).to_string();
-    let outcome = crate::guard::guard(|| -> Result<String> {
-        let engine = engine_of(handle)?;
-        engine.standard_add_magnet(&magnet)
-    });
-    match outcome {
-        Ok(info_hash) => {
-            let payload = serde_json::json!({ "ok": true, "info_hash": info_hash });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// Add a torrent of the standard mode by its document.
-///
-/// The document carries the identifier of the content.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_add_file(
-    handle: i64,
-    document: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(document, len);
-    let document = raw.to_vec();
-    let outcome = crate::guard::guard(|| -> Result<String> {
-        let engine = engine_of(handle)?;
-        engine.standard_add_metainfo(&document)
-    });
-    match outcome {
-        Ok(info_hash) => {
-            let payload = serde_json::json!({ "ok": true, "info_hash": info_hash });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// List the torrents of the standard mode.
-///
-/// The document carries the list of the torrents and their progress.
-///
-/// # Safety
-///
-/// The pointer `out_len` has to point to a writable `usize` that stays
-/// valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_list(handle: i64, out_len: *mut usize) -> *mut u8 {
-    let outcome = crate::guard::guard(
-        || -> Result<Vec<crate::engine_standard::StandardTorrentStatus>> {
-            let engine = engine_of(handle)?;
-            Ok(engine.standard_list())
-        },
-    );
-    match outcome {
-        Ok(torrents) => {
-            let payload = serde_json::json!({ "ok": true, "torrents": torrents });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// Pause a torrent of the standard mode.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_pause(
-    handle: i64,
-    info_hash: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(info_hash, len);
-    let info_hash = String::from_utf8_lossy(raw).to_string();
-    let outcome = crate::guard::guard(|| -> Result<()> {
-        let engine = engine_of(handle)?;
-        engine.standard_pause(&info_hash)
-    });
-    match outcome {
-        Ok(()) => {
-            let payload = serde_json::json!({ "ok": true });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// Resume a torrent of the standard mode.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_resume(
-    handle: i64,
-    info_hash: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(info_hash, len);
-    let info_hash = String::from_utf8_lossy(raw).to_string();
-    let outcome = crate::guard::guard(|| -> Result<()> {
-        let engine = engine_of(handle)?;
-        engine.standard_resume(&info_hash)
-    });
-    match outcome {
-        Ok(()) => {
-            let payload = serde_json::json!({ "ok": true });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// Remove a torrent of the standard mode.
-///
-/// # Safety
-///
-/// The pointer has to point to `len` readable bytes that stay valid for
-/// the duration of the call, and the pointer `out_len` has to point to a
-/// writable `usize` that stays valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_remove(
-    handle: i64,
-    info_hash: *const u8,
-    len: usize,
-    out_len: *mut usize,
-) -> *mut u8 {
-    let raw = slice_from(info_hash, len);
-    let info_hash = String::from_utf8_lossy(raw).to_string();
-    let outcome = crate::guard::guard(|| -> Result<()> {
-        let engine = engine_of(handle)?;
-        engine.standard_remove(&info_hash)
-    });
-    match outcome {
-        Ok(()) => {
-            let payload = serde_json::json!({ "ok": true });
-            return_json(&payload, out_len)
-        }
-        Err(error) => return_error(&error, out_len),
-    }
-}
-
-/// The warning of the standard mode.
-///
-/// The document carries the words that the interface has to show next to
-/// the standard mode: the standard protocol of BitTorrent is not
-/// anonymous and the client has to say so.
-///
-/// # Safety
-///
-/// The pointer `out_len` has to point to a writable `usize` that stays
-/// valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bb_standard_warning(out_len: *mut usize) -> *mut u8 {
-    let payload = serde_json::json!({
-        "ok": true,
-        "warning": crate::engine_standard::STANDARD_MODE_WARNING,
-    });
-    return_json(&payload, out_len)
 }
 
 /// Run the adversarial self test and return the report as JSON.

@@ -32,7 +32,11 @@ use crate::transport::{CompiledRoute, LatencyPolicy, NodeId, NodeInfo, PaddingPo
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyLevel {
     /// Fast: no padding, no jitter, one hop.
-    Standard,
+    ///
+    /// This is the weakest level of the privacy of the overlay.  The
+    /// name says what it costs: the client is fast and the first hop of
+    /// the route sees more than it does with the other levels.
+    Fast,
     /// Balanced: padding, jitter and three hops.
     Balanced,
     /// Paranoid: padding, jitter and five hops.
@@ -43,7 +47,7 @@ impl PrivacyLevel {
     /// Parse a level from its textual representation.
     pub fn parse(text: &str) -> PrivacyLevel {
         match text.trim().to_lowercase().as_str() {
-            "standard" => PrivacyLevel::Standard,
+            "fast" => PrivacyLevel::Fast,
             "paranoid" => PrivacyLevel::Paranoid,
             _ => PrivacyLevel::Balanced,
         }
@@ -52,7 +56,7 @@ impl PrivacyLevel {
     /// Textual representation.
     pub fn as_str(&self) -> &'static str {
         match self {
-            PrivacyLevel::Standard => "standard",
+            PrivacyLevel::Fast => "fast",
             PrivacyLevel::Balanced => "balanced",
             PrivacyLevel::Paranoid => "paranoid",
         }
@@ -61,7 +65,7 @@ impl PrivacyLevel {
     /// Number of safety hops.
     pub fn safety_hops(&self) -> usize {
         match self {
-            PrivacyLevel::Standard => 1,
+            PrivacyLevel::Fast => 1,
             PrivacyLevel::Balanced => 2,
             PrivacyLevel::Paranoid => 3,
         }
@@ -70,7 +74,7 @@ impl PrivacyLevel {
     /// Number of private hops.
     pub fn private_hops(&self) -> usize {
         match self {
-            PrivacyLevel::Standard => 1,
+            PrivacyLevel::Fast => 1,
             PrivacyLevel::Balanced => 1,
             PrivacyLevel::Paranoid => 2,
         }
@@ -78,12 +82,12 @@ impl PrivacyLevel {
 
     /// Whether frames are padded.
     pub fn padding(&self) -> bool {
-        !matches!(self, PrivacyLevel::Standard)
+        !matches!(self, PrivacyLevel::Fast)
     }
 
     /// Whether mid latency shaping is active.
     pub fn mid_latency(&self) -> bool {
-        !matches!(self, PrivacyLevel::Standard)
+        !matches!(self, PrivacyLevel::Fast)
     }
 }
 
@@ -172,11 +176,10 @@ pub const MAX_TRANSFER_FAILURES: u32 = 3;
 pub const MAX_SEARCH_CACHE: usize = 256;
 /// The time that the worker of the engine waits between two rounds.
 ///
-/// The worker moves the transfers and the session of the standard
-/// protocol.  The session of the standard protocol has no clock of its
-/// own: it counts the rounds of the worker, and it needs to know how
-/// long a round lasts to turn the number of the seconds that a tracker
-/// asks for into a number of rounds.
+/// The worker moves the transfers of the private overlay.  It has no
+/// clock of its own: it counts its rounds, and it needs to know how
+/// long a round lasts to turn the number of the seconds that a peer
+/// asked for into a number of rounds.
 pub const WORKER_PERIOD: Duration = Duration::from_millis(25);
 
 impl EngineConfig {
@@ -508,20 +511,12 @@ pub struct Engine {
     audit: Mutex<Option<AuditCache>>,
     /// The number of the forensic audits that were executed.
     audit_runs: AtomicU64,
-    /// The session of the **standard** protocol of BitTorrent.
-    ///
-    /// The session is empty until the user asks for the standard mode.
-    /// It is a separate network from the private overlay and it never
-    /// touches the blinded store.
-    standard: crate::engine_standard::StandardSession,
     /// The number of the rounds of the worker of the transfers.
     ///
     /// The counter says that the worker of the engine is alive: a
-    /// worker that is held back by a tracker of the public network does
-    /// not move this counter, and the worker of the transfers does.
+    /// worker that is held back by a peer that does not answer does not
+    /// move this counter, and the worker of the transfers does.
     transfer_rounds: AtomicU64,
-    /// The number of the rounds of the worker of the standard mode.
-    standard_rounds: AtomicU64,
 }
 
 /// The forensic audit of the store and the state it describes.
@@ -731,9 +726,6 @@ impl Engine {
         });
 
         let background_threads = config.background_threads;
-        // The directory of the standard mode is read before the
-        // configuration is moved into the engine.
-        let standard_dir = std::path::Path::new(&config.data_dir).join("standard");
         let engine = Arc::new(Engine {
             config,
             node: client.clone(),
@@ -746,9 +738,7 @@ impl Engine {
             stop,
             audit: Mutex::new(None),
             audit_runs: AtomicU64::new(0),
-            standard: crate::engine_standard::StandardSession::new(standard_dir),
             transfer_rounds: AtomicU64::new(0),
-            standard_rounds: AtomicU64::new(0),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the
@@ -787,29 +777,6 @@ impl Engine {
                     crate::net::sleep(WORKER_PERIOD);
                 }
             });
-            // The session of the standard protocol has a worker of its
-            // own.  The session asks the trackers over the network, and
-            // a tracker that does not answer holds the session back for
-            // the length of its timeout: the transfers of the private
-            // overlay must not wait for a tracker of the public
-            // network.
-            let standard = engine.clone();
-            std::thread::spawn(move || {
-                while !standard.stop.load(Ordering::Relaxed) {
-                    // The worker survives a panic: the session carries on
-                    // and the reason is shown to the user.
-                    standard.standard_rounds.fetch_add(1, Ordering::Relaxed);
-                    let survived = worker_step(|| {
-                        standard.standard.tick();
-                    });
-                    if !survived {
-                        standard.note_failure(
-                            "the worker of the standard mode stopped unexpectedly, resume the transfer",
-                        );
-                    }
-                    crate::net::sleep(WORKER_PERIOD);
-                }
-            });
         }
         Ok(engine)
     }
@@ -829,27 +796,17 @@ impl Engine {
         for node in &self.overlay_nodes {
             progressed |= node.poll_once();
         }
-        progressed |= self.pump();
+        self.pump();
         progressed
     }
 
-    /// Move the transfers and the session of the standard protocol.
+    /// Move the transfers of the private overlay.
     ///
-    /// The step is what makes the connections move: the trackers are
-    /// asked, the peers are connected and the blocks are asked for.
-    /// The worker of the engine calls it, and the browser calls it
-    /// from its own loop.
-    fn pump(&self) -> bool {
+    /// The step is what makes the connections move: the peers are
+    /// connected and the blocks are asked for.  The worker of the engine
+    /// calls it, and the browser calls it from its own loop.
+    fn pump(&self) {
         self.pump_transfers();
-        // The session of the standard protocol moves in a worker of its
-        // own when the engine has threads: a tracker that is slow must
-        // not hold the transfers of the private overlay back.  The
-        // browser has no threads, and the caller drives the session
-        // itself.
-        if self.config.background_threads {
-            return false;
-        }
-        self.standard.tick()
     }
 
     /// Search the index for a keyword.
@@ -1037,72 +994,6 @@ impl Engine {
             .iter()
             .map(|item| item.status.clone())
             .collect()
-    }
-
-    /// Start the standard mode of the engine.
-    ///
-    /// The standard mode speaks the **public** protocol of BitTorrent.
-    /// The tracker of a swarm and the peers of the swarm see the
-    /// address of the client, and the content of the swarm is public to
-    /// everybody who knows its identifier.  The private overlay of the
-    /// engine is a different network and keeps the promises of the
-    /// privacy level that the user chose; the two are never mixed.
-    ///
-    /// The caller has to show the warning of the standard mode to the
-    /// user.  The warning is a constant of the core, so that every
-    /// interface says the same thing.
-    pub fn standard_start(
-        &self,
-        config: crate::engine_standard::StandardConfig,
-    ) -> Result<crate::engine_standard::StandardSessionInfo> {
-        let port = self.standard.start(config.port, config.seed, config.dht)?;
-        Ok(crate::engine_standard::StandardSessionInfo {
-            running: true,
-            peer_id: hex::encode(
-                self.standard
-                    .peer_id()
-                    .unwrap_or([0u8; 20]),
-            ),
-            port,
-            warning: crate::engine_standard::STANDARD_MODE_WARNING.to_string(),
-        })
-    }
-
-    /// Stop the standard mode of the engine.
-    pub fn standard_stop(&self) -> bool {
-        let was_running = self.standard.is_started();
-        self.standard.stop();
-        was_running
-    }
-
-    /// Add a torrent of the standard mode by magnet link.
-    pub fn standard_add_magnet(&self, magnet: &str) -> Result<String> {
-        self.standard.add_magnet(magnet)
-    }
-
-    /// Add a torrent of the standard mode by its document.
-    pub fn standard_add_metainfo(&self, document: &[u8]) -> Result<String> {
-        self.standard.add_metainfo(document)
-    }
-
-    /// The torrents of the standard mode.
-    pub fn standard_list(&self) -> Vec<crate::engine_standard::StandardTorrentStatus> {
-        self.standard.list()
-    }
-
-    /// Pause a torrent of the standard mode.
-    pub fn standard_pause(&self, info_hash: &str) -> Result<()> {
-        self.standard.pause(info_hash)
-    }
-
-    /// Resume a torrent of the standard mode.
-    pub fn standard_resume(&self, info_hash: &str) -> Result<()> {
-        self.standard.resume(info_hash)
-    }
-
-    /// Remove a torrent of the standard mode.
-    pub fn standard_remove(&self, info_hash: &str) -> Result<()> {
-        self.standard.remove(info_hash)
     }
 
     /// Remove every blinded file of this engine and forget the transfers.
@@ -3126,7 +3017,7 @@ mod tests {
         let mut config = temp_config("overhead");
         // The measurement describes the protocol and not the traffic
         // analysis defence, so the frames are not padded.
-        config.privacy = PrivacyLevel::Standard;
+        config.privacy = PrivacyLevel::Fast;
         let engine = Engine::new(config).unwrap();
         let hits = engine.search("blackbox").unwrap();
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
@@ -3245,129 +3136,6 @@ mod tests {
             error.to_string().contains("entropy"),
             "unexpected error: {error}"
         );
-    }
-
-    #[test]
-    fn the_standard_mode_moves_with_the_worker_of_the_engine() {
-        use crate::bt::client::{Session, SessionConfig};
-        use crate::bt::testkit::{
-            document_with, sample_content, seed_with_content, Tracker, SAMPLE_PIECE_LENGTH,
-        };
-
-        // The tracker asks the clients to come back after a second: the
-        // test does not wait for half an hour.
-        let tracker = Tracker::start_with_interval(1);
-        let (first, second) = sample_content();
-        let document = document_with(
-            &tracker.announce(),
-            &[first.clone(), second.clone()],
-            SAMPLE_PIECE_LENGTH,
-        );
-        // The peer that has the content: it is a plain session of the
-        // protocol and not the engine.
-        let seed_directory = std::env::temp_dir().join("blackbox-engine-standard-seed");
-        seed_with_content(&seed_directory, &document, &first, &second);
-        let seed_config = SessionConfig {
-            data_dir: seed_directory.clone(),
-            seed: true,
-            dht: false,
-            announce_interval: 2,
-            connect_interval: 1,
-            ..SessionConfig::default()
-        };
-        let mut seed = Session::new(seed_config);
-        seed.add_metainfo(&document).unwrap();
-
-        // The engine with its worker: the worker moves the session of
-        // the standard protocol.
-        let mut config = temp_config("standard");
-        config.background_threads = true;
-        let engine = Engine::new(config).unwrap();
-        engine
-            .standard_start(crate::engine_standard::StandardConfig {
-                port: 0,
-                seed: false,
-                dht: false,
-            })
-            .unwrap();
-        engine.standard_add_metainfo(&document).unwrap();
-
-        // The content changes hands while the worker moves the session.
-        let total = (first.len() + second.len()) as u64;
-        let mut downloaded = 0;
-        for _ in 0..4000 {
-            seed.tick();
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            downloaded = engine
-                .standard_list()
-                .first()
-                .map(|item| item.downloaded)
-                .unwrap_or(0);
-            if downloaded >= total {
-                break;
-            }
-        }
-        assert_eq!(
-            downloaded, total,
-            "the standard mode of the engine did not move: {:?}",
-            engine.standard_list()
-        );
-        let _ = std::fs::remove_dir_all(&seed_directory);
-    }
-
-    #[test]
-    fn a_tracker_that_does_not_answer_does_not_hold_the_transfers_back() {
-        // The standard mode speaks a public protocol and it asks the
-        // trackers over the network.  A tracker that does not answer
-        // holds the session of the standard mode back for the length of
-        // its timeout, and the transfers of the private overlay must not
-        // wait for a tracker of the public network.
-        use crate::bt::testkit::{document_with, sample_content, Tracker, SAMPLE_PIECE_LENGTH};
-
-        let tracker = Tracker::hanging();
-        let (first, second) = sample_content();
-        let document = document_with(
-            &tracker.announce(),
-            &[first, second],
-            SAMPLE_PIECE_LENGTH,
-        );
-
-        let mut config = temp_config("standard-slow");
-        config.background_threads = true;
-        let engine = Engine::new(config).unwrap();
-        engine
-            .standard_start(crate::engine_standard::StandardConfig {
-                port: 0,
-                seed: false,
-                dht: false,
-            })
-            .unwrap();
-        engine.standard_add_metainfo(&document).unwrap();
-
-        // The tracker of the test does not answer: the worker of the
-        // standard mode waits for it.
-        assert!(
-            tracker.wait_for_a_request(std::time::Duration::from_secs(30)),
-            "the client did not ask the tracker"
-        );
-
-        // The worker of the transfers carries on while the worker of the
-        // standard mode waits for the tracker.
-        let transfers = engine.transfer_rounds.load(Ordering::Relaxed);
-        let standard = engine.standard_rounds.load(Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(
-            engine.transfer_rounds.load(Ordering::Relaxed) > transfers,
-            "the worker of the transfers was held back by the tracker"
-        );
-        assert_eq!(
-            engine.standard_rounds.load(Ordering::Relaxed),
-            standard,
-            "the worker of the standard mode was not held back by the tracker"
-        );
-
-        tracker.release();
-        engine.shutdown();
     }
 
     #[test]

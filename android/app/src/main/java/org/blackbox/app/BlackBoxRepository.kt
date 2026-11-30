@@ -21,17 +21,22 @@ import org.blackbox.core.NativeBridge
 import org.blackbox.core.NativeResult
 import org.blackbox.core.Parsers
 import org.blackbox.core.SearchHit
-import org.blackbox.core.StandardSessionInfo
-import org.blackbox.core.StandardTorrentStatus
 import org.blackbox.core.ScreenFailures
 import org.blackbox.core.FailureTopic
 import org.blackbox.core.SelfTestReport
 import org.blackbox.core.TorrentStatus
 import org.blackbox.core.BlackBoxNative
 
-/** Privacy level of the client. */
+/**
+ * Privacy level of the client.
+ *
+ * The levels are named after what they cost: the level `fast` is the
+ * weakest one, and the label says so.  A level that was called
+ * `standard` would be a name that the public mode of BitTorrent used,
+ * and the public mode is not part of this client.
+ */
 enum class PrivacyLevel(val id: String, val label: String, val description: String) {
-    STANDARD("standard", "Standard", "One hop, no padding, no jitter - fastest, weakest"),
+    FAST("fast", "Fast", "One hop, no padding, no jitter - fastest, weakest"),
     BALANCED("balanced", "Balanced", "Three hops, padded frames, shaped latency"),
     PARANOID("paranoid", "Paranoid", "Five hops, padded frames, shaped latency - strongest");
 
@@ -94,27 +99,6 @@ class BlackBoxRepository(context: Context) {
     private val _status = MutableStateFlow("idle")
     val status: StateFlow<String> = _status.asStateFlow()
 
-    /**
-     * The torrents of the standard mode of BitTorrent.
-     *
-     * The standard mode is a **public** network: the tracker and the
-     * peers of a swarm see the address of the client.  Its state is
-     * therefore kept apart from the state of the private transfers.
-     */
-    private val _standardTorrents = MutableStateFlow<List<StandardTorrentStatus>>(emptyList())
-    val standardTorrents: StateFlow<List<StandardTorrentStatus>> = _standardTorrents.asStateFlow()
-
-    /**
-     * The session of the standard mode.
-     *
-     * The session is `null` while the standard mode is not started.  The
-     * warning of the mode travels with it: the interface shows it next
-     * to the transfers of the standard mode.
-     */
-    private val _standardSession = MutableStateFlow<StandardSessionInfo?>(null)
-    val standardSession: StateFlow<StandardSessionInfo?> = _standardSession.asStateFlow()
-
-
 
     /**
      * The reasons of the failures, one per subject.
@@ -162,9 +146,6 @@ class BlackBoxRepository(context: Context) {
 
     /** The reason why the last self test did not answer. */
     val selfTestFailure: StateFlow<String?> = failures.of(FailureTopic.SELF_TEST)
-
-    /** The reason why the last command of the standard mode was refused. */
-    val standardFailure: StateFlow<String?> = failures.of(FailureTopic.STANDARD)
 
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
@@ -533,267 +514,6 @@ class BlackBoxRepository(context: Context) {
         }
     }
 
-    /**
-     * Start the standard mode of BitTorrent.
-     *
-     * The standard mode speaks the **public** protocol: the tracker and
-     * the peers of the swarm see the address of the client and the
-     * content of the swarm is public to everybody who knows its
-     * identifier.  The interface shows the warning of the core next to
-     * the transfers of the mode, and the warning is part of the answer.
-     *
-     * @param port the port on which the client listens, `0` lets the
-     *   system choose one.
-     * @param seed whether the client shares the pieces that it has.
-     * @return the state of the session, or `null` when the mode did not
-     *   start.
-     */
-    suspend fun startStandard(port: Int = 0, seed: Boolean = true): StandardSessionInfo? =
-        withContext(Dispatchers.IO) {
-            val handle = session.running()?.handle ?: run {
-                failures.record(FailureTopic.STANDARD, "the core is not running")
-                return@withContext null
-            }
-            val config = JSONObject().apply {
-                put("port", port)
-                put("seed", seed)
-            }
-            val raw = when (
-                val answer = NativeBridge.call("standard start") {
-                    BlackBoxNative.nativeStandardStart(handle, config.toString())
-                }
-            ) {
-                is NativeBridge.Outcome.Ok -> answer.value
-                is NativeBridge.Outcome.Missing -> {
-                    failures.record(FailureTopic.STANDARD, answer.message)
-                    return@withContext null
-                }
-                is NativeBridge.Outcome.Failed -> {
-                    failures.record(FailureTopic.STANDARD, answer.message)
-                    return@withContext null
-                }
-            }
-            when (val parsed = Parsers.parseStandardSession(raw)) {
-                is NativeResult.Success -> {
-                    failures.forget(FailureTopic.STANDARD)
-                    _standardSession.value = parsed.value
-                    refreshStandard()
-                    parsed.value
-                }
-                is NativeResult.Failure -> {
-                    failures.record(FailureTopic.STANDARD, parsed.message)
-                    _standardSession.value = null
-                    null
-                }
-            }
-        }
-
-    /** Stop the standard mode of BitTorrent. */
-    suspend fun stopStandard() = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext
-        when (
-            val answer = NativeBridge.call("standard stop") {
-                BlackBoxNative.nativeStandardStop(handle)
-            }
-        ) {
-            is NativeBridge.Outcome.Ok -> {
-                failures.forget(FailureTopic.STANDARD)
-                _standardSession.value = null
-                _standardTorrents.value = emptyList()
-            }
-            is NativeBridge.Outcome.Missing ->
-                failures.record(FailureTopic.STANDARD, answer.message)
-            is NativeBridge.Outcome.Failed ->
-                failures.record(FailureTopic.STANDARD, answer.message)
-        }
-    }
-
-    /**
-     * Add a torrent of the standard mode by magnet link.
-     *
-     * The plan of the content is not known yet: the client asks a peer
-     * of the swarm for it.
-     */
-    suspend fun addStandardMagnet(magnet: String): Boolean = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: run {
-            failures.record(FailureTopic.STANDARD, "the core is not running")
-            return@withContext false
-        }
-        val raw = when (
-            val answer = NativeBridge.call("standard add") {
-                BlackBoxNative.nativeStandardAdd(handle, magnet)
-            }
-        ) {
-            is NativeBridge.Outcome.Ok -> answer.value
-            is NativeBridge.Outcome.Missing -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext false
-            }
-            is NativeBridge.Outcome.Failed -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext false
-            }
-        }
-        val root = runCatching { JSONObject(raw) }.getOrNull()
-        if (root != null && root.optBoolean("ok", false)) {
-            failures.forget(FailureTopic.STANDARD)
-            refreshStandard()
-            true
-        } else {
-            failures.record(
-                FailureTopic.STANDARD,
-                root?.optString("message") ?: "the torrent could not be added"
-            )
-            false
-        }
-    }
-
-    /**
-     * Add a torrent of the standard mode by its document.
-     *
-     * The document is the bytes of a `.torrent` file: the plan of the
-     * content is known already and the client looks for the peers right
-     * away.
-     */
-    suspend fun addStandardFile(document: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: run {
-            failures.record(FailureTopic.STANDARD, "the core is not running")
-            return@withContext false
-        }
-        val raw = when (
-            val answer = NativeBridge.call("standard add file") {
-                BlackBoxNative.nativeStandardAddFile(handle, document)
-            }
-        ) {
-            is NativeBridge.Outcome.Ok -> answer.value
-            is NativeBridge.Outcome.Missing -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext false
-            }
-            is NativeBridge.Outcome.Failed -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext false
-            }
-        }
-        val root = runCatching { JSONObject(raw) }.getOrNull()
-        if (root != null && root.optBoolean("ok", false)) {
-            failures.forget(FailureTopic.STANDARD)
-            refreshStandard()
-            true
-        } else {
-            failures.record(
-                FailureTopic.STANDARD,
-                root?.optString("message") ?: "the torrent could not be added"
-            )
-            false
-        }
-    }
-
-    /** Pause a torrent of the standard mode. */
-    suspend fun pauseStandard(infoHash: String) = withContext(Dispatchers.IO) {
-        standardCommand("standard pause") { handle ->
-            BlackBoxNative.nativeStandardPause(handle, infoHash)
-        }
-    }
-
-    /** Resume a torrent of the standard mode. */
-    suspend fun resumeStandard(infoHash: String) = withContext(Dispatchers.IO) {
-        standardCommand("standard resume") { handle ->
-            BlackBoxNative.nativeStandardResume(handle, infoHash)
-        }
-    }
-
-    /** Remove a torrent of the standard mode. */
-    suspend fun removeStandard(infoHash: String) = withContext(Dispatchers.IO) {
-        standardCommand("standard remove") { handle ->
-            BlackBoxNative.nativeStandardRemove(handle, infoHash)
-        }
-    }
-
-    /**
-     * Run a command of the standard mode and report its reason.
-     *
-     * The reason of the command belongs to the standard mode: a refused
-     * command of the public network must not say on the screen of the
-     * private transfers that the private transfers failed.
-     */
-    private suspend fun standardCommand(
-        what: String,
-        call: (Long) -> String
-    ) = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: run {
-            failures.record(FailureTopic.STANDARD, "the core is not running")
-            return@withContext
-        }
-        val raw = when (val answer = NativeBridge.call(what) { call(handle) }) {
-            is NativeBridge.Outcome.Ok -> answer.value
-            is NativeBridge.Outcome.Missing -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext
-            }
-            is NativeBridge.Outcome.Failed -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext
-            }
-        }
-        val root = runCatching { JSONObject(raw) }.getOrNull()
-        if (root == null || !root.optBoolean("ok", false)) {
-            failures.record(
-                FailureTopic.STANDARD,
-                root?.optString("message") ?: "the command was refused"
-            )
-        } else {
-            failures.forget(FailureTopic.STANDARD)
-        }
-        refreshStandard()
-    }
-
-    /** Read the torrents of the standard mode. */
-    suspend fun refreshStandard() = withContext(Dispatchers.IO) {
-        val handle = session.running()?.handle ?: return@withContext
-        val raw = when (
-            val answer = NativeBridge.call("standard list") {
-                BlackBoxNative.nativeStandardList(handle)
-            }
-        ) {
-            is NativeBridge.Outcome.Ok -> answer.value
-            is NativeBridge.Outcome.Missing -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext
-            }
-            is NativeBridge.Outcome.Failed -> {
-                failures.record(FailureTopic.STANDARD, answer.message)
-                return@withContext
-            }
-        }
-        when (val parsed = Parsers.parseStandardTorrents(raw)) {
-            is NativeResult.Success -> {
-                _standardTorrents.value = parsed.value
-            }
-            is NativeResult.Failure -> {
-                failures.record(FailureTopic.STANDARD, parsed.message)
-            }
-        }
-    }
-
-    /**
-     * The warning of the standard mode.
-     *
-     * The words come from the core, so that every version of the client
-     * says the same thing about what the public network gives away.
-     */
-    fun standardWarning(): String = when (
-        val answer = NativeBridge.call("standard warning") {
-            BlackBoxNative.nativeStandardWarning()
-        }
-    ) {
-        is NativeBridge.Outcome.Ok -> when (val parsed = Parsers.parseStandardWarning(answer.value)) {
-            is NativeResult.Success -> parsed.value
-            is NativeResult.Failure -> FALLBACK_STANDARD_WARNING
-        }
-        else -> FALLBACK_STANDARD_WARNING
-    }
-
     /** Refresh the torrents and the diagnostics. */
     suspend fun refresh() = withContext(Dispatchers.IO) {
         val handle = session.running()?.handle ?: return@withContext
@@ -899,18 +619,5 @@ class BlackBoxRepository(context: Context) {
 
     private companion object {
         const val TAG = "BlackBoxRepository"
-
-        /**
-         * The warning of the standard mode, when the core cannot be
-         * asked for it.
-         *
-         * The words are the ones of the core: the client shows the same
-         * warning even when the native library is missing, because the
-         * warning is a property of the mode and not of the build.
-         */
-        const val FALLBACK_STANDARD_WARNING =
-            "Standard BitTorrent is not anonymous: the tracker and the peers of the " +
-                "swarm see your address, and the content is public to everybody who " +
-                "knows its identifier. The private mode of BlackBox is a different network."
     }
 }

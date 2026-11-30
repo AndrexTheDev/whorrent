@@ -574,8 +574,22 @@ mod tests {
 
     #[test]
     fn legacy_btih_magnets_are_accepted() {
-        let parsed = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
+        // A magnet link of the public network is accepted and mapped onto
+        // an identifier of the overlay: the bytes of the link are hashed
+        // with SHA3-512.  The mapping is the same every time, so the
+        // link of the public network names the same content of the
+        // overlay for every client, and no tracker of the public network
+        // is asked for it.
+        let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        let parsed = Magnet::parse(link).unwrap();
         assert_ne!(parsed.info_hash, [0u8; CONTENT_ID_LEN]);
+        let bytes = hex::decode("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(parsed.info_hash, sha3_512(&bytes));
+        // The link is read again and it names the same content.
+        assert_eq!(Magnet::parse(link).unwrap().info_hash, parsed.info_hash);
+        // The link of the overlay is not the link of the public network:
+        // the identifier of a content of the overlay is 64 bytes long.
+        assert_eq!(parsed.info_hash.len(), CONTENT_ID_LEN);
     }
 
     #[test]
@@ -639,6 +653,10 @@ mod tests {
 
         // A field that the client does not understand is ignored: a magnet
         // link of the world carries fields that are none of its business.
+        // The `tr` field names the trackers of a public swarm, and it is
+        // dropped with the rest: the client never asks a tracker of the
+        // public network, so a link of that network does not carry the
+        // client to one.
         let uri = format!("magnet:?xt={whr}&tr=udp%3A%2F%2Ftracker.example");
         assert!(Magnet::parse(&uri).is_ok());
     }

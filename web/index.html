@@ -68,6 +68,13 @@
             <dl id="privacy-storage" class="facts"></dl>
         </div>
         <p class="footnote">No Tor, no VPN, no proxy: the privacy comes from the protocol itself.</p>
+        <p class="footnote">
+            This console drives the <strong>private overlay</strong> of
+            BlackBox, and it drives nothing else.  The public network of
+            BitTorrent is never contacted: a tracker and the peers of a
+            public swarm would <strong>see your address</strong>, so the
+            client does not speak their protocol at all.
+        </p>
     </section>
 
     <section class="panel" id="panel-audit">
@@ -89,7 +96,7 @@
             <p class="hint">Higher levels add hops, padding and jitter at the cost of latency.</p>
             <div class="row">
                 <select id="privacy-level">
-                    <option value="standard">standard - fast, one hop</option>
+                    <option value="fast">fast - one hop, weakest</option>
                     <option value="balanced" selected>balanced - padded, jittered</option>
                     <option value="paranoid">paranoid - five hops</option>
                 </select>
@@ -110,6 +117,11 @@
         <div class="card">
             <h2>About</h2>
             <p class="hint" id="settings-about"></p>
+            <p class="hint">
+                The public network of BitTorrent is never contacted.  The
+                <a class="link" href="https://github.com/AndrexTheDev/blackbox#honest-limitations">honest
+                limitations</a> of the project name every gap of the overlay.
+            </p>
         </div>
     </section>
 </main>

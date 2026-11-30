@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Check that the product speaks one network, and that the texts say so.
+
+BlackBox - anonymous torrents is built for anonymity, and the promise of
+the project belongs to the private overlay: the metadata lookup and the
+transfer must not reveal who is talking to whom.
+
+The public protocol of BitTorrent cannot keep that promise.  A tracker of
+a public swarm learns the address of the client and the identifier of the
+content, every peer of that swarm learns the address of the client, and a
+node of the public distributed hash table learns both.  Those are not
+settings of a mode, they are the way that protocol works.  So the public
+path is **not** in the client, and this script proves that it is not:
+
+* the sources of the product are read, and a path to the public network
+  fails the build: a tracker client, a distributed hash table, a raw
+  socket to a stranger, a second mode of the engine,
+* the texts that the user reads are read, and a surface that offers a
+  public mode, or that forgets to say that the public network is never
+  contacted, fails the build.
+
+A text that overstates what the client does is worse than a missing
+feature: the user believes in a privacy that the client does not have.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# The name of the product.  It is the label of the application and the
+# title of the pages, and it is not changed by any of this.
+PRODUCT = "BlackBox - anonymous torrents"
+
+# The sources of the product.  A path to the public network in one of
+# them is a path that the client can take.
+SOURCE_ROOTS = [
+    "core/crates/blackbox-core/src",
+    "core/crates/blackbox-ffi/src",
+    "core/crates/blackbox-node/src",
+    "core/crates/blackbox-wasm/src",
+    "android/app/src/main/java",
+    "web",
+]
+
+# The files that are read as sources.  The tests are not part of the
+# product, and the fixtures of the brand are images.
+SOURCE_SUFFIXES = {".rs", ".kt", ".js", ".html"}
+
+# The paths to the public network.  Every entry is a regular expression
+# and the reason why it is forbidden.
+#
+# The rules read the *code* of the product, not its prose: the comments
+# and the texts of the interface may name what the client does not do,
+# and the code may not carry it.  The raw sockets are not forbidden as
+# such: the shard of the index of the overlay is served over TCP, and
+# that is a part of the overlay and not of the public network.
+FORBIDDEN_IN_SOURCES = [
+    (
+        r"\bmod\s+bt\b|\bcrate::bt\b|\bpub\s+mod\s+bt\b|\bblackbox_core::bt\b",
+        "the module of the public protocol of BitTorrent",
+    ),
+    (
+        r"\bengine_standard\b|\bstandard_(start|stop|add|add_file|list|pause|"
+        r"resume|remove|warning)\b",
+        "the second mode of the engine, the one that spoke the public network",
+    ),
+    (
+        r"\bbb_standard\w*|\bnativeStandard\w*|\bparseStandard\w*",
+        "an entry point of the public network in the C ABI, in the JNI bridge "
+        "or in the parsers of the client",
+    ),
+    (
+        r"\bStandardScreen\b|\bStandardTorrentStatus\b|\bStandardSessionInfo\b",
+        "a screen or a model of the public network",
+    ),
+    (
+        r"\bTracker\w*|\bDht\w*|\bBEP\s*(3|5|9|10|15|47)\b",
+        "the tracker or the distributed hash table of the public network",
+    ),
+]
+
+# The magnet links of the public network are accepted by the private mode:
+# they are mapped onto an identifier of the overlay.  Only the module
+# that does the mapping may know the shape of such a link.
+FORBIDDEN_ELSEWHERE = [
+    (
+        r"\bbtih\b",
+        "the shape of a magnet link of the public network",
+        {"core/crates/blackbox-core/src/torrent.rs"},
+    ),
+]
+
+# The texts that the user reads.  A forbidden phrase in one of them is a
+# promise that the client does not keep.
+TEXT_FILES = [
+    "README.md",
+    "ROADMAP.md",
+    "web/landing.html",
+    "web/index.html",
+    "web/main.js",
+    "android/app/src/main/res/values/strings.xml",
+    "android/app/src/main/java/org/blackbox/app/ui/screens/SettingsScreen.kt",
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt",
+    "core/crates/blackbox-core/src/lib.rs",
+]
+
+# The vocabulary of a product with two modes is gone.  A text that still
+# uses it offers a mode that does not exist.
+FORBIDDEN_IN_TEXTS = [
+    "standard mode",
+    "two modes",
+    "private mode",
+    "Standard mode",
+    "Private mode",
+]
+
+# The statement that every surface has to carry: the public network of
+# BitTorrent is never contacted.  A surface that does not say it lets the
+# user believe in a privacy that the client does not have.
+REQUIRED_IN_TEXTS = {
+    "README.md": ["public network of BitTorrent", "never contacted"],
+    "ROADMAP.md": ["public network of BitTorrent", "never contacted"],
+    "web/landing.html": ["public network of BitTorrent", "never contacted"],
+    "web/index.html": ["public network of BitTorrent", "never contacted"],
+    "web/main.js": ["public network of BitTorrent", "never contacted"],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/SettingsScreen.kt": [
+        "never contacted",
+    ],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt": [
+        "never contacted",
+    ],
+    "core/crates/blackbox-core/src/lib.rs": ["public protocol of BitTorrent"],
+}
+
+# The surfaces that carry the name of the product.
+PRODUCT_SURFACES = [
+    "README.md",
+    "ROADMAP.md",
+    "web/landing.html",
+    "web/index.html",
+    "web/main.js",
+    "android/app/src/main/res/values/strings.xml",
+    "core/crates/blackbox-core/src/lib.rs",
+]
+
+
+def read(relative):
+    """The text of a file of the project."""
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
+def source_files():
+    """Every source file of the product."""
+    for root in SOURCE_ROOTS:
+        base = ROOT / root
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if path.is_file() and path.suffix in SOURCE_SUFFIXES:
+                # The tests of the browser live next to the sources of the
+                # console: they describe what the client does and they are
+                # not a path that it can take.
+                if "tests" in path.parts:
+                    continue
+                yield path
+
+
+def main():
+    failures = []
+
+    # The sources of the product speak one network.
+    forbidden = [
+        (re.compile(pattern), reason)
+        for pattern, reason in FORBIDDEN_IN_SOURCES
+    ]
+    elsewhere = [
+        (re.compile(pattern), reason, allowed)
+        for pattern, reason, allowed in FORBIDDEN_ELSEWHERE
+    ]
+    scanned = 0
+    for path in source_files():
+        scanned += 1
+        text = path.read_text(encoding="utf-8")
+        # The comments of a file may name what the client does not do; the
+        # code may not.
+        code = re.sub(r"//[^\n]*", " ", text)
+        code = re.sub(r"/\*.*?\*/", " ", code, flags=re.DOTALL)
+        code = re.sub(r"<!--.*?-->", " ", code, flags=re.DOTALL)
+        relative = str(path.relative_to(ROOT))
+        for pattern, reason in forbidden:
+            match = pattern.search(code)
+            if match:
+                failures.append(
+                    f"{relative} carries {reason} ({match.group(0)}): the product "
+                    "speaks one network, the private overlay"
+                )
+        for pattern, reason, allowed in elsewhere:
+            if relative in allowed:
+                continue
+            match = pattern.search(code)
+            if match:
+                failures.append(
+                    f"{relative} carries {reason} ({match.group(0)}): only the "
+                    "module that maps a magnet link onto an identifier of the "
+                    "overlay may know its shape"
+                )
+
+    # The texts do not offer a mode that does not exist.
+    for relative in TEXT_FILES:
+        text = read(relative)
+        for phrase in FORBIDDEN_IN_TEXTS:
+            if phrase in text:
+                failures.append(
+                    f"{relative} still says '{phrase}': the client has one network, "
+                    "and the vocabulary of two modes is gone"
+                )
+
+    # Every surface that the user reads carries the statement of the
+    # promise.
+    for relative, phrases in REQUIRED_IN_TEXTS.items():
+        text = read(relative)
+        for phrase in phrases:
+            if phrase.lower() not in text.lower():
+                failures.append(
+                    f"{relative} does not say '{phrase}': the user has to be told "
+                    "that the public network of BitTorrent is never contacted"
+                )
+
+    # Every surface that carries the product carries the name of the
+    # product.
+    for relative in PRODUCT_SURFACES:
+        if PRODUCT not in read(relative):
+            failures.append(f"{relative} does not carry the name of the product")
+
+    if failures:
+        for failure in failures:
+            print(failure)
+        return 1
+
+    print(
+        f"the product speaks one network: {scanned} sources carry no path to the "
+        f"public network, {len(TEXT_FILES)} texts do not offer a mode that does not "
+        f"exist, and {len(PRODUCT_SURFACES)} surfaces carry the name of the product"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -92,6 +92,46 @@ test.describe('the landing site', () => {
         await expect(page.locator('.brand__mark svg path')).toHaveCount(13);
     });
 
+    test('the page tells the visitor that the public network is never contacted', async ({ page }) => {
+        await page.goto('/');
+        await expect(page.locator('#intro')).toBeHidden({ timeout: 20000 });
+
+        // The rendered text is read with its whitespace collapsed: the
+        // width of the window decides where the lines of the page
+        // break, and the words of the page do not depend on it.
+        const text = async (selector) =>
+            (await page.locator(selector).innerText()).replace(/\s+/g, ' ');
+
+        // The site is the first thing that a visitor reads.  It has to
+        // say that the client speaks one private network and that the
+        // public network of BitTorrent is never contacted: a visitor
+        // that does not know that believes in a privacy that the client
+        // does not have.
+        const network = await text('#network');
+        expect(network).toContain('One network, and it is private');
+        // The three paths that give the address of the client to a
+        // stranger are named one by one, so that a visitor knows what
+        // the client does not do.
+        expect(network).toContain('never asks a tracker of the public network');
+        expect(network).toContain('never joins the public distributed hash table');
+        expect(network).toContain('never connects to a peer of a public swarm');
+        expect(network).toContain('the address of a client to a stranger');
+
+        // The limits are the most important part of the page, and they
+        // carry the same truth.
+        const limits = await text('#limits');
+        expect(limits).toContain('public network of BitTorrent is never contacted');
+        expect(limits).toContain('resolved inside the overlay instead');
+
+        // The page does not offer a public mode any more: a mode that
+        // gives the address of the client to a stranger is not part of
+        // this project.
+        const body = await text('body');
+        expect(body).not.toContain('Standard mode');
+        expect(body).not.toContain('standard mode');
+        expect(body).not.toContain('The two modes');
+    });
+
     test('the link to the QA console leads to the console', async ({ page }) => {
         await page.goto('/');
         await page.locator('.site-nav__console').click();
