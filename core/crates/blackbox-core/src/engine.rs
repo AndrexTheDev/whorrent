@@ -514,6 +514,14 @@ pub struct Engine {
     /// It is a separate network from the private overlay and it never
     /// touches the blinded store.
     standard: crate::engine_standard::StandardSession,
+    /// The number of the rounds of the worker of the transfers.
+    ///
+    /// The counter says that the worker of the engine is alive: a
+    /// worker that is held back by a tracker of the public network does
+    /// not move this counter, and the worker of the transfers does.
+    transfer_rounds: AtomicU64,
+    /// The number of the rounds of the worker of the standard mode.
+    standard_rounds: AtomicU64,
 }
 
 /// The forensic audit of the store and the state it describes.
@@ -739,6 +747,8 @@ impl Engine {
             audit: Mutex::new(None),
             audit_runs: AtomicU64::new(0),
             standard: crate::engine_standard::StandardSession::new(standard_dir),
+            transfer_rounds: AtomicU64::new(0),
+            standard_rounds: AtomicU64::new(0),
         });
 
         // The seeder serves the demo catalogue.  The handler shares the
@@ -760,22 +770,41 @@ impl Engine {
         // has no threads, there the caller drives the transfers with
         // [`Engine::tick`].
         if background_threads {
-            let engine = engine.clone();
+            let transfers = engine.clone();
             std::thread::spawn(move || {
-                while !engine.stop.load(Ordering::Relaxed) {
+                while !transfers.stop.load(Ordering::Relaxed) {
                     // The worker survives a panic: the transfers carry on
                     // and the reason is shown to the user.
-                    //
-                    // The worker moves the session of the standard
-                    // protocol as well: without it the trackers are
-                    // never asked, the peers are never connected and no
-                    // piece of the standard mode ever changes hands.
                     let survived = worker_step(|| {
-                        engine.pump();
+                        transfers.pump();
                     });
                     if !survived {
-                        engine.note_failure(
+                        transfers.note_failure(
                             "the transfer worker stopped unexpectedly, resume the transfer",
+                        );
+                    }
+                    transfers.transfer_rounds.fetch_add(1, Ordering::Relaxed);
+                    crate::net::sleep(WORKER_PERIOD);
+                }
+            });
+            // The session of the standard protocol has a worker of its
+            // own.  The session asks the trackers over the network, and
+            // a tracker that does not answer holds the session back for
+            // the length of its timeout: the transfers of the private
+            // overlay must not wait for a tracker of the public
+            // network.
+            let standard = engine.clone();
+            std::thread::spawn(move || {
+                while !standard.stop.load(Ordering::Relaxed) {
+                    // The worker survives a panic: the session carries on
+                    // and the reason is shown to the user.
+                    standard.standard_rounds.fetch_add(1, Ordering::Relaxed);
+                    let survived = worker_step(|| {
+                        standard.standard.tick();
+                    });
+                    if !survived {
+                        standard.note_failure(
+                            "the worker of the standard mode stopped unexpectedly, resume the transfer",
                         );
                     }
                     crate::net::sleep(WORKER_PERIOD);
@@ -812,7 +841,14 @@ impl Engine {
     /// from its own loop.
     fn pump(&self) -> bool {
         self.pump_transfers();
-        // The session of the standard protocol moves with the engine.
+        // The session of the standard protocol moves in a worker of its
+        // own when the engine has threads: a tracker that is slow must
+        // not hold the transfers of the private overlay back.  The
+        // browser has no threads, and the caller drives the session
+        // itself.
+        if self.config.background_threads {
+            return false;
+        }
         self.standard.tick()
     }
 
@@ -3277,6 +3313,61 @@ mod tests {
             engine.standard_list()
         );
         let _ = std::fs::remove_dir_all(&seed_directory);
+    }
+
+    #[test]
+    fn a_tracker_that_does_not_answer_does_not_hold_the_transfers_back() {
+        // The standard mode speaks a public protocol and it asks the
+        // trackers over the network.  A tracker that does not answer
+        // holds the session of the standard mode back for the length of
+        // its timeout, and the transfers of the private overlay must not
+        // wait for a tracker of the public network.
+        use crate::bt::testkit::{document_with, sample_content, Tracker, SAMPLE_PIECE_LENGTH};
+
+        let tracker = Tracker::hanging();
+        let (first, second) = sample_content();
+        let document = document_with(
+            &tracker.announce(),
+            &[first, second],
+            SAMPLE_PIECE_LENGTH,
+        );
+
+        let mut config = temp_config("standard-slow");
+        config.background_threads = true;
+        let engine = Engine::new(config).unwrap();
+        engine
+            .standard_start(crate::engine_standard::StandardConfig {
+                port: 0,
+                seed: false,
+                dht: false,
+            })
+            .unwrap();
+        engine.standard_add_metainfo(&document).unwrap();
+
+        // The tracker of the test does not answer: the worker of the
+        // standard mode waits for it.
+        assert!(
+            tracker.wait_for_a_request(std::time::Duration::from_secs(30)),
+            "the client did not ask the tracker"
+        );
+
+        // The worker of the transfers carries on while the worker of the
+        // standard mode waits for the tracker.
+        let transfers = engine.transfer_rounds.load(Ordering::Relaxed);
+        let standard = engine.standard_rounds.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            engine.transfer_rounds.load(Ordering::Relaxed) > transfers,
+            "the worker of the transfers was held back by the tracker"
+        );
+        assert_eq!(
+            engine.standard_rounds.load(Ordering::Relaxed),
+            standard,
+            "the worker of the standard mode was not held back by the tracker"
+        );
+
+        tracker.release();
+        engine.shutdown();
     }
 
     #[test]
