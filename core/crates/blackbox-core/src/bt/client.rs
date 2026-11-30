@@ -675,35 +675,10 @@ impl Session {
             }
         }
         // The peer that opens the connection and the peer that the
-        // client connected to are often the same one: the swarm counts
-        // a piece twice when it does not know that, and it asks the
-        // same peer for the same block twice.
-        let mut duplicates: Vec<String> = Vec::new();
-        let mut seen: Vec<[u8; 20]> = Vec::new();
-        for connection in &torrent.connections {
-            let peer_id = match connection.peer_id {
-                Some(peer_id) => peer_id,
-                None => continue,
-            };
-            // The first connection of a peer is the one that the client
-            // keeps: the peer that opens the connection and the peer
-            // that the client connected to are often the same one.
-            if seen.contains(&peer_id) {
-                duplicates.push(connection.address.to_string());
-            } else {
-                seen.push(peer_id);
-            }
-        }
-        if !duplicates.is_empty() {
-            if let Some(swarm) = torrent.swarm.as_mut() {
-                for address in &duplicates {
-                    swarm.remove_peer(address);
-                }
-            }
-            torrent.connections.retain(|connection| {
-                !duplicates.contains(&connection.address.to_string())
-            });
-        }
+        // client connected to are often the same one, and the client
+        // keeps both connections: the two clients do not know which of
+        // the two connections the other one keeps, and a client that
+        // closes the wrong one talks to nobody.
         // A peer that is gone leaves the swarm: a peer that is not there
         // cannot answer the requests of the client, and the blocks that
         // wait for it keep the client from asking anybody else.
