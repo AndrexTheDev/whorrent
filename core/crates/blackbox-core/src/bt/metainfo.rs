@@ -116,17 +116,38 @@ pub fn parse(data: &[u8]) -> Result<Metainfo> {
     let info_bytes = data.get(info.span.clone()).ok_or_else(|| {
         Error::Protocol("the info dictionary is outside of the document".into())
     })?;
+    let mut metainfo = parse_info(info_bytes)?;
+    metainfo.trackers = read_trackers(entries);
+    Ok(metainfo)
+}
+
+/// Read the info dictionary of a torrent.
+///
+/// The bytes of the dictionary are what the peers of the swarm agree on:
+/// the identifier of the content is their hash, and a client that read
+/// the dictionary and wrote it again would get another identifier and
+/// would find no peer at all.
+///
+/// A magnet link names the content with its identifier and not with its
+/// plan.  The plan arrives later, from a peer, in the bytes of the info
+/// dictionary, and it is read with this function.
+pub fn parse_info(info_bytes: &[u8]) -> Result<Metainfo> {
+    if info_bytes.len() > MAX_METAINFO_LEN {
+        return Err(Error::Protocol(
+            "the info dictionary is longer than the bound".into(),
+        ));
+    }
     let mut info_hash = [0u8; INFO_HASH_LEN];
     info_hash.copy_from_slice(&sha1::digest(info_bytes));
     let metadata_size = info_bytes.len();
 
-    let info_entries = info
-        .value
+    let value = bencode::decode(info_bytes)?;
+    let info_entries = value
         .as_dict()
         .ok_or_else(|| Error::Protocol("the info dictionary is not a dictionary".into()))?;
 
     let name = read_name(info_entries, b"name")?;
-    let piece_length = read_int(info_entries, b"piece length")?;
+    let piece_length = read_u32(info_entries, b"piece length")?;
     if piece_length == 0 {
         return Err(Error::Protocol("the torrent has no piece length".into()));
     }
@@ -173,7 +194,6 @@ pub fn parse(data: &[u8]) -> Result<Metainfo> {
     }
 
     let is_private = read_int(info_entries, b"private").unwrap_or(0) != 0;
-    let trackers = read_trackers(entries);
 
     Ok(Metainfo {
         info_hash,
@@ -184,7 +204,7 @@ pub fn parse(data: &[u8]) -> Result<Metainfo> {
         total_length,
         is_private,
         metadata_size,
-        trackers,
+        trackers: Vec::new(),
     })
 }
 
@@ -194,7 +214,19 @@ fn read_name(entries: &[bencode::Entry], key: &[u8]) -> Result<String> {
     if bytes.len() > MAX_NAME_LEN {
         return Err(Error::Protocol("the name of the torrent is too long".into()));
     }
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read a number of a dictionary that fits into 32 bits.
+fn read_u32(entries: &[bencode::Entry], key: &[u8]) -> Result<u32> {
+    let value = read_int(entries, key)?;
+    if !(0..=u32::MAX as i64).contains(&value) {
+        return Err(Error::Protocol(format!(
+            "the {} of the torrent is out of range",
+            String::from_utf8_lossy(key)
+        )));
+    }
+    Ok(value as u32)
 }
 
 /// Read a number of a dictionary.
@@ -561,6 +593,21 @@ mod tests {
         // The document is well formed and still does not fit together.
         assert!(bencode::decode(&document).is_ok());
         assert!(parse(&document).is_err());
+    }
+
+    #[test]
+    fn the_info_dictionary_alone_names_the_content() {
+        // The plan of a magnet link arrives from a peer in the bytes of
+        // the info dictionary: the identifier of the content is the hash
+        // of those bytes.
+        let document = sample();
+        let info = metainfo_bytes(&document);
+        let metainfo = parse_info(&info).unwrap();
+        assert_eq!(metainfo.info_hash, parse(&document).unwrap().info_hash);
+        assert_eq!(metainfo.name, "sample.txt");
+        assert_eq!(metainfo.piece_count(), 2);
+        // The trackers are not part of the info dictionary.
+        assert!(metainfo.trackers.is_empty());
     }
 
     #[test]

@@ -10,6 +10,10 @@
 //! | [`metainfo`] | the document of a torrent and the magnet link |
 //! | [`piece`] | the geometry of the pieces and of the blocks |
 //! | [`peer`] | the handshake and the messages of the peer protocol |
+//! | [`metadata`] | the extension that carries the plan of a magnet link |
+//! | [`tracker`] | the directories of a swarm, over HTTP and over UDP |
+//! | [`store`] | the files of a torrent and the state of its pieces |
+//! | [`swarm`] | the peers of a swarm, the requests and the pieces |
 //!
 //! The modules of the private overlay of BlackBox ([`crate::wire`],
 //! [`crate::transport`], [`crate::discovery`]) are **not** part of this
@@ -19,11 +23,19 @@
 //! on purpose.
 
 pub mod bencode;
+pub mod metadata;
 pub mod metainfo;
 pub mod peer;
 pub mod piece;
 pub mod sha1;
+pub mod store;
+pub mod swarm;
+pub mod tracker;
 
+pub use metadata::MetadataCollector;
 pub use metainfo::{MagnetLink, Metainfo};
 pub use peer::{PeerMessage, PeerState};
 pub use piece::{BLOCK_SIZE, MAX_PIECE_LEN};
+pub use store::PieceStore;
+pub use swarm::Swarm;
+pub use tracker::{Peer, TrackerKind, TrackerResponse};

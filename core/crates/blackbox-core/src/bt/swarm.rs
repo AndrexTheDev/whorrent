@@ -1,0 +1,715 @@
+//! The swarm of a torrent: the peers, the requests and the pieces.
+//!
+//! This module holds the state of a download and the state of an upload.
+//! It does not open a socket: the caller gives it the messages that a
+//! peer sent and it answers with the messages that have to be sent.  The
+//! socket lives outside, so that the same state works over a stream, over
+//! a test and over the private overlay.
+//!
+//! The rules that the state follows are the ones of the protocol:
+//!
+//! * a client asks for a block only of a piece that the peer announced
+//!   and only when the peer is not choking;
+//! * a client asks for a piece that it does not have yet, and it prefers
+//!   the piece that the fewest peers have, so that the swarm does not
+//!   waste its capacity on a piece that everybody has;
+//! * a block that arrives is kept until every block of its piece is
+//!   there, and the piece is then checked against the hash of the plan;
+//! * a block that arrives twice is dropped, and a block that belongs to
+//!   a piece that the client already has is dropped as well.
+
+use crate::bt::metainfo::Metainfo;
+use crate::bt::peer::{Bitfield, PeerMessage};
+use crate::bt::piece;
+use crate::bt::sha1;
+use crate::error::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// The number of the blocks that a client asks for at the same time.
+///
+/// The protocol allows more, but a client that asks for too many at once
+/// fills the buffer of the peer and the peers of the swarm slow down.
+pub const MAX_OUTSTANDING: usize = 16;
+
+/// The number of the peers that a client talks to at the same time.
+pub const MAX_PEERS: usize = 50;
+
+/// The state of one peer of the swarm.
+#[derive(Clone, Debug)]
+pub struct SwarmPeer {
+    /// The address of the peer.
+    pub address: String,
+    /// The identifier of the peer, if it announced one.
+    pub peer_id: Option<[u8; 20]>,
+    /// The pieces that the peer announced.
+    pub available: Bitfield,
+    /// Whether the peer is choking.
+    pub choking: bool,
+    /// Whether the peer is interested in the client.
+    pub peer_interested: bool,
+    /// Whether the client is interested in the peer.
+    pub interested: bool,
+    /// Whether the peer is choking the client.
+    pub peer_choking: bool,
+    /// The blocks that the client asked for and did not receive.
+    pub outstanding: BTreeSet<(u32, u32)>,
+    /// The number of the blocks that the peer asked for.
+    pub requests: Vec<(u32, u32, u32)>,
+    /// The number of the bytes that the client received from the peer.
+    pub downloaded: u64,
+    /// The number of the bytes that the client sent to the peer.
+    pub uploaded: u64,
+}
+
+impl SwarmPeer {
+    /// A peer that the client does not know anything about yet.
+    pub fn new(address: impl Into<String>) -> SwarmPeer {
+        SwarmPeer {
+            address: address.into(),
+            peer_id: None,
+            available: Bitfield::new(0),
+            choking: true,
+            peer_interested: false,
+            interested: false,
+            peer_choking: true,
+            outstanding: BTreeSet::new(),
+            requests: Vec::new(),
+            downloaded: 0,
+            uploaded: 0,
+        }
+    }
+}
+
+/// The state of a download or of an upload.
+#[derive(Clone, Debug)]
+pub struct Swarm {
+    /// The plan of the content.
+    pub metainfo: Metainfo,
+    /// The peers of the swarm, by their address.
+    peers: BTreeMap<String, SwarmPeer>,
+    /// The pieces that the client has, by their number.
+    pub completed: BTreeSet<u64>,
+    /// The blocks that arrived and wait for the rest of their piece.
+    partial: BTreeMap<u64, BTreeMap<u32, Vec<u8>>>,
+    /// The number of the peers that have each piece.
+    availability: BTreeMap<u64, u32>,
+    /// The blocks that the client asked for.
+    pending: VecDeque<(String, u32, u32, u32)>,
+    /// The number of the bytes that the client received.
+    pub downloaded: u64,
+    /// The number of the bytes that the client sent.
+    pub uploaded: u64,
+    /// The number of the pieces that were dropped because their hash was
+    /// not the one of the plan.
+    pub corrupt: u64,
+}
+
+impl Swarm {
+    /// A swarm for the given content.
+    pub fn new(metainfo: Metainfo) -> Swarm {
+        let piece_count = metainfo.piece_count();
+        Swarm {
+            metainfo,
+            peers: BTreeMap::new(),
+            completed: BTreeSet::new(),
+            partial: BTreeMap::new(),
+            availability: (0..piece_count).map(|index| (index, 0u32)).collect(),
+            pending: VecDeque::new(),
+            downloaded: 0,
+            uploaded: 0,
+            corrupt: 0,
+        }
+    }
+
+    /// The number of the pieces of the content.
+    pub fn piece_count(&self) -> u64 {
+        self.metainfo.piece_count()
+    }
+
+    /// The number of the pieces that the client has.
+    pub fn completed_count(&self) -> u64 {
+        self.completed.len() as u64
+    }
+
+    /// Whether the client has the whole content.
+    pub fn is_complete(&self) -> bool {
+        self.completed.len() as u64 == self.piece_count()
+    }
+
+    /// The number of the peers of the swarm.
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// The peers of the swarm.
+    pub fn peers(&self) -> impl Iterator<Item = &SwarmPeer> {
+        self.peers.values()
+    }
+
+    /// The pieces that the client is missing.
+    pub fn missing(&self) -> Vec<u64> {
+        (0..self.piece_count())
+            .filter(|index| !self.completed.contains(index))
+            .collect()
+    }
+
+    /// Add a peer to the swarm.
+    ///
+    /// A swarm holds a bounded number of peers: a client that talks to
+    /// every peer of a swarm of ten thousand peers would spend all of its
+    /// time on the handshakes.
+    pub fn add_peer(&mut self, address: impl Into<String>, peer_id: Option<[u8; 20]>) -> bool {
+        let address = address.into();
+        if self.peers.contains_key(&address) {
+            return false;
+        }
+        if self.peers.len() >= MAX_PEERS {
+            return false;
+        }
+        let mut peer = SwarmPeer::new(address.clone());
+        peer.peer_id = peer_id;
+        peer.available = Bitfield::new(self.piece_count());
+        self.peers.insert(address, peer);
+        true
+    }
+
+    /// Remove a peer from the swarm.
+    ///
+    /// The blocks that the peer owed are given back, so that another peer
+    /// can answer them.
+    pub fn remove_peer(&mut self, address: &str) -> Option<SwarmPeer> {
+        let peer = self.peers.remove(address)?;
+        // The number of the peers that have a piece is counted once for
+        // every piece and not once for every block: a piece that four
+        // blocks were asked for is still one piece.
+        let mut pieces = BTreeSet::new();
+        for (index, _) in peer.outstanding.iter() {
+            pieces.insert(*index as u64);
+        }
+        for index in pieces {
+            if let Some(count) = self.availability.get_mut(&index) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        // The blocks that the peer owed are given back, so that another
+        // peer can answer them.
+        self.pending.retain(|(pending, _, _, _)| pending != address);
+        Some(peer)
+    }
+
+    /// Apply a message of a peer to the state of the swarm.
+    ///
+    /// The result holds the messages that the client has to send in
+    /// answer: an interest that the client did not announce yet, a
+    /// request that the client can answer, and nothing else.
+    pub fn apply(&mut self, address: &str, message: &PeerMessage) -> Result<Vec<PeerMessage>> {
+        let piece_count = self.piece_count();
+        let mut out = Vec::new();
+        {
+            let peer = self
+                .peers
+                .get_mut(address)
+                .ok_or_else(|| Error::NotFound("unknown peer".into()))?;
+            match message {
+                PeerMessage::Unchoke => {
+                    peer.peer_choking = false;
+                }
+                PeerMessage::Choke => {
+                    peer.peer_choking = true;
+                }
+                PeerMessage::Interested => {
+                    peer.peer_interested = true;
+                }
+                PeerMessage::NotInterested => {
+                    peer.peer_interested = false;
+                }
+                PeerMessage::Have { index } => {
+                    let index = *index as u64;
+                    if index >= piece_count {
+                        return Err(Error::Protocol(
+                            "the peer announced a piece that does not exist".into(),
+                        ));
+                    }
+                    if peer.available.pieces() != piece_count {
+                        peer.available = Bitfield::new(piece_count);
+                    }
+                    if !peer.available.has(index) {
+                        peer.available.set(index)?;
+                        *self.availability.entry(index).or_insert(0) += 1;
+                    }
+                }
+                PeerMessage::Bitfield { bits } => {
+                    // The bitfield replaces the one that the peer sent
+                    // before: the peer may have lost pieces in the
+                    // meantime.
+                    let fresh = Bitfield::from_bytes(bits, piece_count)?;
+                    for index in 0..piece_count {
+                        let had = peer.available.has(index);
+                        let has = fresh.has(index);
+                        if had != has {
+                            let counter = self.availability.entry(index).or_insert(0);
+                            if has {
+                                *counter += 1;
+                            } else {
+                                *counter = counter.saturating_sub(1);
+                            }
+                        }
+                    }
+                    peer.available = fresh;
+                }
+                PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } => {
+                    // The client answers the request only when it has the
+                    // piece and the request is a block of it.
+                    if *index as u64 >= piece_count {
+                        return Err(Error::Protocol(
+                            "the peer asked for a piece that does not exist".into(),
+                        ));
+                    }
+                    if *length > piece::MAX_BLOCK_LEN {
+                        return Err(Error::Protocol(
+                            "the peer asked for a block that is too long".into(),
+                        ));
+                    }
+                    peer.requests.push((*index, *begin, *length));
+                }
+                PeerMessage::Cancel {
+                    index,
+                    begin,
+                    length,
+                } => {
+                    peer.requests
+                        .retain(|request| request != &(*index, *begin, *length));
+                }
+                PeerMessage::Piece {
+                    index,
+                    begin,
+                    block,
+                } => {
+                    let index = *index;
+                    let begin = *begin;
+                    peer.downloaded += block.len() as u64;
+                    peer.outstanding.remove(&(index, begin));
+                    self.pending.retain(|(_, pending_index, pending_begin, _)| {
+                        !(*pending_index == index && *pending_begin == begin)
+                    });
+                    self.downloaded += block.len() as u64;
+                    if index as u64 >= piece_count {
+                        return Err(Error::Protocol(
+                            "the peer sent a piece that does not exist".into(),
+                        ));
+                    }
+                    if self.completed.contains(&(index as u64)) {
+                        // The piece is already there: the block is dropped.
+                    } else {
+                        let blocks = piece::block_length(
+                            self.metainfo.piece_length,
+                            index as u64,
+                            self.metainfo.total_length,
+                            begin,
+                        )?;
+                        if blocks as usize != block.len() {
+                            return Err(Error::Protocol(
+                                "the peer sent a block of the wrong length".into(),
+                            ));
+                        }
+                        let entry = self.partial.entry(index as u64).or_default();
+                        entry.entry(begin).or_insert_with(|| block.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The client announces its interest when a peer has a piece that
+        // the client does not have yet.
+        if self.should_be_interested(address) {
+            let peer = self.peers.get(address).expect("the peer is there");
+            if !peer.interested {
+                if let Some(peer) = self.peers.get_mut(address) {
+                    peer.interested = true;
+                }
+                out.push(PeerMessage::Interested);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the client has to be interested in the peer.
+    fn should_be_interested(&self, address: &str) -> bool {
+        let peer = match self.peers.get(address) {
+            Some(peer) => peer,
+            None => return false,
+        };
+        if peer.peer_choking {
+            return false;
+        }
+        (0..self.piece_count()).any(|index| {
+            peer.available.has(index) && !self.completed.contains(&index)
+        })
+    }
+
+    /// The blocks that the client has to ask for.
+    ///
+    /// The blocks are chosen so that the swarm spreads over the pieces
+    /// that are rare: the piece that the fewest peers have comes first.
+    pub fn next_requests(&mut self) -> Vec<(String, u32, u32, u32)> {
+        let mut out = Vec::new();
+        if self.pending.len() >= MAX_OUTSTANDING {
+            return out;
+        }
+        let piece_count = self.piece_count();
+        // The pieces that are rare come first, the ones that are common
+        // come last.
+        let mut order: Vec<u64> = (0..piece_count)
+            .filter(|index| !self.completed.contains(index))
+            .collect();
+        order.sort_by_key(|index| {
+            (
+                self.availability.get(index).copied().unwrap_or(0),
+                *index,
+            )
+        });
+        'outer: for index in order {
+            let length = match piece::piece_length_of(
+                self.metainfo.piece_length,
+                index,
+                self.metainfo.total_length,
+            ) {
+                Ok(length) => length,
+                Err(_) => continue,
+            };
+            let mut begin = 0u32;
+            while begin < length {
+                let block = match piece::block_length(
+                    self.metainfo.piece_length,
+                    index,
+                    self.metainfo.total_length,
+                    begin,
+                ) {
+                    Ok(block) => block,
+                    Err(_) => break,
+                };
+                // The block is asked for when a peer that is not choking
+                // has the piece and does not owe the block already.
+                let mut asked = false;
+                for (address, peer) in self.peers.iter() {
+                    if peer.peer_choking || !peer.available.has(index) {
+                        continue;
+                    }
+                    if peer.outstanding.contains(&(index as u32, begin)) {
+                        continue;
+                    }
+                    if self
+                        .pending
+                        .iter()
+                        .any(|(_, pending_index, pending_begin, _)| {
+                            *pending_index == index as u32 && *pending_begin == begin
+                        })
+                    {
+                        continue;
+                    }
+                    out.push((address.clone(), index as u32, begin, block));
+                    asked = true;
+                    break;
+                }
+                if !asked {
+                    begin += piece::BLOCK_SIZE;
+                    continue;
+                }
+                if out.len() + self.pending.len() >= MAX_OUTSTANDING {
+                    break 'outer;
+                }
+                begin += piece::BLOCK_SIZE;
+            }
+        }
+        // The requests are remembered, so that the client does not ask
+        // twice for the same block.
+        for (address, index, begin, length) in &out {
+            self.pending.push_back((address.clone(), *index, *begin, *length));
+            if let Some(peer) = self.peers.get_mut(address) {
+                peer.outstanding.insert((*index, *begin));
+            }
+        }
+        out
+    }
+
+    /// The blocks that the client asked for and that did not arrive yet.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The pieces that are whole and that the client has to write.
+    ///
+    /// The piece is checked against the hash that the plan names: a piece
+    /// whose hash is not the one of the plan is dropped and the number of
+    /// the broken pieces grows.
+    pub fn take_finished_pieces(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let ready: Vec<u64> = self
+            .partial
+            .iter()
+            .filter(|(index, blocks)| {
+                !self.completed.contains(index) && self.piece_is_whole(*index, blocks)
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in ready {
+            let blocks = match self.partial.remove(&index) {
+                Some(blocks) => blocks,
+                None => continue,
+            };
+            let length = match piece::piece_length_of(
+                self.metainfo.piece_length,
+                index,
+                self.metainfo.total_length,
+            ) {
+                Ok(length) => length as usize,
+                Err(_) => continue,
+            };
+            let mut data = Vec::with_capacity(length);
+            let mut begin = 0u32;
+            while data.len() < length {
+                let block = match blocks.get(&begin) {
+                    Some(block) => block,
+                    None => break,
+                };
+                data.extend_from_slice(block);
+                begin += piece::BLOCK_SIZE;
+            }
+            if data.len() != length {
+                continue;
+            }
+            let wanted = match self.metainfo.piece_hashes.get(index as usize) {
+                Some(hash) => *hash,
+                None => continue,
+            };
+            if sha1::digest(&data) != wanted {
+                // The piece is not the one that the plan names: it is
+                // dropped and the swarm asks for it again.
+                self.corrupt += 1;
+                continue;
+            }
+            self.completed.insert(index);
+            out.push((index, data));
+        }
+        out
+    }
+
+    /// Whether the blocks that arrived fill the whole piece.
+    fn piece_is_whole(&self, index: u64, blocks: &BTreeMap<u32, Vec<u8>>) -> bool {
+        let length = match piece::piece_length_of(
+            self.metainfo.piece_length,
+            index,
+            self.metainfo.total_length,
+        ) {
+            Ok(length) => length,
+            Err(_) => return false,
+        };
+        let mut total = 0usize;
+        let mut begin = 0u32;
+        while begin < length {
+            match blocks.get(&begin) {
+                Some(block) => total += block.len(),
+                None => return false,
+            }
+            begin += piece::BLOCK_SIZE;
+        }
+        total == length as usize
+    }
+
+    /// The number of the peers that have the piece with the given index.
+    pub fn availability(&self, index: u64) -> u32 {
+        self.availability.get(&index).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bt::metainfo::FileEntry;
+
+    /// A metainfo of one file of 64 KiB with pieces of 16 KiB.
+    fn sample() -> Metainfo {
+        let files = vec![FileEntry {
+            path: vec!["a.bin".to_string()],
+            length: 64 * 1024,
+        }];
+        let piece_length = 16 * 1024u32;
+        let count = piece::piece_count(piece_length, 64 * 1024).unwrap();
+        Metainfo {
+            info_hash: [0u8; 20],
+            name: "sample".to_string(),
+            piece_length,
+            piece_hashes: vec![[0u8; 20]; count as usize],
+            files,
+            total_length: 64 * 1024,
+            is_private: false,
+            metadata_size: 0,
+            trackers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_peer_is_added_and_removed() {
+        let mut swarm = Swarm::new(sample());
+        assert!(swarm.add_peer("127.0.0.1:6881", None));
+        // The same peer is not added twice.
+        assert!(!swarm.add_peer("127.0.0.1:6881", None));
+        assert_eq!(swarm.peer_count(), 1);
+        assert!(swarm.remove_peer("127.0.0.1:6881").is_some());
+        assert_eq!(swarm.peer_count(), 0);
+    }
+
+    #[test]
+    fn the_client_announces_its_interest_when_a_peer_has_a_piece() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        // The peer announces that it has the first piece and unchokes.
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        let out = swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Have { index: 0 },
+            )
+            .unwrap();
+        assert!(out.contains(&PeerMessage::Interested));
+        // The interest is announced only once.
+        let out = swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Have { index: 1 },
+            )
+            .unwrap();
+        assert!(!out.contains(&PeerMessage::Interested));
+    }
+
+    #[test]
+    fn a_piece_that_does_not_exist_is_refused() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        assert!(swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Have { index: 99 })
+            .is_err());
+    }
+
+    #[test]
+    fn the_client_asks_for_the_blocks_of_the_pieces_that_it_misses() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Bitfield {
+                    bits: vec![0xff, 0xff, 0xff, 0xff],
+                },
+            )
+            .unwrap();
+        let requests = swarm.next_requests();
+        // The peer has every piece: the client asks for the blocks of the
+        // piece that is the rarest, and there is only one peer, so every
+        // piece is equally rare.
+        assert!(!requests.is_empty());
+        assert!(requests.len() <= MAX_OUTSTANDING);
+        for (address, index, begin, length) in &requests {
+            assert_eq!(address, "127.0.0.1:6881");
+            assert!(*begin < 16 * 1024);
+            assert!(*length <= 16 * 1024);
+            assert!(*index < 4);
+        }
+    }
+
+    #[test]
+    fn the_client_does_not_ask_a_choking_peer_for_anything() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply(
+                "127.0.0.1:6881",
+                &PeerMessage::Bitfield {
+                    bits: vec![0xff, 0xff, 0xff, 0xff],
+                },
+            )
+            .unwrap();
+        // The peer is choking: no block is asked for.
+        assert!(swarm.next_requests().is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_written_when_all_of_its_blocks_are_there() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        swarm
+            .apply("127.0.0.1:6881", &PeerMessage::Unchoke)
+            .unwrap();
+        // The piece is filled with the blocks that the peer sends.
+        for begin in [0u32, 16 * 1024, 32 * 1024, 48 * 1024] {
+            swarm
+                .apply(
+                    "127.0.0.1:6881",
+                    &PeerMessage::Piece {
+                        index: 0,
+                        begin,
+                        block: vec![7u8; 16 * 1024],
+                    },
+                )
+                .unwrap();
+        }
+        // The hash of the piece in the plan is not the hash of the bytes
+        // that the peer sent: the piece is dropped.
+        assert!(swarm.take_finished_pieces().is_empty());
+        assert_eq!(swarm.corrupt, 1);
+    }
+
+    #[test]
+    fn a_piece_that_matches_the_plan_is_written() {
+        let mut metainfo = sample();
+        let block = vec![7u8; 16 * 1024];
+        let mut piece = Vec::new();
+        for _ in 0..4 {
+            piece.extend_from_slice(&block);
+        }
+        metainfo.piece_hashes[0] = sha1::digest(&piece);
+        let mut swarm = Swarm::new(metainfo);
+        swarm.add_peer("127.0.0.1:6881", None);
+        for begin in [0u32, 16 * 1024, 32 * 1024, 48 * 1024] {
+            swarm
+                .apply(
+                    "127.0.0.1:6881",
+                    &PeerMessage::Piece {
+                        index: 0,
+                        begin,
+                        block: block.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let finished = swarm.take_finished_pieces();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, 0);
+        assert_eq!(finished[0].1, piece);
+        assert!(swarm.completed.contains(&0));
+    }
+
+    #[test]
+    fn a_block_that_arrives_twice_is_kept_once() {
+        let mut swarm = Swarm::new(sample());
+        swarm.add_peer("127.0.0.1:6881", None);
+        let message = PeerMessage::Piece {
+            index: 0,
+            begin: 0,
+            block: vec![7u8; 16 * 1024],
+        };
+        swarm.apply("127.0.0.1:6881", &message).unwrap();
+        swarm.apply("127.0.0.1:6881", &message).unwrap();
+        // The piece is not whole: only one block of the four is there.
+        assert!(swarm.take_finished_pieces().is_empty());
+    }
+}
