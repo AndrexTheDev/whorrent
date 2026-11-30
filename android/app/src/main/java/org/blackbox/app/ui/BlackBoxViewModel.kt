@@ -13,8 +13,6 @@ import org.blackbox.app.PrivacyLevel
 import org.blackbox.app.BlackBoxRepository
 import org.blackbox.core.SearchHit
 import org.blackbox.core.SelfTestReport
-import org.blackbox.core.StandardSessionInfo
-import org.blackbox.core.StandardTorrentStatus
 
 /** View model that binds the UI to the native engine. */
 class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel() {
@@ -54,21 +52,6 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
 
     /** The reason why the last self test did not answer. */
     val selfTestFailure = repository.selfTestFailure
-
-    /**
-     * The torrents of the standard mode of BitTorrent.
-     *
-     * The standard mode is a **public** network: the tracker and the
-     * peers of the swarm see the address of the client.  Its state is
-     * kept apart from the state of the private transfers.
-     */
-    val standardTorrents = repository.standardTorrents
-
-    /** The session of the standard mode, `null` while it is not started. */
-    val standardSession = repository.standardSession
-
-    /** The reason why the last command of the standard mode was refused. */
-    val standardFailure = repository.standardFailure
 
     /** The report of the last self test. */
     private val _selfTest = MutableStateFlow<SelfTestReport?>(null)
@@ -140,50 +123,6 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
     fun wipeStore() {
         viewModelScope.launch { repository.wipeStore() }
     }
-
-    /**
-     * Start the standard mode of BitTorrent.
-     *
-     * The mode is public: the tracker and the peers of the swarm see the
-     * address of the client.  The interface shows the warning of the
-     * core next to the transfers of the mode.
-     */
-    fun startStandard(port: Int = 0, seed: Boolean = true) {
-        viewModelScope.launch { repository.startStandard(port, seed) }
-    }
-
-    /** Stop the standard mode of BitTorrent. */
-    fun stopStandard() {
-        viewModelScope.launch { repository.stopStandard() }
-    }
-
-    /** Add a torrent of the standard mode by magnet link. */
-    fun addStandardMagnet(magnet: String) {
-        viewModelScope.launch { repository.addStandardMagnet(magnet) }
-    }
-
-    /** Add a torrent of the standard mode by its document. */
-    fun addStandardFile(document: ByteArray) {
-        viewModelScope.launch { repository.addStandardFile(document) }
-    }
-
-    /** Pause a torrent of the standard mode. */
-    fun pauseStandard(infoHash: String) {
-        viewModelScope.launch { repository.pauseStandard(infoHash) }
-    }
-
-    /** Resume a torrent of the standard mode. */
-    fun resumeStandard(infoHash: String) {
-        viewModelScope.launch { repository.resumeStandard(infoHash) }
-    }
-
-    /** Remove a torrent of the standard mode. */
-    fun removeStandard(infoHash: String) {
-        viewModelScope.launch { repository.removeStandard(infoHash) }
-    }
-
-    /** The warning of the standard mode. */
-    fun standardWarning(): String = repository.standardWarning()
 
     /** Run the adversarial self test. */
     fun runSelfTest() {

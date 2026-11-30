@@ -70,46 +70,6 @@ object BlackBoxNative {
      */
     external fun nativeWipe(handle: Long): String
 
-    /**
-     * Start the standard mode of the engine.
-     *
-     * The standard mode speaks the **public** protocol of BitTorrent: the
-     * trackers and the peers of a swarm see the address of the client and
-     * the content of the swarm is public to everybody who knows its
-     * identifier.  The client shows the warning of the core next to the
-     * mode; the warning is asked for with [nativeStandardWarning].
-     */
-    external fun nativeStandardStart(handle: Long, configJson: String): String
-
-    /** Stop the standard mode of the engine. */
-    external fun nativeStandardStop(handle: Long): String
-
-    /** Add a torrent of the standard mode by magnet link. */
-    external fun nativeStandardAdd(handle: Long, magnet: String): String
-
-    /** Add a torrent of the standard mode by its document. */
-    external fun nativeStandardAddFile(handle: Long, document: ByteArray): String
-
-    /** List the torrents of the standard mode. */
-    external fun nativeStandardList(handle: Long): String
-
-    /** Pause a torrent of the standard mode. */
-    external fun nativeStandardPause(handle: Long, infoHash: String): String
-
-    /** Resume a torrent of the standard mode. */
-    external fun nativeStandardResume(handle: Long, infoHash: String): String
-
-    /** Remove a torrent of the standard mode. */
-    external fun nativeStandardRemove(handle: Long, infoHash: String): String
-
-    /**
-     * The warning of the standard mode.
-     *
-     * The words come from the core, so that every version of the client
-     * says the same thing about what the standard mode gives away.
-     */
-    external fun nativeStandardWarning(): String
-
     /** Version of the native core. */
     external fun nativeVersion(): String
 }

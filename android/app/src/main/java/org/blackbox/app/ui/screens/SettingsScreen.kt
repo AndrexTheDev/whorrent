@@ -172,10 +172,25 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
             LabelValue("Native core", viewModel.nativeVersion())
             LabelValue("Engine", if (running) "running" else "stopped")
             LabelValue("Tor / VPN / proxy", "not used")
+            LabelValue("Public BitTorrent network", "never contacted")
             Text(
                 text = "BlackBox - anonymous torrents replaces external anonymity infrastructure " +
                     "with protocol level privacy: blind metadata search, private routing and " +
                     "blinded storage.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            // The client speaks one network, the private overlay of
+            // BlackBox.  The screen says so, because a user that knows
+            // the public network of BitTorrent has to know that the
+            // tracker of a public swarm is never asked: the tracker
+            // would see the address of the client.
+            Text(
+                text = "The client speaks one network: the private overlay of BlackBox.  The " +
+                    "public network of BitTorrent is never contacted, so no tracker and no peer " +
+                    "of a public swarm ever sees your address.  A magnet link of the public " +
+                    "network is resolved inside the overlay.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp)

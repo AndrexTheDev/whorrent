@@ -23,20 +23,24 @@ before you rely on any of it.
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
   intro animation as the application.
-* A **standard mode** that speaks the ordinary, public protocol of
-  BitTorrent, so that the client can join a public swarm.  It is a second
-  mode next to the private one, and it is labelled honestly: see
-  [The two modes](#the-two-modes).
+* **One network.**  The client speaks the private overlay of BlackBox and
+  nothing else: it never asks a tracker of the public network, never joins
+  the public distributed hash table and never connects to a peer of a public
+  swarm.  See [The one network](#the-one-network).
+* A **roadmap** that says what comes next and in which order.  The order
+  is the order of the promise: a gap in the anonymity of the overlay comes
+  before a gap in its completeness, and a text that overstates what the
+  client does comes before both.  See [Roadmap](#roadmap).
 
 ## What it is **not**
 
-* The **private mode is not BitTorrent**.  Its container format, its
-  discovery and its transport are private; no other client can join it.
-* The **standard mode is not anonymous**.  It is the public protocol of
-  BitTorrent: the tracker and the peers of a swarm see the address of the
-  client, and the content of the swarm is public to everybody who knows
-  its identifier.  It is a separate mode and the interface says so next to
-  every transfer of it.
+* It is **not** a client of the public network of BitTorrent.  The tracker
+  of a public swarm and the peers of that swarm see the address of the
+  client, and the content of a public swarm is public to everybody who
+  knows its identifier.  A client that keeps the promise of this project
+  cannot speak that protocol, so it does not speak it at all.
+* The **container format of the overlay is private**.  Its discovery, its
+  transport and its format are private; no other client can join it.
 * It does **not** use Tor, a VPN, a proxy or any other classical anonymity
   network.  There is no onion routing, no bridge and no exit node.
 * It does **not** guarantee anonymity.  See [Honest limitations](#honest-limitations).
@@ -45,38 +49,38 @@ before you rely on any of it.
 
 ---
 
-## The two modes
+## The one network
 
-The client has two modes and they are **not** mixed.
+The client speaks **one** protocol: the private overlay of BlackBox.
 
-| | private mode | standard mode |
+| | the overlay of BlackBox | the public network of BitTorrent |
 |---|---|---|
-| network | the private overlay | the public swarm of BitTorrent |
+| network | the private overlay | the public swarm |
 | container | private, blinded on the disk | ordinary, plain text on the disk |
 | discovery | blind search over two shards | tracker (BEP 3 / BEP 15) and the table (BEP 5) |
 | peers | compiled private route | ordinary peer protocol (BEP 3) |
 | metadata | the descriptor of the content | the info dictionary of the torrent (BEP 9) |
 | anonymity | the promise of the overlay | **none** |
+| in this client | **yes** | **never contacted** |
 
-The standard mode is implemented in Rust, without a GPL library: a bounded
-bencode decoder, an own SHA-1, the parser of the `.torrent` file, the
-magnet links, the handshake and the messages of the peer protocol, the
-extended handshake of BEP 10, the HTTP and UDP trackers, the metadata
-extension of BEP 9, the distributed hash table of BEP 5, the swarm and the
-piece store.
+The right column is not an aspiration and not a plan of a later version:
+it is the list of the paths that **do not exist** in the client.  There is
+no tracker client, no distributed hash table, no peer connection to a
+stranger and no piece store of a public swarm anywhere in the source.  The
+pipes that carry the address of a client to somebody who does not know it
+are not closed behind a warning, they are not built.
 
-Two things about the standard mode are true at the same time and both of
-them are said on the screen of the client:
+A magnet link of the public network is still accepted.  The link is mapped
+onto an identifier of the overlay and it is resolved **inside** the
+overlay, with the blind queries of the discovery plane; the operator of a
+public tracker never learns that the link was looked for.
 
-* the **files of a standard torrent are plain text and not blinded**: the
-  peers of the swarm have to be able to read them, and the plan of the
-  content names them,
-* the **address of the client is visible** to the tracker and to the peers
-  of the swarm.
-
-The words of the warning are a constant of the core
-(`engine_standard::STANDARD_MODE_WARNING`), so that every interface says
-the same thing about what the public network gives away.
+The regression that keeps it that way is part of the pipeline:
+`scripts/check-anonymity-claims.py` reads the sources of the product and
+fails when a path that talks to the public network reappears, and
+`scripts/check-anonymity-claims.py` also compares the texts of the
+product with the code, so that no surface can promise something that the
+client does not do.
 
 ---
 
@@ -334,6 +338,7 @@ refused with a reason instead of being silently ignored.
 ## Repository layout
 
 ```text
+ROADMAP.md                 what comes next and in which order
 core/                      Rust workspace
   crates/blackbox-core/    the protocol core (discovery, transport, storage, engine, simulator)
     include/blackbox.h     the header of the C ABI of the core
@@ -349,6 +354,7 @@ tools/build_brand.py       builds every artefact of the brand
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
 scripts/check-abi.py       checks the header of the C ABI against the crate
 scripts/check-annotations.py  proves that the reader of the build log works
+scripts/check-anonymity-claims.py  checks that the sources speak one network and that the texts do not overstate the privacy
 ```
 
 ---
@@ -563,6 +569,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `python3 scripts/check-annotations.py` | the reader of the log of a failed build names the diagnostics of cargo, of the Kotlin compiler and of Gradle: a failure that is only visible as a summary is a failure that nobody can act on |
 | `python3 scripts/check-publish-lockfile.py` | the publisher of the lockfile writes the file of the lock: the versions of the dependencies of a run are published with the run, so that the reader of the run knows which versions produced the artefacts |
 | `python3 scripts/check-abi.py` | the header of the C ABI declares every function that the crate exports: a consumer that reads the header never reads a header that lies about the library |
+| `python3 scripts/check-anonymity-claims.py` | the sources of the product speak one network: no tracker client, no distributed hash table and no peer of a public swarm, and the texts of the project do not overstate the privacy |
 
 ### The C ABI of the core
 
@@ -803,7 +810,7 @@ The same counters are available to the program itself
 `engine::tests::the_wire_overhead_of_a_transfer_stays_small` bounds.
 
 The delay of the mid latency shaping is not part of the measurement — the
-measurement runs with the privacy level `standard`, so the frames are not
+measurement runs with the privacy level `fast`, so the frames are not
 padded and the sender does not wait.
 
 ---
@@ -812,32 +819,33 @@ padded and the sender does not wait.
 
 These are not footnotes, they are the most important part of this document.
 
-1. **The standard mode of BitTorrent is not anonymous.**  It is the public
-   protocol: the tracker of a swarm sees the address of the client and the
-   identifier of the content, and the peers of the swarm see the address of
-   the client.  The content of a public swarm is public to everybody who
-   knows its identifier.  The distributed hash table is not anonymous
-   either: every node that the client asks sees both.  The private overlay
-   of the client is a different network and keeps the promises of the
-   privacy level that the user chose; the two are never mixed, and the
-   interface shows the warning of the standard mode next to every transfer
-   of it.
-2. **The standard mode is a prototype.**  It speaks the ordinary protocol
-   of BitTorrent — the info dictionary of the torrent, the peer messages,
-   the HTTP and UDP trackers, the metadata extension and the distributed
-   hash table — but it is not finished: a tracker that asks for TLS is not
-   asked with a plaintext that it cannot read, the client opens the
-   connections to the peers but does not yet accept the connections of the
-   peers that want to reach it, and the interoperability with the clients
-   of other projects has not been proved by a test against a real swarm.
-   The pieces of a standard torrent are **plain text on the disk**: the
-   peers have to be able to read them.
+1. **The public network of BitTorrent is never contacted.**  The client
+   speaks the private overlay and nothing else: there is no tracker
+   client, no distributed hash table, no connection to a peer of a public
+   swarm and no piece store of a public swarm in the source.  A tracker of
+   a public swarm would see the address of the client and the identifier
+   of the content, and the peers of that swarm would see the address of
+   the client; the content of a public swarm is public to everybody who
+   knows its identifier.  The magnet links of the public network are
+   accepted and resolved **inside** the overlay, so no operator of the
+   public network learns what was looked for.
+2. **The overlay is a prototype.**  It speaks its own protocol: the
+   descriptor of a content, the chunks of that content, the blind queries
+   of the discovery plane and the private routes.  It is not finished: the
+   content distribution is done by a single seeder, there is no swarming
+   and no piece selection, the interoperability with other implementations
+   of the overlay has not been proved, and the deployment needs a
+   directory operator and a set of relays that are not part of this
+   repository.  The [roadmap](#roadmap) names every one of these gaps and
+   the order they are worked on in.
 3. **Absolute anonymity, low overhead and low latency cannot all be
    guaranteed at the same time.**  BlackBox trades bandwidth (fixed size
    frames, multi hop routes) and latency (jitter, relay chains) for a smaller
    amount of metadata leakage.  A configuration that is fast is also more
-   observable.  The privacy level in the settings (`standard`, `balanced`,
-   `paranoid`) makes that trade-off explicit, it does not remove it.
+   observable.  The privacy level in the settings (`fast`, `balanced`,
+   `paranoid`) makes that trade-off explicit, it does not remove it.  The
+   weakest level is called `fast` and not `standard`: the word belonged to
+   the public mode of BitTorrent that this client does not have.
 4. **This is not production ready anonymity.**  The protocol has never been
    reviewed by an independent cryptographer, the implementation has only been
    tested against its own adversary model, and side channels (timing, memory
@@ -868,11 +876,12 @@ These are not footnotes, they are the most important part of this document.
    relays; the client part of the protocol does not change.
 9. **The index operator learns the timing and the size of every query.**
    Blind queries hide the keyword, not the traffic pattern.
-10. **The content distribution of the private overlay is not implemented.**
+10. **The content distribution of the overlay is not implemented.**
    There is no swarming, no piece selection and no incentive mechanism
-   there; a single seeder serves the chunks.  The standard mode has a
-   swarm and a piece selection, but it has them in the public network and
-   without any anonymity.
+   there; a single seeder serves the chunks.  A swarm is not only a
+   technical question: a swarm of the public network would give the
+   address of the client to every peer of it, so a swarm of the overlay
+   has to be built first.
 11. **The blinded store protects the metadata, not the running memory.**  A
    process dump of the running client contains the cleartext of the current
    transfer.
@@ -958,6 +967,49 @@ These are not footnotes, they are the most important part of this document.
 
 ---
 
+## Roadmap
+
+The full roadmap is [`ROADMAP.md`](ROADMAP.md).  It says what comes next
+and **in which order**, and the order is the order of the promise of the
+project:
+
+1. **A gap in the promise comes first.**  Everything that weakens the
+   anonymity of the overlay is ahead of everything that makes the client
+   more capable.
+2. **A gap in the truth comes before a gap in the protocol.**  A text that
+   overstates what the client does is worse than a missing feature: the
+   user believes in a privacy that the client does not have.  The public
+   network of BitTorrent is therefore not part of the client at all, and
+   the texts of the project say so.
+
+| | What is next | Why it is next |
+|---|---|---|
+| **1. The promise of the overlay stays true** | the receiver of a route is hidden behind a rendezvous point | the directory, the index and every sender know the receiver today |
+| | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
+| | a relay only forwards to the nodes of its own routing table | a relay can be used to reach an arbitrary address today |
+| | the first hop of the reply path is checked | a peer can make a node emit a packet to an arbitrary address today |
+| | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
+| | a single server PIR with client hints | the split PIR needs two operators that must not collude |
+| | an independent review of the protocol | nobody outside the project has read it |
+| **2. The overlay gets complete** | a swarm of the overlay | a single seeder serves the chunks today |
+| | an overlay that runs somewhere else | the overlay of the demonstration is simulated |
+| | a magnet link of the public network that is resolved without the index | the link is mapped onto an identifier of the overlay today |
+| | a deployment of the directory, of the shards and of the relays | the client part of the protocol exists, the operators do not |
+
+The items of the second group make the overlay more capable, and **none of
+them may open a path to the public network**.  A client that wants to join
+a public swarm has to become a different client, with a different promise
+and a different name.
+
+The pipeline checks that the texts of the project do not contradict each
+other and that the code does not contradict them either:
+`python3 scripts/check-anonymity-claims.py` fails when a path that talks
+to the public network reappears in the sources of the product, when a
+surface stops saying that the public network is never contacted, or when a
+text claims something that the client does not do.
+
+---
+
 ## Privacy properties (and what they are worth)
 
 | Property | How | Limit |
@@ -974,9 +1026,9 @@ These are not footnotes, they are the most important part of this document.
 | A peer cannot make a node work for an unbounded time | the reply path and the onion are bounded (16 hops) | the first hop of the reply path is still a host of the choice of the peer |
 | A peer cannot inject markup into the console | every value of the core is put into the page as text | the reason of a failure is still shown to the user, so a peer can write an arbitrary text into it |
 
-The table above is about the **private mode**.  The standard mode has none
-of these properties: it is the public protocol of BitTorrent, and the
-only promise it makes is the promise of the protocol itself.
+The table above is about the **overlay**.  The public network of
+BitTorrent has none of these properties, and that is the reason why the
+client does not speak it.
 
 ---
 

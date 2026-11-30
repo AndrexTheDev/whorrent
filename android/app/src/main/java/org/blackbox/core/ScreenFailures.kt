@@ -38,16 +38,6 @@ enum class FailureTopic {
 
     /** The self test that did not answer. */
     SELF_TEST,
-
-    /**
-     * The standard mode of BitTorrent that did not start or that refused
-     * a command.
-     *
-     * The standard mode is a separate subject: a failure of the public
-     * network must not say on the screen of the private transfers that
-     * the private transfers failed.
-     */
-    STANDARD,
 }
 
 /**

@@ -1,0 +1,337 @@
+# The roadmap of BlackBox - anonymous torrents
+
+This document says what comes next and **in which order**.  The order is
+not a wish list: it is the order of the promise of the project.
+
+The promise is this: *the metadata lookup and the data transfer must not
+reveal who is talking to whom — not to the index, not to the peers and not
+to the network operator.*
+
+Two rules decide the order of every item below.
+
+1. **A gap in the promise comes first.**  Everything that weakens the
+   anonymity of the overlay is ahead of everything that makes the client
+   more capable.
+2. **A gap in the truth comes before a gap in the protocol.**  A text that
+   overstates what the client does is worse than a missing feature: the
+   user believes in a privacy that the client does not have.  The public
+   network of BitTorrent is therefore not part of the client at all, and
+   every surface of the project says so.
+
+The [Honest limitations](README.md#honest-limitations) of the README
+describe what is true **today**.  This document describes what is **next**.
+The two are read together, and the pipeline checks that they do not
+contradict each other (`scripts/check-anonymity-claims.py`).
+
+---
+
+## The decision that shapes this roadmap
+
+The client used to carry a second mode: the ordinary, public protocol of
+BitTorrent, with its trackers, its distributed hash table and its
+connections to the peers of a public swarm.  That mode was honest about
+what it was — it said, on every screen that offered it, that it was **not
+anonymous** — but honesty is not a protection.
+
+A tracker of a public swarm learns the address of the client and the
+identifier of the content.  Every peer of a public swarm learns the
+address of the client.  A node of the public distributed hash table learns
+both.  These are not edge cases of a mode, they are the way that protocol
+works, and there is no setting of the client that turns them off.
+
+So the public path was not labelled and kept: it was **removed**.  There is
+no tracker client, no distributed hash table, no peer connection to a
+stranger and no piece store of a public swarm anywhere in the source of the
+product, and the public network of BitTorrent is never contacted.  The
+pipes that carry the address of a client to somebody who does not know it
+are not closed behind a warning, they are not built.
+
+What replaces it is not a warning but a path:
+
+* a magnet link of the public network is **accepted** and mapped onto an
+  identifier of the overlay,
+* it is resolved **inside** the overlay, with the blind queries of the
+  discovery plane, so that the operator of a public tracker never learns
+  what was looked for,
+* the content travels over a compiled private route and is blinded on the
+  disk, like every other content of the overlay.
+
+The rule that keeps the public path closed is in the pipeline:
+`scripts/check-anonymity-claims.py` reads the sources of the product and
+fails when a path to the public network reappears, and it compares the
+texts of the project with the code, so that no surface can promise
+something that the client does not do.
+
+---
+
+## 1. The promise of the overlay stays true
+
+These are the places where the overlay is not yet what it says it is.
+Every one of them is a hole in the promise of the project, and every one
+of them is closed before anything is made more capable.
+
+### 1.1 The receiver of a route is not hidden
+
+The private route is sealed to the publisher and to the directory, but the
+directory has to open it to hand it out to a sender, and the exit of the
+route *is* the receiver, with its address and its public key.  The slot of
+the index names the provider as well.  The directory and the index
+therefore know whom they serve, and every sender knows whom it downloads
+from.
+
+**What it needs.**  A rendezvous point instead of the exit of the route:
+the sender answers to a point that the receiver keeps to itself, and the
+route ends at the rendezvous and not at the receiver.
+
+**How it is proved.**  A new adversarial scenario that watches the
+directory and the index for the address of the receiver, and the
+`liveness_leak` scenario extended to the rendezvous: the client never
+contacts the destination directly.
+
+### 1.2 The directory accepts a route from everybody
+
+A route is accepted from every publisher that can seal a blob, so an
+attacker may fill the registry with useless routes.  The registry is
+bounded (number of routes, number of routes per publisher, number of
+bytes), so the damage is bounded and the memory of the directory stays
+finite — but a determined attacker with many identities can still push
+legitimate routes out.
+
+**What it needs.**  A directory that authenticates its publishers: a
+rendezvous point with an identity infrastructure, or a proof of work that
+costs the attacker more than the honest publisher.
+
+**How it is proved.**  The `route_flood` scenario grows: it has to show
+that the honest publishers keep their places under a flood that is
+authenticated as well.
+
+### 1.3 A relay can be used to reach an arbitrary address
+
+The next hop of a layer travels inside the header of the onion, and every
+node publishes its public key, so anybody can build a layer that makes a
+relay forward a packet to a host of the choice of the attacker.  The size
+of such a packet is bounded by the size of a datagram, so there is no
+amplification — but a node that forwards to addresses it does not know can
+be used to reach hosts that are not part of the network.
+
+**What it needs.**  A relay that only forwards to the nodes of its own
+routing table.
+
+**How it is proved.**  A new scenario: a packet whose next hop is not a
+node of the network is dropped, and the drop is counted like every other
+packet that cannot be handed over.
+
+### 1.4 The first hop of the reply path is not checked
+
+The reply path is part of the request, so the peer decides where the
+answer starts.  The receiver cannot verify that the peer really owns that
+host, so a request can be used to make the node emit a packet to an
+arbitrary address.
+
+**What it needs.**  The first hop of the reply path is checked against the
+routing table of the node, and a hop that is not in the table is refused
+with a reason.
+
+**How it is proved.**  A new scenario next to `reply_path_flood`: a reply
+path whose first hop is a host that is not a node of the network is
+refused.
+
+### 1.5 The blinded store protects the disk and not the memory
+
+A process dump of the running client contains the cleartext of the
+current transfer.  The store on the disk is blinded, the memory is not.
+
+**What it needs.**  The cleartext of a chunk is released as soon as it is
+written, and the buffers that hold it are wiped when they are dropped.
+
+**How it is proved.**  A new scenario that reads the memory of the
+process after a transfer and looks for the cleartext of a known chunk.
+
+### 1.6 The discovery plane is not a single server PIR
+
+The keyword index is split over **two** independent shards.  The two
+operators must not collude, and the single operator fallback hashes the
+keyword, which protects the keyword but not the query pattern.  A
+configuration that asks for fewer than two shards is refused with a
+reason, and a single server lattice PIR with client hints is **not**
+implemented: the code returns `unsupported` instead of pretending
+otherwise.
+
+**What it needs.**  A single server PIR with client hints, so that one
+operator is enough and the operator cannot correlate the queries by the
+number of the shard that was chosen.
+
+**How it is proved.**  The algebra of the new scheme is proved over
+`GF(2^8)` like the split scheme, and the single operator fallback is
+removed when it is in place.
+
+### 1.7 Nobody outside the project has read the protocol
+
+The protocol has never been reviewed by an independent cryptographer, and
+the implementation has only been tested against its own adversary model.
+Side channels (timing, memory access patterns, the behaviour of the
+operating system) are not covered.
+
+**What it needs.**  An independent review of the protocol and of the
+implementation, and a description of the adversary model that is precise
+enough to be disagreed with.
+
+**How it is proved.**  A review that is published, and the scenarios of
+the self test extended to the side channels that the review names.
+
+### 1.8 The first hop of the route sees the address of the client
+
+A safety route hides the sender from the *receiver*, not from the
+operator that observes the first packet.  Without a network level
+anonymiser, the local operator learns that *somebody* talked to
+*somebody*.  This is a property of every onion routing scheme, and the
+project does not pretend otherwise: the first hop is the weak point of
+the promise.
+
+**What it needs.**  Either a network level anonymiser in front of the
+client, or an explicit statement of what the promise covers: that the
+promise is about the index, the peers and the relays of the overlay, and
+not about the operator of the local network.
+
+**How it is proved.**  The statement of the promise in the README and in
+the interface of the client names the operator of the first hop as an
+observer, and the adversarial scenarios of the self test say which of the
+observers they model.
+
+---
+
+## 2. The one network stays one network
+
+These items make the overlay more useful **without** opening a path to the
+public network.  They are the work that the removed mode would have
+needed, done in the only way that keeps the promise.
+
+### 2.1 A magnet link of the public network needs the index to resolve it
+
+A magnet link of the public network is mapped onto an identifier of the
+overlay today: the bytes of the `btih` field are hashed with SHA3-512, and
+the result is the content id of the overlay.  The transfer then needs a
+provider for that content id, and the provider is found in the cache of
+the last search or in the slot of the index.  A user who pastes a link
+that the overlay does not know gets a transfer that fails with a reason.
+
+**What it needs.**  A lookup of a content id in the discovery plane that
+does not need a prior search: the content id is not a secret — it is in
+the link that the user pasted — so the lookup does not leak anything that
+the client does not already know, and it can be asked without a keyword.
+
+**How it is proved.**  A regression that pastes a magnet link of the
+public network into an engine that never searched for anything, and a
+transfer that starts when the overlay knows the content.
+
+### 2.2 The alias of a public magnet link is not part of the descriptor
+
+A provider of the overlay publishes a content under the identifier of the
+overlay.  A user who knows the content by the identifier of the public
+network cannot ask for it by that name, because the alias is not carried
+by the descriptor: the descriptor is sealed to the secret of the magnet
+and the provider cannot claim an alias that another provider claims as
+well.
+
+**What it needs.**  The alias of the public network is part of the
+descriptor, it is covered by the content id, and a provider that claims an
+alias that is taken is refused with a reason.
+
+**How it is proved.**  Two providers that claim the same alias: the
+second one is refused, and the content id of the first one does not change
+when the second one tries.
+
+### 2.3 The content of the overlay cannot be published by anybody
+
+The overlay of the demonstration serves a catalogue that is fixed in the
+code.  There is no way for a publisher outside of the project to put a
+content into the network, so there is no network to join.
+
+**What it needs.**  A publishing path: a provider announces a descriptor
+to the directory, the directory hands the descriptor to the senders that
+know the content id, and the descriptor is sealed to the secret of the
+magnet of the publisher.
+
+**How it is proved.**  A provider outside of the engine publishes a
+content, and a client that knows the magnet link of that content receives
+the chunks of it.
+
+### 2.4 The traffic of the overlay leaks the number of the chunks
+
+The frames are padded and the packets have a fixed size, but the number
+of the packets still leaks how many chunks a transfer has, and the size
+of the answer of the descriptor leaks the size of the content.  An
+observer that counts the packets of a session learns the shape of the
+transfer.
+
+**What it needs.**  Cover traffic: the client sends packets that carry no
+content, so that the number of the packets of a session does not describe
+the transfer that is running inside it.
+
+**How it is proved.**  A scenario that counts the packets of two
+transfers of a different size and shows that the count of the packets is
+the same.
+
+---
+
+## 3. The overlay gets complete
+
+These items do not weaken anything.  They make the anonymous network
+usable at a scale that the demonstration does not reach.
+
+### 3.1 The content distribution of the overlay is a single seeder
+
+There is no swarming, no piece selection and no incentive mechanism in the
+overlay: a single seeder serves the chunks.  A swarm is not only a
+technical question: a swarm of the public network would give the address
+of the client to every peer of it, so a swarm of the overlay has to be
+built first, over the private route, with a blind choice of the pieces.
+
+**What it needs.**  A swarm of the overlay: the pieces of a content are
+spread over the peers that hold them, and the choice of the pieces is
+blind in the same way as the choice of the keyword is.
+
+### 3.2 The overlay of the demonstration is simulated
+
+The default configuration starts an in-process overlay (directory, seeder,
+relays), so that the application is usable without external
+infrastructure.  A real deployment needs a directory operator, the
+operators of the shards of the index and a set of relays.  The client part
+of the protocol does not change.
+
+**What it needs.**  A deployment of the directory, of the shards and of
+the relays, and a client that talks to an overlay that runs somewhere else.
+
+### 3.3 The operators of the shards are not deployed
+
+The split PIR needs **two** operators that do not collude, and the
+repository contains the client and the algebra, not the operators.  A
+deployment that runs both shards under one roof has the privacy of a
+single operator, and the client cannot tell the difference.
+
+**What it needs.**  A description of the operator that says what it may
+and may not see, and a way to run the two shards under different owners.
+
+**How it is proved.**  The audit of the deployment, and a client that
+refuses a configuration whose shards share an owner.
+
+---
+
+## What is not on this list
+
+* **A classical anonymity network.**  There is no Tor, no VPN and no
+  proxy, and none of them is planned: the privacy comes from the
+  protocol itself, and the protocol is the thing that is built here.
+* **A public BitTorrent mode.**  The public network of BitTorrent gives
+  the address of the client to a tracker and to every peer of a swarm.
+  A client that wants that has a different promise, a different name and
+  a different repository; it does not belong in this one.
+* **A tracker of the public network behind a relay.**  A relay in front of
+  a tracker hides the address of the client from that tracker and not
+  from the operator of the relay, and the content that is looked for is
+  still named to the tracker.  That is a weaker promise than the one of
+  this project, and it is not this promise.
+* **An anonymity claim for the overlay that is not proved.**  Every
+  property of the client is claimed in the README next to the limit that
+  it has, and the properties that are not proved are named as gaps in the
+  first section of this roadmap.

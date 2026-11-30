@@ -38,6 +38,40 @@ test.describe('BlackBox core in the browser', () => {
         expect(failures).toEqual([]);
     });
 
+    test('the console says that the public network is never contacted', async ({ page }) => {
+        // The rendered text is read with its whitespace collapsed: the
+        // width of the window decides where the lines of the page
+        // break, and the words of the page do not depend on it.
+        const text = async (selector) =>
+            (await page.locator(selector).innerText()).replace(/\s+/g, ' ');
+
+        // The console drives the private overlay, and it has to say so:
+        // the public network of BitTorrent is never contacted, because a
+        // tracker and the peers of a public swarm would see the address
+        // of the client.
+        await page.locator('.tab[data-tab="privacy"]').click();
+        const privacy = await text('#panel-privacy');
+        expect(privacy).toContain('private overlay');
+        expect(privacy).toContain('never contacted');
+        expect(privacy).toContain('see your address');
+
+        await page.locator('.tab[data-tab="settings"]').click();
+        const about = await text('#settings-about');
+        expect(about).toContain('private overlay');
+        expect(about).toContain('never contacted');
+        expect(about).toContain('sees your address');
+
+        // The console offers no public mode: the privacy level that
+        // offers the least privacy is called `fast`, and not `standard`,
+        // because the word belonged to the public mode of BitTorrent.
+        const body = await text('body');
+        expect(body).not.toContain('standard mode');
+        const levels = (await page.locator('#privacy-level option').allTextContents())
+            .join(' ');
+        expect(levels).toContain('fast');
+        expect(levels).not.toContain('standard');
+    });
+
     test('the engine starts and reports its privacy level', async ({ page }) => {
         await expect(page.locator('#engine-state')).toHaveText('ready');
         await expect(page.locator('#core-version')).toContainText('core ');

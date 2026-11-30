@@ -25,6 +25,7 @@
     </a>
     <nav class="site-nav" aria-label="Sections">
         <a href="#layers">How it works</a>
+        <a href="#network">The network</a>
         <a href="#clients">The clients</a>
         <a href="#limits">Limits</a>
         <a class="site-nav__console" href="./index.html">QA console</a>
@@ -48,6 +49,11 @@
         <p class="hero__note">
             No Tor, no VPN, no proxy: the privacy comes from the protocol
             itself.
+        </p>
+        <p class="hero__note">
+            The client speaks one network: its own private overlay.  The
+            public network of BitTorrent is never contacted, so no tracker
+            and no peer of a public swarm ever sees your address.
         </p>
     </section>
 
@@ -95,6 +101,44 @@
         </div>
     </section>
 
+    <section class="section" id="network">
+        <h2>One network, and it is private</h2>
+        <p class="section__lead">
+            The client has no second mode and no public fallback.  Every
+            byte that it sends travels over the private overlay.
+        </p>
+        <div class="cards">
+            <article class="card">
+                <h3>What the overlay keeps</h3>
+                <p>
+                    The content travels over a compiled private route, the
+                    metadata is looked up with blind queries and the files
+                    are blinded on the disk.  The relays, the peers and the
+                    network operator do not learn who is talking to whom.
+                </p>
+            </article>
+            <article class="card">
+                <h3>What the client never does</h3>
+                <p>
+                    It never asks a tracker of the public network, never
+                    joins the public distributed hash table and never
+                    connects to a peer of a public swarm.  Those three
+                    paths are the ones that hand the address of a client
+                    to a stranger, so they do not exist in the client.
+                </p>
+            </article>
+            <article class="card">
+                <h3>What a magnet link does</h3>
+                <p>
+                    A magnet link of the public network is accepted and
+                    mapped onto an identifier of the overlay.  The link is
+                    resolved inside the overlay, so the operator of a
+                    public tracker never learns what was looked for.
+                </p>
+            </article>
+        </div>
+    </section>
+
     <section class="section" id="clients">
         <h2>The clients</h2>
         <div class="cards">
@@ -133,9 +177,13 @@
         </p>
         <ul class="limits">
             <li>
-                BlackBox - anonymous torrents is <strong>not</strong> a
-                BitTorrent client: the wire protocol is not implemented and
-                the container format is private.
+                The <strong>public network of BitTorrent is never
+                contacted</strong>.  The client does not speak its
+                protocol: a tracker of the public network and the peers of
+                a public swarm see the address of the client, so a client
+                that keeps the promise of this project cannot speak it.
+                The magnet links of the public network are resolved inside
+                the overlay instead.
             </li>
             <li>
                 It does <strong>not</strong> use Tor, a VPN, a proxy or any
@@ -143,11 +191,20 @@
             </li>
             <li>
                 It does <strong>not</strong> guarantee anonymity.  Privacy,
-                overhead and latency cannot all be low at the same time.
+                overhead and latency cannot all be low at the same time,
+                and even the overlay has limits that are written down
+                in the
+                <a class="link" href="https://github.com/AndrexTheDev/blackbox#honest-limitations">README</a>.
             </li>
             <li>
                 It has <strong>not</strong> been audited by an independent
                 party.
+            </li>
+            <li>
+                The <strong>container format of the overlay is
+                private</strong>: no other client can join it, and the
+                content of the overlay is not the content of the public
+                network.
             </li>
         </ul>
     </section>
