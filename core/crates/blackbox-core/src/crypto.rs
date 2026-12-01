@@ -17,6 +17,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::error::{Error, Result};
 
+/// Standard primitives prepared for a future versioned migration. They are
+/// not used by the current protocol or store.
+pub mod standard;
+
 /// Length of a SHA3-256 digest in bytes.
 pub const HASH256_LEN: usize = 32;
 /// Length of a SHA3-512 digest in bytes.

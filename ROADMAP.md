@@ -337,13 +337,20 @@ a weaker algorithm. Migrating the store must keep the old copy recoverable
 until the new one is verified and committed. The exact negotiation and
 migration design still needs review; no new format is implemented yet.
 
+`crypto::standard` now provides isolated standard HMAC-SHA3-512 and bounded
+HKDF-HMAC-SHA3-512 helpers using RustCrypto libraries. They are preparation
+only: no existing protocol, key derivation, chunk proof or store path uses
+them. Their existence does not fix the deployed legacy construction.
+
 **How it is proved.** The regression
 `crypto::tests::legacy_keyed_hash_is_not_standard_hmac_sha3_512` compares
 the current output with independently calculated legacy and standard
 vectors. `tests/legacy_crypto.rs` records compatibility vectors for key
 derivation, descriptor and store keys, chunk proofs and journal masking.
-A replacement also needs published standard vectors and authenticated
-negotiation, migration, interruption and interoperability tests.
+`tests/standard_crypto.rs` checks a published HMAC vector, independently
+cross-checked HKDF output and expansion boundaries. Activating a replacement
+still needs authenticated negotiation, migration, interruption and
+interoperability tests and independent review.
 
 ---
 
