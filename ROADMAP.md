@@ -299,9 +299,11 @@ by default; `bind_allowing_direct_ip_exposure` explicitly permits a direct
 socket, whose packets expose the source IP to the next hop. `net::resolve`
 accepts IP literals only; `resolve_allowing_local_dns` explicitly permits
 system hostname resolution. These Rust API behavior changes do not cover
-raw sockets or provide a system kill switch. The opted-in UDP reader also
-currently has no shutdown signal and can retain its socket after drop; it
-needs a separately tested lifecycle fix before real deployment.
+raw sockets or provide a system kill switch. On dropping the last `UdpNet`
+owner, the reader and writer are signalled and joined and their socket
+handles close. Queued packets are not deliberately flushed, but a send
+already racing with shutdown may finish and packets already sent cannot be
+recalled. Shutdown still depends on OS behavior and worker scheduling.
 
 **How it is proved.**  The statement of the promise in the README and in
 the interface of the client names the operator of the first hop as an
