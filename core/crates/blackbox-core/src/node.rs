@@ -541,6 +541,13 @@ pub struct NodeConfig {
     pub private_hops: usize,
     /// Timeout for requests.
     pub request_timeout: Duration,
+    /// Explicitly allow requests using the current revealing reply path.
+    ///
+    /// Defaults to `false`: the answering peer can read this node's identity
+    /// and advertised address. Set to `true` only when the caller accepts
+    /// that disclosure. This guards [`Node::request`] and its helpers, not
+    /// relaying, incoming requests, other transports or all network traffic.
+    pub allow_sender_disclosure: bool,
 }
 
 impl Default for NodeConfig {
@@ -551,6 +558,7 @@ impl Default for NodeConfig {
             safety_hops: 1,
             private_hops: 1,
             request_timeout: Duration::from_secs(5),
+            allow_sender_disclosure: false,
         }
     }
 }
@@ -983,6 +991,9 @@ impl Node {
     }
 
     /// Send a request and wait for the response.
+    ///
+    /// Refused unless [`NodeConfig::allow_sender_disclosure`] is enabled:
+    /// the current reply path exposes the sender to the answering peer.
     pub fn request(
         &self,
         hops: &[RouteHop],
@@ -1004,6 +1015,14 @@ impl Node {
         timeout: Duration,
         wire_version: u8,
     ) -> Result<Message> {
+        // Both compact and legacy requests carry the complete reply path.
+        // Refuse before creating session state, constructing an envelope,
+        // invoking a pump, or handing any packet to the transport.
+        if !self.config.allow_sender_disclosure {
+            return Err(Error::Unsupported(
+                "the reply path exposes the sender's node identity and advertised address; enable allow_sender_disclosure only if you accept this risk".into(),
+            ));
+        }
         if hops.is_empty() {
             return Err(Error::InvalidArgument("a request needs at least one hop".into()));
         }
@@ -1681,6 +1700,7 @@ mod tests {
                     safety_hops: 0,
                     private_hops: 1,
                     request_timeout: Duration::from_secs(2),
+                    allow_sender_disclosure: true, // simulated test network
                 },
                 node_seed,
             )
@@ -2165,11 +2185,68 @@ mod tests {
                 safety_hops: 0,
                 private_hops: 1,
                 request_timeout: Duration::from_secs(2),
+                allow_sender_disclosure: true, // capturing test transport
             },
             node_seed,
         )
         .expect("the node is built");
         (Arc::new(node), net)
+    }
+
+    #[test]
+    fn sender_disclosure_is_refused_by_default_before_any_packet_or_session() {
+        let net = CapturingNet::new(NodeAddr::new("127.0.0.1", 42000));
+        let node = Node::new(
+            Arc::new(net.clone()) as Arc<dyn Net>,
+            net.my_addr(),
+            NodeConfig::default(),
+            [17u8; 32],
+        )
+        .expect("the node is built");
+        let (destination, _) = build_capturing_node(18);
+        node.set_directory(destination.identity.info.clone());
+        let pump_called = Arc::new(AtomicBool::new(false));
+        let pump_observer = pump_called.clone();
+        node.set_pump(Arc::new(move || {
+            pump_observer.store(true, Ordering::Relaxed);
+        }));
+        let hops = vec![RouteHop::from(&destination.identity.info)];
+        for version in [0, wire::WIRE_VERSION] {
+            let error = node
+                .request_version(&hops, RequestPayload::DirectoryPing, Duration::from_millis(1), version)
+                .expect_err("a revealing request requires explicit permission");
+            assert!(error.to_string().contains("allow_sender_disclosure"));
+            assert!(net.packets().is_empty());
+            assert!(crate::guard::lock(&node.sessions).is_empty());
+            assert!(crate::guard::lock(&node.pending).is_empty());
+            assert_eq!(node.stats().messages_sent, 0);
+        }
+        for result in [
+            node.refresh_routing_table().map(|_| ()),
+            node.fetch_private_route([1u8; 32]).map(|_| ()),
+            node.publish_private_route(1).map(|_| ()),
+        ] {
+            let error = result.expect_err("directory helpers must respect the same guard");
+            assert!(error.to_string().contains("allow_sender_disclosure"));
+        }
+        assert!(!pump_called.load(Ordering::Relaxed));
+        assert!(net.packets().is_empty());
+        assert!(node.private_route().is_none());
+        assert!(crate::guard::lock(&node.sessions).is_empty());
+        assert!(crate::guard::lock(&node.pending).is_empty());
+    }
+
+    #[test]
+    fn explicit_sender_disclosure_permission_allows_legacy_requests_to_be_sent() {
+        let (node, net) = build_capturing_node(19);
+        let (destination, _) = build_capturing_node(20);
+        let hops = vec![RouteHop::from(&destination.identity.info)];
+        // The capturing transport never responds. The opt-in permits a send;
+        // it does not promise successful delivery or sender anonymity.
+        let _ = node.request(&hops, RequestPayload::DirectoryPing, Duration::ZERO);
+        assert!(!net.packets().is_empty(), "opted-in requests must reach the transport");
+        assert!(crate::guard::lock(&node.sessions).is_empty());
+        assert!(crate::guard::lock(&node.pending).is_empty());
     }
 
     /// A request of a peer with the given reply path.

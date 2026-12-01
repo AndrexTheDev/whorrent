@@ -217,6 +217,7 @@ fn overlay_for_the_blind_query(shards: usize) -> (SimNetwork, Vec<Arc<Node>>, Ve
         safety_hops: 2,
         private_hops: 1,
         request_timeout: Duration::from_secs(4),
+        allow_sender_disclosure: true, // tests use a simulated network
     };
     // Nine nodes: the directory, the shards, the client and the relays.
     // The relays are the ones that carry the blind query, so there is
@@ -503,6 +504,7 @@ fn the_client_refuses_to_ask_a_shard_without_a_relay() {
         safety_hops: 2,
         private_hops: 1,
         request_timeout: Duration::from_secs(4),
+        allow_sender_disclosure: true, // tests use a simulated network
     };
     let mut nodes: Vec<Arc<Node>> = Vec::new();
     for index in 0..3u8 {

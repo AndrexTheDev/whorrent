@@ -315,6 +315,14 @@ rendezvous and not at the sender, and the peer learns neither the node id
 nor the address of the sender.  It is the mirror of item 1.1, and it
 touches the wire format of the request and of the answer.
 
+**Interim guard.** `NodeConfig::default()` refuses outgoing requests with the
+current revealing reply path. Rust callers must explicitly enable
+`allow_sender_disclosure` to send them; the simulated engine and simulated
+QA deliberately do so. This does not redesign the wire format, block relay
+traffic or guard direct transports such as `TcpShard`. It is not an anonymous
+mode or a system-wide kill switch. Adding the configuration field also
+requires existing `NodeConfig` struct literals to be updated.
+
 **How it is proved.**  The regression
 `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender`
 shows what the peer learns today: it captures the packet of the answer
