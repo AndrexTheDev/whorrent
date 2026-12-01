@@ -366,15 +366,16 @@ of the descriptor holds the descriptor, the entries of the chunks live in a
 that is derived from the key of the content and that depends on the
 position of the byte, so a record can be appended without rewriting the
 file and the journal looks like the random data of the pool.  Every entry is
-encrypted on its own and bound to the index of its chunk, so an entry cannot
-be moved to another chunk. Compatible version 0 metadata embeds the chunk
-entries. When it is replaced, the entries are appended and then read back and
-compared in order, including duplicate indices, before the descriptor is
-replaced. An already existing journal causes the migration to be refused
-without changing either file. A failed append or verification may leave a
-partial or inconsistent journal: keep both files and reconcile them rather
-than deleting either blindly. The read-back check does not validate chunk
-contents, detect a backend that lies about reads, or prove durable storage.
+encrypted on its own and bound to the index of its chunk, and the decoded
+index must agree with the authenticated record header. Compatible version 0
+metadata embeds the chunk entries. Migration can resume an existing journal
+only when its authenticated records are an exact prefix of those entries,
+including duplicate indices. It appends the missing entries, then reads back
+and compares every record before replacing the descriptor. A truncated,
+unauthenticated, divergent or longer journal is refused without modifying
+either file; keep both for recovery rather than deleting either blindly. The
+read-back check does not validate chunk contents, detect a backend that lies
+about reads, or prove durable storage.
 
 The filesystem backend writes the encrypted, blinded descriptor to a unique
 file in the same directory, synchronizes that file and renames it over the
@@ -389,10 +390,11 @@ a lock; a custom backend using the default method can still tear writes.
 For a version 0 migration with entries, the filesystem backend now synchronizes
 the staged journal before replacing the descriptor; on Linux and Android it
 also synchronizes the journal's directory before replacement. A failure at
-this barrier leaves the old descriptor and the staged journal in place, and
-blocks automatic retry. On other platforms the directory is not synchronized;
-custom backends can use the default no-op barrier. Regular journal appends do
-not use this migration barrier.
+this barrier leaves the old descriptor and the staged journal in place; a
+later attempt can resume only if the journal is a complete matching prefix.
+On other platforms the directory is not synchronized; custom backends can use
+the default no-op barrier. Regular journal appends do not use this migration
+barrier.
 
 This is **not a proven crash-safe migration**: directory synchronization after
 rename is only attempted on Linux and Android, and persistence depends on the
@@ -843,11 +845,15 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::damaged_existing_metadata_is_not_silently_overwritten` | truncated, unauthenticated or malformed existing metadata is preserved and reported as an error |
 | `storage::tests::borrowed_descriptor_serialization_preserves_the_metadata_layout` | serializing a borrowed descriptor produces the same bytes as the previous owned metadata layout |
 | `storage::tests::authenticated_malformed_journal_entry_is_refused_without_changes` | an authenticated but malformed journal entry is rejected without changing stored files |
-| `storage::tests::legacy_migration_refuses_an_existing_journal_without_modifying_files` | version 0 migration refuses existing journals, including empty ones, and preserves both files |
-| `storage::tests::failed_legacy_journal_appends_keep_the_old_descriptor_and_block_retry` | injected partial appends preserve the old descriptor and prevent an unsafe retry |
+| `storage::tests::legacy_migration_refuses_a_divergent_journal_without_modifying_files` | divergent journals are rejected without altering either file |
+| `storage::tests::legacy_migration_resumes_each_matching_journal_prefix_without_duplicates` | empty, partial and complete valid prefixes resume without duplicating records |
+| `storage::tests::empty_legacy_metadata_can_resume_with_an_empty_journal` | empty legacy metadata and an empty journal can migrate |
+| `storage::tests::migration_refuses_extra_torn_or_unauthenticated_journal_records` | extra, torn and unauthenticated records leave both files intact |
+| `storage::tests::authenticated_journal_header_must_match_the_entry_index` | inconsistent authenticated record headers are refused during reads and migration |
+| `storage::tests::failed_legacy_journal_appends_keep_the_old_descriptor_and_block_retry` | injected torn appends preserve the old descriptor and reject an unsafe retry |
 | `storage::tests::descriptor_write_failures_after_staging_are_not_claimed_crash_safe` | injected descriptor failures demonstrate both preserved and torn old metadata after staging |
 | `storage::tests::filesystem_descriptor_replacement_keeps_the_old_file_on_staging_failure` | staging and rename errors preserve the old filesystem file and clean up the temporary file in the tested cases |
-| `storage::tests::failed_filesystem_staging_preserves_the_legacy_descriptor_and_journal` | a partial filesystem staging failure leaves the legacy descriptor readable and the staged journal intact |
+| `storage::tests::failed_filesystem_staging_preserves_the_legacy_descriptor_and_journal` | a filesystem staging failure leaves the old descriptor and journal intact; a later retry reuses the matching journal |
 | `storage::tests::filesystem_directory_sync_failure_reports_the_visible_replacement` | an injected post-rename sync error reports uncertainty after the new descriptor is visible |
 | `storage::tests::post_rename_sync_failure_can_leave_a_migrated_descriptor_visible` | a migration can return a sync error after the v1 descriptor and journal are already readable |
 | `storage::tests::filesystem_journal_barrier_propagates_errors_and_preserves_bytes` | the filesystem barrier reports a missing journal and leaves an existing journal unchanged |
