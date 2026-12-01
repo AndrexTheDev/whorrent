@@ -22,7 +22,7 @@
 //! JSON document was.
 
 use crate::error::{Error, Result};
-use crate::node::{ChunkData, Message, RequestPayload, ResponsePayload};
+use crate::node::{ChunkBuffers, ChunkData, Message, RequestPayload, ResponsePayload};
 use crate::transport::{NodeAddr, NodeId, NodeInfo, ONION_HOST_LEN};
 
 /// Tag that introduces the compact format.
@@ -323,7 +323,7 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 )));
             }
             let mut offset = 6usize;
-            let mut chunks: Vec<ChunkData> = Vec::with_capacity(count);
+            let mut chunks = ChunkBuffers(Vec::with_capacity(count));
             let mut bytes = 0u64;
             for position in 0..count {
                 // The offset never passes the end of the message, so the
@@ -360,7 +360,7 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 let len = len as usize;
                 let data = raw[offset..offset + len].to_vec();
                 offset += len;
-                chunks.push(ChunkData { index, data });
+                chunks.0.push(ChunkData { index, data });
             }
             if offset != raw.len() {
                 return Err(Error::Protocol(
@@ -369,7 +369,7 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             }
             Ok(Message::Response {
                 request_id,
-                payload: ResponsePayload::Chunks { chunks },
+                payload: ResponsePayload::Chunks { chunks: std::mem::take(&mut chunks.0) },
             })
         }
         KIND_DESCRIPTOR => {
