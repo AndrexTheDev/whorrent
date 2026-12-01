@@ -342,11 +342,16 @@ crash-safe migration. A missing or unknown algorithm version must not
 silently select a weaker algorithm. The existing metadata-layout reader now
 refuses unknown layout versions instead of treating them as version 1, and
 writing refuses to overwrite existing unreadable or unknown-version metadata.
-This is not algorithm versioning or a crash-safe migration: legacy metadata
-without a version still means layout version 0. Migrating the store must keep
-the old copy recoverable until the new one is verified and committed. The
-exact negotiation and migration design still needs review; no new format is
-implemented yet.
+Legacy metadata without a version still means layout version 0. Replacing it
+now refuses an existing journal and stages its entries before writing the new
+descriptor; an interrupted append leaves the old descriptor in place and a
+possibly partial journal that blocks automatic retry. This is a partial
+safeguard, not algorithm versioning or a crash-safe migration: the descriptor
+write can still tear, durable ordering is not guaranteed, and concurrent
+modifications must be serialized externally. Back up the store first.
+A complete migration must keep the old copy recoverable until the new one is
+verified and durably committed. The exact negotiation and migration design
+still needs review; no new format is implemented yet.
 
 `crypto::standard` now provides isolated standard HMAC-SHA3-512 and bounded
 HKDF-HMAC-SHA3-512 helpers using RustCrypto libraries. They are preparation
