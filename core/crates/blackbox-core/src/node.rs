@@ -524,6 +524,16 @@ pub struct NodeStats {
     /// silently and counted here, not answered.
     #[serde(default)]
     pub relays_refused: u64,
+    /// Requests that were refused because answering is disabled.
+    ///
+    /// Answering a request reveals that this node is alive and
+    /// participating, spends cpu and storage on the request of the peer and
+    /// sends the answer over a reply path the peer chose.  Answering
+    /// therefore requires [`NodeConfig::allow_answering`]; a refused request
+    /// is dropped silently and counted here, before its reply path is even
+    /// looked at.
+    #[serde(default)]
+    pub answers_refused: u64,
 }
 
 impl NodeStats {
@@ -567,6 +577,18 @@ pub struct NodeConfig {
     /// onion layers in [`Node::poll_once`]; it is not permission to answer
     /// requests and does not make relaying anonymous.
     pub allow_relaying: bool,
+    /// Explicitly allow this node to answer incoming requests.
+    ///
+    /// Defaults to `false`: an answer reveals that this node is alive and
+    /// participates in the network, the work of the answer is spent on a
+    /// request of the peer, and the answer travels over a reply path the
+    /// peer chose.  Set to `true` only for a simulated network or when the
+    /// operator accepts this participation.  This guards the answering of
+    /// requests in [`Node::poll_once`]; it does not guard relaying
+    /// ([`NodeConfig::allow_relaying`]), outgoing requests
+    /// ([`NodeConfig::allow_sender_disclosure`]) or other transports, and
+    /// it does not make answering anonymous.
+    pub allow_answering: bool,
 }
 
 impl Default for NodeConfig {
@@ -579,6 +601,7 @@ impl Default for NodeConfig {
             request_timeout: Duration::from_secs(5),
             allow_sender_disclosure: false,
             allow_relaying: false,
+            allow_answering: false,
         }
     }
 }
@@ -1370,6 +1393,17 @@ impl Node {
                 payload,
                 wire_version,
             } => {
+                // Answering reveals that this node is alive and
+                // participates: the requester learns it, and the answer is
+                // a packet this node sends over a reply path the requester
+                // chose.  Without explicit permission the request is
+                // dropped silently and counted, before its reply path is
+                // even looked at.
+                if !self.config.allow_answering {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.answers_refused += 1;
+                    return Ok(());
+                }
                 // The reply path is part of the message and therefore chosen
                 // by the peer on the other side.  It is checked before any
                 // work is done: the answer would have to be wrapped into one
@@ -1732,6 +1766,7 @@ mod tests {
                     request_timeout: Duration::from_secs(2),
                     allow_sender_disclosure: true, // simulated test network
                     allow_relaying: true,          // simulated test network
+                    allow_answering: true,         // simulated test network
                 },
                 node_seed,
             )
@@ -2218,6 +2253,7 @@ mod tests {
                 request_timeout: Duration::from_secs(2),
                 allow_sender_disclosure: true, // capturing test transport
                 allow_relaying: true,          // capturing test transport
+                allow_answering: true,         // capturing test transport
             },
             node_seed,
         )
@@ -3050,6 +3086,44 @@ mod tests {
             .filter(|record| record.to == next.identity.info.addr)
             .count();
         assert_eq!(delivered, 0, "nothing reaches the next hop");
+    }
+
+    #[test]
+    fn answering_is_refused_by_default_before_the_reply_path_is_looked_at() {
+        // A node that never opted in must not answer requests: an answer
+        // reveals that the node is alive and participates, the work is
+        // spent on the request of the peer, and the answer travels over a
+        // reply path the requester chose.  The request is dropped silently
+        // and counted, whatever its reply path looks like.
+        let network = SimNetwork::new([67u8; 32]);
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let node = Arc::new(
+            Node::new(Arc::new(handle) as Arc<dyn Net>, addr, NodeConfig::default(), [29u8; 32])
+                .expect("the node is built"),
+        );
+        let peer = build_node(&network, 2);
+        node.add_node(peer.identity.info.clone());
+
+        let sent_before = node.stats().packets_sent;
+        let dropped_before = node.stats().packets_dropped;
+        // A well formed request whose reply path starts at a known node, and
+        // a request with an absurd reply path, are refused the same way: the
+        // policy is checked before the path.
+        let known_path = request_frame(&peer, reply_path_starting_at(&peer.identity.info, 2));
+        let absurd_path = request_frame(&peer, reply_path(MAX_REPLY_PATH + 1));
+        for frame in [known_path, absurd_path] {
+            node.handle_frame(&frame)
+                .expect("a refused request is dropped silently, without an error");
+        }
+        let stats = node.stats();
+        assert_eq!(stats.answers_refused, 2, "both refusals have to be counted");
+        assert_eq!(stats.reply_paths_refused, 0, "the reply path is never looked at");
+        assert_eq!(stats.packets_sent, sent_before, "the refusal must not emit a packet");
+        assert_eq!(
+            stats.packets_dropped, dropped_before,
+            "a policy refusal is not a malformed packet"
+        );
     }
 
     #[test]

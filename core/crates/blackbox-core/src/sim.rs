@@ -360,6 +360,7 @@ fn qa_config(padded: bool) -> NodeConfig {
         request_timeout: Duration::from_secs(4),
         allow_sender_disclosure: true, // QA uses a simulated network
         allow_relaying: true,          // QA uses a simulated network
+        allow_answering: true,         // QA uses a simulated network
     }
 }
 

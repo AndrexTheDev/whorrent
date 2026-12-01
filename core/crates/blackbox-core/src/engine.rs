@@ -644,9 +644,10 @@ impl Engine {
             // not permission or protection for a real network deployment.
             allow_sender_disclosure: true,
             // The simulated overlay only works because its nodes relay for
-            // each other. This is not permission or protection for a real
-            // network deployment.
+            // each other and answer requests. This is not permission or
+            // protection for a real network deployment.
             allow_relaying: true,
+            allow_answering: true,
         };
 
         // The overlay: one directory, one seeder, the index shards and a
