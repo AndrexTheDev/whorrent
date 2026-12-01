@@ -257,15 +257,18 @@ item 1.10 below.
 
 **What is still open.**  A shard that is operated *outside* of the overlay
 and reached over TCP — the protocol of the command line tool
-`blackbox-node search` — still sees the address of the client.  The
+`blackbox-node search` — still sees the source address of the connection.
+The command requires `--allow-direct-ip-exposure` before any hostname
+resolution or connection, but this consent gate does not make it anonymous
+and does not apply to other users of the core `TcpShard` API. The
 operator of such a shard has to be deployed inside the overlay, and the
 deployment of the directory, of the shards and of the relays is the last
 item of the second group.
 
 **How it is proved.**  The regression
-`anonymity::tests::the_blind_query_travels_through_the_overlay` watches
-the shard for the address of the client and finds the address of a relay
-instead, and the keyword that the shard sees is still blind.
+`anonymity::tests::the_blind_query_travels_through_the_overlay` checks the
+immediate source in the simulated network log, not sender anonymity. The
+answering shard can read the sender from the reply path (item 1.10).
 
 ### 1.9 The first hop of the route sees the address of the client
 
