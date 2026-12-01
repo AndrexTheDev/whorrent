@@ -367,9 +367,16 @@ that is derived from the key of the content and that depends on the
 position of the byte, so a record can be appended without rewriting the
 file and the journal looks like the random data of the pool.  Every entry is
 encrypted on its own and bound to the index of its chunk, so an entry cannot
-be moved to another chunk.  A store that was written by the previous
-version keeps its chunks: the entries of the old file are moved to the
-journal when it is replaced.
+be moved to another chunk. Compatible version 0 metadata embeds the chunk
+entries. When it is replaced, the entries are appended before the descriptor
+is replaced; an already existing journal causes the migration to be refused
+without changing either file. A failed append may leave a partial journal:
+keep both files and reconcile them rather than deleting either blindly.
+
+This is **not a crash-safe migration**. A torn descriptor write can still
+lose the old descriptor, and the backend does not guarantee durable write
+ordering. Concurrent changes to the same store must be serialized by the
+caller, including across processes. Keep a backup before migrating.
 
 ### Layer 4 — adaptive mid latency mode
 
@@ -811,6 +818,11 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::an_oversized_chunk_has_its_reconstructed_tail_wiped` | a reconstructed tail is overwritten before truncation, and an oversized stored block still returns the planned chunk |
 | `storage::tests::unsupported_metadata_versions_are_not_read_or_overwritten` | unknown metadata layout versions are refused without altering the descriptor, journal or chunk |
 | `storage::tests::damaged_existing_metadata_is_not_silently_overwritten` | truncated, unauthenticated or malformed existing metadata is preserved and reported as an error |
+| `storage::tests::borrowed_descriptor_serialization_preserves_the_metadata_layout` | serializing a borrowed descriptor produces the same bytes as the previous owned metadata layout |
+| `storage::tests::authenticated_malformed_journal_entry_is_refused_without_changes` | an authenticated but malformed journal entry is rejected without changing stored files |
+| `storage::tests::legacy_migration_refuses_an_existing_journal_without_modifying_files` | version 0 migration refuses existing journals, including empty ones, and preserves both files |
+| `storage::tests::failed_legacy_journal_appends_keep_the_old_descriptor_and_block_retry` | injected partial appends preserve the old descriptor and prevent an unsafe retry |
+| `storage::tests::descriptor_write_failures_after_staging_are_not_claimed_crash_safe` | injected descriptor failures demonstrate both preserved and torn old metadata after staging |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | compatible version 0 metadata remains readable and its chunks survive an uninterrupted migration with no existing journal |
