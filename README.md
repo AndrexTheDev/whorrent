@@ -368,10 +368,13 @@ position of the byte, so a record can be appended without rewriting the
 file and the journal looks like the random data of the pool.  Every entry is
 encrypted on its own and bound to the index of its chunk, so an entry cannot
 be moved to another chunk. Compatible version 0 metadata embeds the chunk
-entries. When it is replaced, the entries are appended before the descriptor
-is replaced; an already existing journal causes the migration to be refused
-without changing either file. A failed append may leave a partial journal:
-keep both files and reconcile them rather than deleting either blindly.
+entries. When it is replaced, the entries are appended and then read back and
+compared in order, including duplicate indices, before the descriptor is
+replaced. An already existing journal causes the migration to be refused
+without changing either file. A failed append or verification may leave a
+partial or inconsistent journal: keep both files and reconcile them rather
+than deleting either blindly. The read-back check does not validate chunk
+contents, detect a backend that lies about reads, or prove durable storage.
 
 The filesystem backend writes the encrypted, blinded descriptor to a unique
 file in the same directory, synchronizes that file and renames it over the
@@ -849,6 +852,8 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::post_rename_sync_failure_can_leave_a_migrated_descriptor_visible` | a migration can return a sync error after the v1 descriptor and journal are already readable |
 | `storage::tests::filesystem_journal_barrier_propagates_errors_and_preserves_bytes` | the filesystem barrier reports a missing journal and leaves an existing journal unchanged |
 | `storage::tests::legacy_migration_waits_for_the_journal_barrier_and_preserves_on_failure` | migration orders appends before the barrier and replacement, and a barrier error preserves the old descriptor and journal |
+| `storage::tests::migration_verifies_every_staged_record_before_replacing_metadata` | missing, reordered, truncated or altered journal records abort migration without replacing the descriptor |
+| `storage::tests::migration_verification_preserves_duplicate_record_and_read_semantics` | all duplicate records survive migration and normal reads still select the last entry for each index |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | compatible version 0 metadata remains readable and its chunks survive an uninterrupted migration with no existing journal |

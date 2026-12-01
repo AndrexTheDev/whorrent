@@ -344,9 +344,12 @@ refuses unknown layout versions instead of treating them as version 1, and
 writing refuses to overwrite existing unreadable or unknown-version metadata.
 Legacy metadata without a version still means layout version 0. Replacing it
 now refuses an existing journal and stages its entries before writing the new
-descriptor; an interrupted append leaves the old descriptor in place and a
-possibly partial journal that blocks automatic retry. This is a partial
-safeguard, not algorithm versioning or a crash-safe migration. The filesystem
+descriptor. It reads back and compares every staged record, including duplicate
+indices, before replacement. A failed append or verification leaves the old
+descriptor in place and may leave a journal that blocks automatic retry. This
+check does not validate chunk contents, prove durability, or protect against a
+backend that lies about its reads. These are partial safeguards, not algorithm
+versioning or a crash-safe migration. The filesystem
 backend synchronizes a temporary encrypted descriptor before renaming it in
 the same directory, but rename semantics depend on the platform and filesystem;
 custom backends may still tear writes. For migrations with entries, the
