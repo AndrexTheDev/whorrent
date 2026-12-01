@@ -1,12 +1,10 @@
 //! Cryptographic primitives used by every BlackBox layer.
 //!
-//! The crate deliberately depends on well reviewed implementations only
-//! (`sha3`, `chacha20poly1305`, `x25519-dalek`) - no custom primitive is
-//! invented here.  Everything is built from three building blocks:
-//!
-//! * SHA3-512 for hashing and integrity checks,
-//! * ChaCha20-Poly1305 (AEAD) for record and frame encryption,
-//! * X25519 for the per hop key agreement of the private routing layer.
+//! The core uses `sha3`, `chacha20poly1305` and `x25519-dalek` for hashing,
+//! encryption and key agreement. However, the existing keyed-hash and
+//! key-derivation code is a custom legacy construction, not standard
+//! HMAC-SHA3-512 or HKDF-HMAC-SHA3-512. Its security has not been
+//! independently reviewed; see [`hmac_sha3_512`] and [`hkdf_sha3_512`].
 
 use std::fmt;
 

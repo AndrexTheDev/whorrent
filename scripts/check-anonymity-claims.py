@@ -271,6 +271,16 @@ REQUIRED_OBSERVERS = {
     ],
 }
 
+# The existing keyed hash is a nonstandard construction. Until a versioned
+# replacement exists, the limitations need to be visible on every privacy
+# surface as well as in the README.
+REQUIRED_CRYPTO_DISCLOSURE = [
+    "README.md",
+    "web/landing.html",
+    "web/index.html",
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt",
+]
+
 # The surfaces that carry the name of the product.
 PRODUCT_SURFACES = [
     "README.md",
@@ -468,6 +478,16 @@ def main():
                 failures.append(
                     f"{relative} does not name '{phrase}': the screen that talks about "
                     "the privacy has to name the observer that the client does not hide"
+                )
+
+    # Do not let the nonstandard keyed hash disappear from privacy surfaces.
+    for relative in REQUIRED_CRYPTO_DISCLOSURE:
+        text = plain(read(relative), relative.endswith(".html")).lower()
+        for phrase in ["not standard hmac-sha3-512", "not been independently reviewed"]:
+            if phrase not in text:
+                failures.append(
+                    f"{relative} does not say '{phrase}': the legacy keyed hash "
+                    "and its review status must be disclosed"
                 )
 
     # Every surface that carries the product carries the name of the

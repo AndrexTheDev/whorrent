@@ -226,6 +226,12 @@
                 <a class="link" href="https://github.com/AndrexTheDev/whorrent#honest-limitations">README</a>.
             </li>
             <li>
+                The legacy keyed hash used for key derivation and chunk
+                proofs is not standard HMAC-SHA3-512. Its security has not
+                been independently reviewed; replacing it requires a
+                versioned migration for existing data and peers.
+            </li>
+            <li>
                 It has <strong>not</strong> been audited by an independent
                 party.
             </li>
