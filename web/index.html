@@ -57,7 +57,7 @@
             <h2>Discovery</h2>
             <p class="hint">Metadata lookups are information theoretically blind against every
                 single shard - the keyword stays hidden, and the query travels through the
-                overlay, so a shard sees a relay and not your address. The catalogue of the
+                overlay, so a shard is reached by a relay and not by you. The catalogue of the
                 overlay is never handed out, though a client that walks every bucket can
                 rebuild it for itself.</p>
             <dl id="privacy-discovery" class="facts"></dl>
@@ -79,12 +79,20 @@
             public swarm would <strong>see your address</strong>, so the
             client does not speak their protocol at all.
         </p>
+        <p class="footnote">
+            The promise of the overlay covers the index, the peers and the
+            relays.  Two observers are outside of it, and the client does not
+            hide them: the <strong>operator of your local network</strong>
+            sees your address and the first hop, and <strong>the peer that
+            answers</strong> a request reads your identity and your address,
+            because the reply path of the request ends at you.
+        </p>
     </section>
 
     <section class="panel" id="panel-audit">
         <div class="card">
             <h2>Adversarial self test</h2>
-            <p class="hint">Four deterministic scenarios run inside the simulator.</p>
+            <p class="hint">Ten deterministic scenarios run inside the simulator.</p>
             <button id="audit-button" class="primary">Run the self test</button>
             <div id="audit-results" class="results"></div>
         </div>

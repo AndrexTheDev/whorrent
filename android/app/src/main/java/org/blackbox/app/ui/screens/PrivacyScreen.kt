@@ -55,12 +55,12 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             // The blind query hides the keyword and nothing else: the
             // operator of a shard still sees the size of the query and
             // the time of it.  The query travels through the overlay, so
-            // the shard sees a relay and not the address of the client.
-            // The catalogue of the overlay is never handed out, though a
+            // the shard is reached by a relay and not by the client.  The
+            // catalogue of the overlay is never handed out, though a
             // client that walks every bucket can rebuild it for itself.
             subtitle = "Metadata lookups are information theoretically blind against every " +
                 "single shard - the keyword stays hidden, and the query travels through the " +
-                "overlay, so a shard sees a relay and not your address. " +
+                "overlay, so a shard is reached by a relay and not by you. " +
                 "The catalogue of the overlay is never handed out, though a client that walks " +
                 "every bucket can rebuild it for itself."
         ) {
@@ -118,6 +118,19 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
 
         Text(
             text = "No Tor, no VPN, no proxy: the privacy comes from the protocol itself.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        // The promise of the overlay covers the index, the peers and the
+        // relays.  The observers that are outside of it are named here,
+        // because a screen that talks about the privacy has to say who
+        // still sees what.
+        Text(
+            text = "The promise of the overlay covers the index, the peers and the relays. " +
+                "Two observers are outside of it, and the client does not hide them: the " +
+                "operator of your local network sees your address and the first hop, and the " +
+                "peer that answers a request reads your identity and your address, because the " +
+                "reply path of the request ends at you.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

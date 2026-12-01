@@ -259,6 +259,14 @@ client, or an explicit statement of what the promise covers: that the
 promise is about the index, the peers and the relays of the overlay, and
 not about the operator of the local network.
 
+**What it is now.**  The gap itself stays — it is a property of every
+onion routing scheme, and a network level anonymiser is not part of this
+project.  The *statement* is made: the README and the interface of the
+client name the operator of the local network as an observer that the
+client does not hide, next to the peer that answers a request (item 1.10
+below).  The checker requires both surfaces to name the observers, so the
+statement cannot be dropped silently.
+
 **How it is proved.**  The statement of the promise in the README and in
 the interface of the client names the operator of the first hop as an
 observer, and the adversarial scenarios of the self test say which of the
