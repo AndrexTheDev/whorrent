@@ -252,6 +252,21 @@ REQUIRED_FACTS = {
     ],
 }
 
+# The interface of the client names the same observers.  A screen that
+# talks about the privacy and forgets the operator of the local network
+# or the peer that answers would promise a privacy that the client does
+# not have.
+REQUIRED_OBSERVERS = {
+    "web/index.html": [
+        "the operator of your local network",
+        "the peer that answers",
+    ],
+    "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt": [
+        "the operator of your local network",
+        "the peer that answers",
+    ],
+}
+
 # The surfaces that carry the name of the product.
 PRODUCT_SURFACES = [
     "README.md",
@@ -269,13 +284,19 @@ def read(relative):
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def plain(text):
+def plain(text, html=False):
     """The text without its markup.
 
     The texts carry markdown emphasis.  A phrase is read the way the
     reader reads it, so the emphasis is removed before the phrases are
-    looked for.
+    looked for.  The tags of the HTML are removed as well: a phrase that
+    is written across a tag is still a phrase, and the sources of the
+    application write their texts as a chain of string literals, which
+    is joined before the phrases are looked for.
     """
+    if html:
+        text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"\"\s*\+\s*\"", " ", text)
     text = text.replace("**", "").replace("__", "")
     text = text.replace("*", "").replace("`", "")
     return re.sub(r"\s+", " ", text)
@@ -405,7 +426,7 @@ def main():
     # The surfaces of the discovery plane say that the blind query travels
     # through the overlay.
     for relative, phrases in REQUIRED_OVERLAY_DISCOVERY.items():
-        text = plain(read(relative))
+        text = plain(read(relative), relative.endswith(".html"))
         for phrase in phrases:
             if phrase.lower() not in text.lower():
                 failures.append(
@@ -417,7 +438,7 @@ def main():
     # Every surface that the user reads carries the statement of the
     # promise.
     for relative, phrases in REQUIRED_IN_TEXTS.items():
-        text = plain(read(relative))
+        text = plain(read(relative), relative.endswith(".html"))
         for phrase in phrases:
             if phrase.lower() not in text.lower():
                 failures.append(
@@ -427,12 +448,22 @@ def main():
 
     # The README names the observers that it does not hide.
     for relative, phrases in REQUIRED_FACTS.items():
-        text = plain(read(relative))
+        text = plain(read(relative), relative.endswith(".html"))
         for phrase in phrases:
             if phrase.lower() not in text.lower():
                 failures.append(
                     f"{relative} does not name '{phrase}': the document has to name "
                     "the observer that the client does not hide"
+                )
+
+    # The interface of the client names the observers as well.
+    for relative, phrases in REQUIRED_OBSERVERS.items():
+        text = plain(read(relative), relative.endswith(".html"))
+        for phrase in phrases:
+            if phrase.lower() not in text.lower():
+                failures.append(
+                    f"{relative} does not name '{phrase}': the screen that talks about "
+                    "the privacy has to name the observer that the client does not hide"
                 )
 
     # Every surface that carries the product carries the name of the
