@@ -643,6 +643,10 @@ impl Engine {
             // overlay. Its legacy reply path discloses the sender; this is
             // not permission or protection for a real network deployment.
             allow_sender_disclosure: true,
+            // The simulated overlay only works because its nodes relay for
+            // each other. This is not permission or protection for a real
+            // network deployment.
+            allow_relaying: true,
         };
 
         // The overlay: one directory, one seeder, the index shards and a

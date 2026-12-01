@@ -131,6 +131,17 @@ table is stale drops the packets of the nodes it has not heard of yet, and
 the client retries over another route.  The directory hands out the node
 list again.
 
+Whether a node relays at all is a separate, explicit choice:
+`NodeConfig::default()` sets `allow_relaying` to `false`, and a node that
+never opted in drops every layer it would have to forward, counts the
+refusal in `NodeStats::relays_refused` and sends nothing.  A relay emits
+packets it did not originate; its previous and next hops observe that it
+participates, and an observer of both sides can correlate the traffic.
+The simulated engine and QA opt in because their overlay only works when
+the nodes relay.  This guard is not an anonymous mode: it does not cover
+answering requests, and it does not remove the correlation risk for nodes
+that opt in.
+
 **How it is proved.**  The `relay_to_a_stranger` scenario builds the layer
 that an attacker builds — the header names a host that is not a node of
 the network — and the relay drops it: no packet of the overlay reaches
@@ -330,8 +341,9 @@ touches the wire format of the request and of the answer.
 **Interim guard.** `NodeConfig::default()` refuses outgoing requests with the
 current revealing reply path. Rust callers must explicitly enable
 `allow_sender_disclosure` to send them; the simulated engine and simulated
-QA deliberately do so. This does not redesign the wire format, block relay
-traffic or control the separate direct `TcpShard` opt-in. It is not an
+QA deliberately do so. Relaying the traffic of other nodes has its own
+guard (`allow_relaying`, item 1.3). This does not redesign the wire format
+or control the separate direct `TcpShard` opt-in. It is not an
 anonymous mode or a system-wide kill switch. Adding the configuration field also
 requires existing `NodeConfig` struct literals to be updated.
 
