@@ -849,6 +849,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_packet_that_cannot_be_understood_is_counted` | a malformed packet is dropped without an answer, but it is counted: a packet that disappears without a trace is a failure nobody can see |
 | `node::tests::a_relay_drops_a_packet_that_names_a_node_it_does_not_know` | a relay forwards to the nodes of its own routing table: a packet that names a node it does not know is dropped and counted, and nothing reaches the host of the attacker |
 | `node::tests::a_relay_forwards_to_a_node_of_its_own_routing_table` | the other side of the same rule: a relay that knows the next hop forwards the packet to it |
+| `node::tests::relaying_is_refused_by_default_before_the_routing_table_is_consulted` | a node that never opted into relaying drops the layer silently, counts the refusal in `relays_refused` and sends nothing, even when it knows the next hop |
 | `node::tests::a_request_whose_reply_path_starts_at_a_stranger_is_refused` | the receiver of a request answers over a hop that it knows: a reply path that starts at a host of the choice of the peer is refused, counted and not answered |
 | `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` | the reply path ends at the sender and travels inside the request: the peer that answers reads the identity and the address of the sender, and the header of the answer carries them to the relays of the reply path (limitation 21) |
 | `node::tests::serving_copies_are_wiped_on_drop_and_on_partial_batch_error` | owned serving buffers are zeroed before release on normal drop, a simulated send error and partial-batch failure; this does not cover every copy in process memory |
@@ -1187,12 +1188,23 @@ These are not footnotes, they are the most important part of this document.
     refuses outgoing `Node::request` calls unless `allow_sender_disclosure`
     is explicitly set to `true`. Directory operations that use requests are
     also refused. The in-process simulated engine deliberately opts in so
-    its demo continues to work. This is not a network kill switch: relaying,
+    its demo continues to work. This is not a network kill switch:
     inbound requests and answers, direct transport users, socket binding
     and other network paths are outside this guard. `TcpShard` has its own
     separate opt-in and is not controlled by `NodeConfig`. Enabling it does not
     make the reply path anonymous. Existing Rust `NodeConfig` struct literals
     must include the new field and make an explicit choice.
+
+    Relaying has its own guard: `NodeConfig::default()` refuses to forward
+    the traffic of other nodes unless `allow_relaying` is explicitly set to
+    `true`. A relay sends packets it did not originate — its previous and
+    next hops observe that it participates, and an observer of both sides
+    can correlate the forwarded traffic. A refused layer is dropped
+    silently and counted in `NodeStats::relays_refused`, before the routing
+    table is consulted. The simulated engine and the simulated QA opt in
+    because their overlay only works when the nodes relay. This guard does
+    not make relaying anonymous, and it does not cover answering requests
+    or other transports.
 22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its
     name, the implementation uses 128-byte pads instead of SHA3-512's
     72-byte block size. Its HKDF-like expansion is therefore not

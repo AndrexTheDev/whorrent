@@ -515,6 +515,15 @@ pub struct NodeStats {
     /// receiver cannot be used to reach a host of the choice of the peer.
     #[serde(default)]
     pub reply_paths_refused: u64,
+    /// Packets that were refused because relaying is disabled.
+    ///
+    /// A relay emits packets it did not originate: its previous and next
+    /// hops observe that it participates, and its traffic can be
+    /// correlated with the traffic it forwards.  Relaying therefore
+    /// requires [`NodeConfig::allow_relaying`]; a refused packet is dropped
+    /// silently and counted here, not answered.
+    #[serde(default)]
+    pub relays_refused: u64,
 }
 
 impl NodeStats {
@@ -546,8 +555,18 @@ pub struct NodeConfig {
     /// Defaults to `false`: the answering peer can read this node's identity
     /// and advertised address. Set to `true` only when the caller accepts
     /// that disclosure. This guards [`Node::request`] and its helpers, not
-    /// relaying, incoming requests, other transports or all network traffic.
+    /// incoming requests, other transports or all network traffic.
     pub allow_sender_disclosure: bool,
+    /// Explicitly allow this node to relay the traffic of other nodes.
+    ///
+    /// Defaults to `false`: a relay sends packets it did not originate.  Its
+    /// previous and next hops observe that this node participates in the
+    /// network, and an observer of both sides can correlate the forwarded
+    /// traffic.  Set to `true` only for a simulated network or when the
+    /// operator accepts this participation.  This guards the forwarding of
+    /// onion layers in [`Node::poll_once`]; it is not permission to answer
+    /// requests and does not make relaying anonymous.
+    pub allow_relaying: bool,
 }
 
 impl Default for NodeConfig {
@@ -559,6 +578,7 @@ impl Default for NodeConfig {
             private_hops: 1,
             request_timeout: Duration::from_secs(5),
             allow_sender_disclosure: false,
+            allow_relaying: false,
         }
     }
 }
@@ -1237,6 +1257,16 @@ impl Node {
                 }
             };
         if !is_final {
+            // Relaying other nodes' traffic exposes this node: the previous
+            // and the next hop observe that it participates, and an observer
+            // of both sides can correlate the forwarded traffic.  Without
+            // explicit permission the layer is dropped silently and counted,
+            // before the routing table is even consulted.
+            if !self.config.allow_relaying {
+                let mut stats = crate::guard::lock(&self.stats);
+                stats.relays_refused += 1;
+                return Ok(());
+            }
             // A relay forwards to the nodes of its own routing table and to
             // nothing else.
             //
@@ -1701,6 +1731,7 @@ mod tests {
                     private_hops: 1,
                     request_timeout: Duration::from_secs(2),
                     allow_sender_disclosure: true, // simulated test network
+                    allow_relaying: true,          // simulated test network
                 },
                 node_seed,
             )
@@ -2186,6 +2217,7 @@ mod tests {
                 private_hops: 1,
                 request_timeout: Duration::from_secs(2),
                 allow_sender_disclosure: true, // capturing test transport
+                allow_relaying: true,          // capturing test transport
             },
             node_seed,
         )
@@ -2972,6 +3004,52 @@ mod tests {
             compact < 64 * 1024,
             "the answer of a chunk of 32 KiB must not cost {compact} bytes"
         );
+    }
+
+    #[test]
+    fn relaying_is_refused_by_default_before_the_routing_table_is_consulted() {
+        // A node that never opted in must not forward traffic for others:
+        // the previous and the next hop would observe that it participates,
+        // and an observer of both sides could correlate the traffic.  The
+        // layer is dropped silently and counted, even though the next hop is
+        // a node of the routing table.
+        let network = SimNetwork::new([63u8; 32]);
+        let handle = network.create_node("127.0.0.1");
+        let addr = handle.my_addr();
+        let relay = Arc::new(
+            Node::new(Arc::new(handle) as Arc<dyn Net>, addr, NodeConfig::default(), [23u8; 32])
+                .expect("the node is built"),
+        );
+        let next = build_node(&network, 2);
+        relay.add_node(next.identity.info.clone());
+        let hop = RouteHop::from(&relay.identity.info);
+        let mut inner = crate::transport::ONION_MAGIC.to_vec();
+        inner.extend_from_slice(&[0u8; 64]);
+        let layer = crate::transport::wrap_layer(
+            &hop,
+            &next.identity.info.addr,
+            next.identity.node_id,
+            &inner,
+        )
+        .expect("the layer is built");
+
+        let dropped_before = relay.stats().packets_dropped;
+        let sent_before = relay.stats().packets_sent;
+        relay.net.send(&relay.identity.info.addr, &layer);
+        for _ in 0..16 {
+            relay.poll_once();
+        }
+        let stats = relay.stats();
+        assert_eq!(stats.relays_refused, 1, "the refusal has to be counted");
+        assert_eq!(stats.packets_relayed, 0, "nothing may be relayed");
+        assert_eq!(stats.packets_dropped, dropped_before, "a policy refusal is not a malformed packet");
+        assert_eq!(stats.packets_sent, sent_before, "the refusal must not emit a packet");
+        let delivered = network
+            .log()
+            .iter()
+            .filter(|record| record.to == next.identity.info.addr)
+            .count();
+        assert_eq!(delivered, 0, "nothing reaches the next hop");
     }
 
     #[test]
