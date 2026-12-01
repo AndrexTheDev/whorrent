@@ -257,12 +257,16 @@ REQUIRED_FACTS = {
 # or the peer that answers would promise a privacy that the client does
 # not have.
 REQUIRED_OBSERVERS = {
+    "web/landing.html": [
+        "the operator of the local network",
+        "the peer that answers",
+    ],
     "web/index.html": [
-        "the operator of your local network",
+        "the operator of the local network",
         "the peer that answers",
     ],
     "android/app/src/main/java/org/blackbox/app/ui/screens/PrivacyScreen.kt": [
-        "the operator of your local network",
+        "the operator of the local network",
         "the peer that answers",
     ],
 }

@@ -128,7 +128,7 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
         Text(
             text = "The promise of the overlay covers the index, the peers and the relays. " +
                 "Two observers are outside of it, and the client does not hide them: the " +
-                "operator of your local network sees your address and the first hop, and the " +
+                "operator of the local network sees your address and the first hop, and the " +
                 "peer that answers a request reads your identity and your address, because the " +
                 "reply path of the request ends at you.",
             style = MaterialTheme.typography.bodySmall,

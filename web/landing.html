@@ -40,8 +40,11 @@
         <p class="hero__tagline">
             A private content client.  The metadata lookup and the transfer
             must not reveal who is talking to whom &mdash; not to the index,
-            not to the peers and not to the relays.  The operator of the
-            local network sees the address of the client.
+            not to the peers and not to the relays.  That is the promise of
+            the project, and two observers are outside of it today: the
+            operator of the local network sees the address of the client,
+            and the peer that answers a request reads the identity and the
+            address of the client.
         </p>
         <p class="hero__actions">
             <a class="button button-primary" href="#clients">Get the client</a>
@@ -118,8 +121,10 @@
                 <p>
                     The content travels over a compiled private route, the
                     metadata is looked up with blind queries and the files
-                    are blinded on the disk.  The index, the relays and the
-                    peers do not learn who is talking to whom.
+                    are blinded on the disk.  The index does not learn the
+                    keyword, the relays of a request do not learn the
+                    sender, and the peer that answers a request reads the
+                    identity and the address of the sender.
                 </p>
             </article>
             <article class="card">
@@ -156,7 +161,7 @@
                     JNI bridge.
                 </p>
                 <p>
-                    <a class="link" href="https://github.com/AndrexTheDev/blackbox#the-android-application">Build it from the source</a>
+                    <a class="link" href="https://github.com/AndrexTheDev/whorrent#the-android-application">Build it from the source</a>
                 </p>
             </article>
             <article class="card">
@@ -195,22 +200,30 @@
                 other classical anonymity network.
             </li>
             <li>
-                The operator of an index shard sees the <strong>address of
-                a relay</strong>, not the address of the client.  The blind
+                The operator of an index shard is reached by a
+                <strong>relay</strong>, not by the client.  The blind
                 query travels inside the overlay, the way the chunks
                 travel.  The blind query hides the keyword and nothing
                 else: the operator also sees the size of the query and the
                 time of it, and it can link the queries that travel over
-                the same relay together.  A shard that is operated outside
-                of the overlay and reached over TCP still sees the
-                address of the client.
+                the same relay together.  It can link them to the client
+                as well, because the reply path of the request ends at the
+                client.  A shard that is operated outside of the overlay
+                and reached over TCP still sees the address of the client.
+            </li>
+            <li>
+                The <strong>operator of the local network</strong> sees the
+                address of the client and the first hop, and <strong>the
+                peer that answers</strong> a request reads the identity and
+                the address of the client, because the reply path of the
+                request ends at the client.
             </li>
             <li>
                 It does <strong>not</strong> guarantee anonymity.  Privacy,
                 overhead and latency cannot all be low at the same time,
                 and even the overlay has limits that are written down
                 in the
-                <a class="link" href="https://github.com/AndrexTheDev/blackbox#honest-limitations">README</a>.
+                <a class="link" href="https://github.com/AndrexTheDev/whorrent#honest-limitations">README</a>.
             </li>
             <li>
                 It has <strong>not</strong> been audited by an independent
@@ -232,7 +245,7 @@
         released under MIT&nbsp;OR&nbsp;Apache-2.0.
     </p>
     <p>
-        <a class="link" href="https://github.com/AndrexTheDev/blackbox">The source on GitHub</a>
+        <a class="link" href="https://github.com/AndrexTheDev/whorrent">The source on GitHub</a>
     </p>
 </footer>
 
