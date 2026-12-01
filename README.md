@@ -813,7 +813,7 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::damaged_existing_metadata_is_not_silently_overwritten` | truncated, unauthenticated or malformed existing metadata is preserved and reported as an error |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
-| `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
+| `storage::tests::a_store_of_the_first_version_is_still_readable` | compatible version 0 metadata remains readable and its chunks survive an uninterrupted migration with no existing journal |
 | `storage::tests::a_damaged_journal_is_refused` | the journal of a card that fails holds any length at all, and the reader refuses it with an ordinary error |
 | `storage::tests::a_damaged_journal_never_panics` | not one of the bytes of a damaged journal makes the reader slice out of the file |
 | `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
@@ -1008,8 +1008,9 @@ These are not footnotes, they are the most important part of this document.
    address of the client to every peer of it, so a swarm of the overlay
    has to be built first.
 11. **The blinded store does not protect running memory.**  Some temporary
-   chunk, response and blinding buffers are wiped after use, but other
-   copies and live data can remain. A process dump can still contain the
+   chunk, response, blinding and serialized metadata buffers are wiped after
+   use, but other copies and live data can remain, including copies made by
+   serialization or allocation. A process dump can still contain the
    cleartext of the current transfer.
 12. **The directory can be spammed.**  A route is accepted from every
    publisher that can seal it, so an attacker may fill the registry with
