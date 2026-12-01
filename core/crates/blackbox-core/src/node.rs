@@ -322,16 +322,31 @@ impl Drop for WipeResponse {
     }
 }
 
-// If a request has timed out, or its receiver has disappeared, reclaim and
-// wipe the response instead of silently dropping its owned chunk buffers.
-fn deliver_response(sender: Option<Sender<Message>>, message: Message) {
-    match sender {
-        Some(sender) => {
-            if let Err(error) = sender.send(message) {
-                drop(WipeResponse(error.0));
-            }
+// The channel may accept a response immediately before the requester times
+// out. In that case dropping the receiver drops the queued item, so the
+// response must retain its wipe guard until the requester takes ownership.
+struct PendingResponse(Option<Message>);
+
+impl PendingResponse {
+    fn into_message(mut self) -> Message {
+        self.0.take().expect("pending response already taken")
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        if let Some(message) = self.0.take() {
+            drop(WipeResponse(message));
         }
-        None => drop(WipeResponse(message)),
+    }
+}
+
+// A missing or disconnected requester, as well as an abandoned queued
+// response, releases the guard and wipes its owned chunk payloads.
+fn deliver_response(sender: Option<Sender<PendingResponse>>, message: Message) {
+    let response = PendingResponse(Some(message));
+    if let Some(sender) = sender {
+        let _ = sender.send(response);
     }
 }
 
@@ -561,7 +576,7 @@ pub struct Node {
     /// Published routes of this node.
     private_route: Mutex<Option<PrivateRoute>>,
     /// Pending requests.
-    pending: Mutex<HashMap<u64, Sender<Message>>>,
+    pending: Mutex<HashMap<u64, Sender<PendingResponse>>>,
     /// Session keys of outgoing requests.
     sessions: Mutex<HashMap<u64, [u8; 32]>>,
     /// Directory role: published route blobs.
@@ -1035,7 +1050,7 @@ impl Node {
 
     fn wait_for_response(
         &self,
-        rx: &Receiver<Message>,
+        rx: &Receiver<PendingResponse>,
         timeout: Duration,
     ) -> Result<Message> {
         // The browser build (`wasm32-unknown-unknown`) has neither a clock nor
@@ -1046,7 +1061,7 @@ impl Node {
             let deadline = std::time::Instant::now() + timeout;
             loop {
                 match rx.recv_timeout(Duration::from_millis(5)) {
-                    Ok(message) => return Ok(message),
+                    Ok(message) => return Ok(message.into_message()),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(Error::NotFound("the request channel was closed".into()))
                     }
@@ -1064,7 +1079,7 @@ impl Node {
             let rounds = timeout.as_millis().max(1) as u64 + 1;
             for _ in 0..rounds {
                 match rx.try_recv() {
-                    Ok(message) => return Ok(message),
+                    Ok(message) => return Ok(message.into_message()),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         return Err(Error::NotFound("the request channel was closed".into()))
                     }
@@ -2501,15 +2516,39 @@ mod tests {
         let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
         assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 3, 4]);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
-        // Successful delivery leaves the message intact for its recipient.
+        // Successful delivery transfers ownership without wiping the data.
+        WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
         let (sender, receiver) = channel();
         deliver_response(Some(sender), message());
-        match receiver.recv().unwrap() {
+        match receiver.recv().unwrap().into_message() {
             Message::Response { payload: ResponsePayload::Chunk { data, .. }, .. } => {
                 assert_eq!(data, vec![5; 8]);
             }
             _ => panic!("unexpected response"),
         }
+        let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert!(wiped.is_empty());
+    }
+
+    #[test]
+    fn queued_responses_are_wiped_if_the_receiver_is_dropped() {
+        WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let (sender, receiver) = channel();
+        deliver_response(Some(sender), Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![
+                    ChunkData { index: 0, data: vec![42; 3] },
+                    ChunkData { index: 1, data: vec![43; 6] },
+                ],
+            },
+        });
+        // Sending succeeded, but the requester times out before receiving.
+        assert!(WIPED_CHUNKS.with(|watch| watch.borrow().as_ref().unwrap().is_empty()));
+        drop(receiver);
+        let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 6]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     /// The secret of the content that the test server serves.
