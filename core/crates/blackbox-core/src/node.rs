@@ -8,7 +8,9 @@
 //!   combines both into a **compiled route**,
 //! * the payload is wrapped in an onion with one encrypted layer per hop,
 //! * every request carries the reply path, so the answer travels back through
-//!   relays and the receiver never learns the address of the sender.
+//!   relays instead of straight to the sender.  The reply path ends at the
+//!   sender and travels inside the request, so the peer that answers reads
+//!   the identity and the address of the sender.
 //!
 //! The node is deliberately transport agnostic: it only needs a [`Net`]
 //! implementation, which makes it usable with the deterministic simulator as
@@ -2007,6 +2009,72 @@ mod tests {
         path
     }
 
+    /// A transport that keeps the packets that were sent.
+    ///
+    /// The simulator records the addresses and the sizes of the packets,
+    /// not their content: a test that has to look into a packet needs the
+    /// bytes themselves.
+    #[derive(Clone)]
+    struct CapturingNet {
+        addr: NodeAddr,
+        sent: Arc<Mutex<Vec<(NodeAddr, Vec<u8>)>>>,
+    }
+
+    impl CapturingNet {
+        /// A transport that sends from the given address.
+        fn new(addr: NodeAddr) -> Self {
+            CapturingNet {
+                addr,
+                sent: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// The packets that were sent.
+        fn packets(&self) -> Vec<(NodeAddr, Vec<u8>)> {
+            crate::guard::lock(&self.sent).clone()
+        }
+    }
+
+    impl Net for CapturingNet {
+        fn my_addr(&self) -> NodeAddr {
+            self.addr.clone()
+        }
+
+        fn send(&self, to: &NodeAddr, data: &[u8]) {
+            crate::guard::lock(&self.sent).push((to.clone(), data.to_vec()));
+        }
+
+        fn poll(&self, _timeout: Duration) -> Option<(NodeAddr, Vec<u8>)> {
+            None
+        }
+
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A node that sends its packets into a capturing transport.
+    fn build_capturing_node(seed: u8) -> (Arc<Node>, CapturingNet) {
+        let net = CapturingNet::new(NodeAddr::new("127.0.0.1", 41000 + seed as u16));
+        let addr = net.my_addr();
+        let mut node_seed = [0u8; 32];
+        node_seed[0] = seed;
+        let node = Node::new(
+            Arc::new(net.clone()) as Arc<dyn Net>,
+            addr,
+            NodeConfig {
+                padding: PaddingPolicy::None,
+                latency: LatencyPolicy::Immediate,
+                safety_hops: 0,
+                private_hops: 1,
+                request_timeout: Duration::from_secs(2),
+            },
+            node_seed,
+        )
+        .expect("the node is built");
+        (Arc::new(node), net)
+    }
+
     /// A request of a peer with the given reply path.
     fn request_frame(peer: &Node, reply_path: Vec<NodeInfo>) -> Frame {
         let message = Message::Request {
@@ -2113,6 +2181,64 @@ mod tests {
         assert!(
             node.stats().packets_sent > before,
             "the node has to answer a request with a known first hop"
+        );
+    }
+
+    #[test]
+    fn the_answer_of_a_peer_carries_the_identity_of_the_sender() {
+        // The reply path ends at the sender and travels inside the
+        // request: the peer that answers reads the identity and the
+        // address of the sender, and it writes them into the answer.
+        // The relays of the reply path learn who asked, and the peer that
+        // answers can link the requests of the same sender together.
+        //
+        // The safety route hides the sender from the relays of the
+        // *request*.  It does not hide it from the peer that answers it,
+        // and the README says so.
+        let network = SimNetwork::new([27u8; 32]);
+        let (server, net) = build_capturing_node(1);
+        let relay = build_node(&network, 2);
+        let client = build_node(&network, 3);
+        server.set_directory(server.identity.info.clone());
+        // The server knows the first hop of the reply path and nothing
+        // else: it does not know the sender.
+        server.add_node(relay.identity.info.clone());
+
+        let frame = request_frame(
+            &client,
+            vec![
+                relay.identity.info.clone(),
+                client.identity.info.clone(),
+            ],
+        );
+        server
+            .handle_frame(&frame)
+            .expect("the request is answered");
+        let packets = net.packets();
+        assert_eq!(
+            packets.len(),
+            1,
+            "the peer answers with a single packet"
+        );
+        assert_eq!(
+            packets[0].0,
+            relay.identity.info.addr,
+            "the answer starts at the first hop of the reply path"
+        );
+        // The first relay opens the layer and reads the header: the
+        // header names the sender of the request.
+        let (next_addr, next_id, _inner) =
+            unwrap_onion(&relay.identity.keys.secret_bytes(), relay.identity.node_id, &packets[0].1)
+                .expect("the layer opens for the relay");
+        assert_eq!(
+            next_id,
+            client.identity.node_id,
+            "the header of the answer names the sender of the request"
+        );
+        assert_eq!(
+            next_addr,
+            client.identity.info.addr,
+            "the header of the answer carries the address of the sender"
         );
     }
 

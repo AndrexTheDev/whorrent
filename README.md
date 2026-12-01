@@ -3,9 +3,11 @@
 BlackBox - anonymous torrents is an experimental **private content client**
 for Android.  It is built around one idea: the metadata lookup and the data
 transfer must not reveal who is talking to whom — not to the index, not to
-the peers and not to the relays.  The operator of the local network is the
-exception, and the [honest limitations](#honest-limitations) section names
-it: it sees the address of the client and the first hop.
+the peers and not to the relays.  The exceptions are named in the
+[honest limitations](#honest-limitations) section: the operator of the
+local network sees the address of the client and the first hop, and the
+peer that answers a request reads the identity and the address of the
+client (limitation 21).
 
 The project is a *research prototype*.  It is written to be audited, not to be
 trusted blindly.  Read the [Honest limitations](#honest-limitations) section
@@ -211,8 +213,12 @@ process with the answers.
 * Both halves are combined into a **compiled route**.  The payload is wrapped
   into an onion with one encrypted layer per hop, so every relay knows only
   its immediate successor.
-* The request carries a **reply path**, so the answer never reveals the
-  address of the sender to the receiver.
+* The request carries a **reply path**, so the answer travels back through
+  the network instead of straight to the sender.  The reply path ends at
+  the sender, and it travels inside the request: the peer that answers
+  reads the identity and the address of the sender.  The safety route
+  hides the sender from the relays of the *request*, not from the peer
+  that answers it.
 * The two halves are disjoint, the reply path never reuses a forward hop: a
   node that appears on both sides would learn both endpoints.
 * The **descriptor is bound to the content id** that was asked for.  The
@@ -792,6 +798,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_relay_drops_a_packet_that_names_a_node_it_does_not_know` | a relay forwards to the nodes of its own routing table: a packet that names a node it does not know is dropped and counted, and nothing reaches the host of the attacker |
 | `node::tests::a_relay_forwards_to_a_node_of_its_own_routing_table` | the other side of the same rule: a relay that knows the next hop forwards the packet to it |
 | `node::tests::a_request_whose_reply_path_starts_at_a_stranger_is_refused` | the receiver of a request answers over a hop that it knows: a reply path that starts at a host of the choice of the peer is refused, counted and not answered |
+| `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` | the reply path ends at the sender and travels inside the request: the peer that answers reads the identity and the address of the sender, and the header of the answer carries them to the relays of the reply path (limitation 21) |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
@@ -950,9 +957,11 @@ These are not footnotes, they are the most important part of this document.
    operator sees the whole query, and a client that was raised to two
    shards in silence would believe in a privacy it does not have.
 6. **The network operator still sees the addresses of the first hop.**  A
-   safety route hides the sender from the *receiver*, not from the operator
-   that observes the first packet.  Without a network level anonymiser, the
-   local operator learns that *somebody* talked to *somebody*.
+   safety route hides the sender from the *relays of the request*, not from
+   the operator that observes the first packet — and not from the peer that
+   answers the request either (limitation 21).  Without a network level
+   anonymiser, the local operator learns that *somebody* talked to
+   *somebody*.
 7. **The receiver of a route is not hidden.**  The private route is sealed to
    the publisher and the directory, but the directory has to open it to hand
    it out to a sender, and the exit of the route *is* the receiver, with its
@@ -974,10 +983,11 @@ These are not footnotes, they are the most important part of this document.
    operator of the shard sees the address of the relay that carried it,
    the size of the query and the time of the query.  An operator that
    keeps the address of a relay can link the queries that travel over that
-   relay together — it cannot link them to the client that asked for them.
-   A shard that is operated outside of the overlay and reached over TCP
-   still sees the address of the client: that is the path of the command
-   line tool `blackbox-node search`.
+   relay together — and it can link them to the client that asked for
+   them as well, because the reply path of the request ends at the client
+   (limitation 21).  A shard that is operated outside of the overlay and
+   reached over TCP still sees the address of the client: that is the path
+   of the command line tool `blackbox-node search`.
 10. **The content distribution of the overlay is not implemented.**
    There is no swarming, no piece selection and no incentive mechanism
    there; a single seeder serves the chunks.  A swarm is not only a
@@ -1069,6 +1079,18 @@ These are not footnotes, they are the most important part of this document.
     with that reason.  The catalogue of the demo replicates the index
     exactly; a real deployment has to hand the index to the shards without
     letting them drift apart, and that is not implemented.
+21. **The peer that answers a request learns who is talking to it.**  The
+    reply path is part of the request, and it ends at the sender: the
+    provider of a content and the operator of an index shard read the node
+    id and the address of the sender, and the header of the answer carries
+    them to the relays of the reply path.  A peer that keeps the node id
+    of a sender can link every request of that sender together, and it
+    knows the address of the sender as well.  The safety route hides the
+    sender from the relays of the *request* — that is what the
+    `liveness_leak` scenario proves — but not from the peer that answers
+    it.  A rendezvous point for the reply path would close the gap: the
+    peer would answer to a point that the sender keeps to itself.  That is
+    not implemented; it is item 1.10 of the roadmap.
 
 ---
 
@@ -1091,6 +1113,7 @@ project:
 |---|---|---|
 | **1. The promise of the overlay stays true** | the receiver of a route is hidden behind a rendezvous point | the directory, the index and every sender know the receiver today |
 | | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
+| | the reply path ends at a rendezvous point | the peer that answers reads the identity and the address of the sender today |
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
 | | an independent review of the protocol | nobody outside the project has read it |
@@ -1118,7 +1141,7 @@ text claims something that the client does not do.
 | Property | How | Limit |
 |---|---|---|
 | The index does not learn the keyword | split PIR over `GF(2^8)` | needs two non colluding operators, and the operator still sees the address of a relay and the traffic pattern |
-| The receiver does not learn the sender | safety route + reply path | the first hop operator still sees the sender |
+| The relays of the request do not learn the sender | the safety route hides it from them | the peer that answers reads the identity and the address of the sender from the reply path, and the first hop operator still sees the sender |
 | The index operator does not relay a transfer | the directory is left out of the relay pool | it still holds the index with the content ids and the sizes |
 | No relay learns the content | per hop X25519 + ChaCha20-Poly1305 | a relay sees the address of its neighbours, the size and the timing of its own traffic |
 | Only the holder of the magnet secret can download the content | every chunk request carries a proof of the knowledge of the secret | a *discoverable* content hands out its secret, so it is public to everybody who reaches the provider |

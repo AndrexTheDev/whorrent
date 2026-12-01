@@ -7,7 +7,7 @@
 //! | layer | module | guarantee |
 //! |---|---|---|
 //! | 1 - zero knowledge discovery | [`discovery`] | the index operator cannot learn which keyword was searched (information theoretic, split PIR) |
-//! | 2 - embedded private transport | [`node`], [`transport`], [`net`] | the receiver does not learn the address of the sender, and no relay of the route knows the complete path: per hop key agreement |
+//! | 2 - embedded private transport | [`node`], [`transport`], [`net`] | the relays of the route do not learn the sender and no relay knows the complete path: per hop key agreement.  The peer that answers a request reads the identity and the address of the sender from the reply path |
 //! | 3 - plausible deniability storage | [`storage`] | every byte on disk is XOR blinded, no file name and no chunk is readable |
 //! | 4 - adaptive mid latency mode | [`transport`] | constant frame and packet sizes plus Poisson shaped delays |
 //!
