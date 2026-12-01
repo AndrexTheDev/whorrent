@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::crypto::Aead;
 use crate::discovery::{
@@ -293,7 +294,7 @@ impl EngineConfig {
 #[derive(Debug)]
 enum ProviderAnswer {
     /// The chunks that the provider sent.
-    Chunks(Vec<(u64, Vec<u8>)>),
+    Chunks(Vec<(u64, Zeroizing<Vec<u8>>)>),
     /// The provider refused and said why.
     Refused(String),
     /// The provider answered something the client did not ask for.
@@ -310,14 +311,14 @@ impl ProviderAnswer {
             Message::Response {
                 payload: ResponsePayload::Chunk { index, data },
                 ..
-            } => ProviderAnswer::Chunks(vec![(index, data)]),
+            } => ProviderAnswer::Chunks(vec![(index, Zeroizing::new(data))]),
             Message::Response {
                 payload: ResponsePayload::Chunks { chunks },
                 ..
             } => ProviderAnswer::Chunks(
                 chunks
                     .into_iter()
-                    .map(|chunk| (chunk.index, chunk.data))
+                    .map(|chunk| (chunk.index, Zeroizing::new(chunk.data)))
                     .collect(),
             ),
             Message::Error { message, .. } => ProviderAnswer::Refused(message),
@@ -1452,7 +1453,7 @@ impl Engine {
             // The answer of a batch carries every chunk that the provider
             // was able to serve.  A provider of the first protocol version
             // answers with the single chunk that was asked for.
-            let chunks: Vec<(u64, Vec<u8>)> = match ProviderAnswer::read(response) {
+            let chunks = match ProviderAnswer::read(response) {
                 ProviderAnswer::Chunks(chunks) => chunks,
                 // A refusal of the seeder is not a hiccup: the reason is
                 // shown and the transfer can be retried.
@@ -1755,7 +1756,7 @@ fn write_export(
             .iter()
             .find(|item| item.index == chunk.index)
             .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
-        let data = store.get_chunk(storage_key, entry)?;
+        let data = Zeroizing::new(store.get_chunk(storage_key, entry)?);
         let digest = crate::crypto::sha3_512(&data);
         if digest != chunk.hash {
             return Err(Error::Crypto("chunk integrity check failed".into()));
@@ -2352,6 +2353,19 @@ mod tests {
             other => panic!("unexpected answer: {other:?}"),
         }
 
+        // Both wire generations move the payload into a zeroizing owner.
+        let answer = ProviderAnswer::read(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunk { index: 3, data: vec![5, 6] },
+        });
+        match answer {
+            ProviderAnswer::Chunks(chunks) => {
+                assert_eq!(chunks[0].0, 3);
+                assert_eq!(chunks[0].1.as_slice(), &[5, 6]);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
         // The chunks of a batch are the chunks of the answer.
         let answer = ProviderAnswer::read(Message::Response {
             request_id: 1,
@@ -2366,6 +2380,7 @@ mod tests {
             ProviderAnswer::Chunks(chunks) => {
                 assert_eq!(chunks.len(), 1);
                 assert_eq!(chunks[0].0, 4);
+                assert_eq!(chunks[0].1.as_slice(), &[1, 2]);
             }
             other => panic!("unexpected answer: {other:?}"),
         }

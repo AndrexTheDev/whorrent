@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::crypto::{derive_key, fill_random, sha3_512, Aead, NONCE_LEN};
 use crate::error::{Error, Result};
@@ -619,9 +620,11 @@ impl BlindedStore {
         fill_random(&mut nonce)?;
         let block_a = self.backend.read(&mask_a.path)?;
         let block_b = self.backend.read(&mask_b.path)?;
-        let keystream = chunk_keystream(torrent_key, &nonce, index, data.len());
-        let mask = Self::effective_mask(&block_a, &block_b, &keystream, data.len());
-        let mut blinded = data.to_vec();
+        let keystream = Zeroizing::new(chunk_keystream(torrent_key, &nonce, index, data.len()));
+        let mask = Zeroizing::new(Self::effective_mask(&block_a, &block_b, &keystream, data.len()));
+        // This buffer briefly contains plaintext before blinding, including
+        // on early returns. The caller retains ownership of `data`.
+        let mut blinded = Zeroizing::new(data.to_vec());
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }
@@ -666,8 +669,10 @@ impl BlindedStore {
                 "the block of the chunk is shorter than the chunk".into(),
             ));
         }
-        let keystream = chunk_keystream(torrent_key, &entry.nonce, entry.index, blinded.len());
-        let mask = Self::effective_mask(&block_a, &block_b, &keystream, blinded.len());
+        let keystream = Zeroizing::new(chunk_keystream(
+            torrent_key, &entry.nonce, entry.index, blinded.len(),
+        ));
+        let mask = Zeroizing::new(Self::effective_mask(&block_a, &block_b, &keystream, blinded.len()));
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }

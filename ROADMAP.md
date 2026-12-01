@@ -165,14 +165,23 @@ same rule on a single node.
 
 ### 1.5 The blinded store protects the disk and not the memory
 
-A process dump of the running client contains the cleartext of the
-current transfer.  The store on the disk is blinded, the memory is not.
+A process dump of the running client can contain cleartext. The store on
+the disk is blinded, but the memory is not. Some transient buffers are
+now explicitly wiped: the received chunk after processing, serving copies
+after a reply or a partial-batch error, encoded and decrypted response
+buffers, and the store's temporary blinding buffers. Export buffers are
+also wiped after use, but the exported file is intentionally cleartext.
 
-**What it needs.**  The cleartext of a chunk is released as soon as it is
-written, and the buffers that hold it are wiped when they are dropped.
+**What it needs.**  Identify and protect remaining copies across the wire,
+transport, providers and caller-owned data; release them as soon as their
+ownership permits. Wiping selected buffers cannot protect live data, other
+copies, swap, crash dumps already taken, or memory outside the process.
 
-**How it is proved.**  A new scenario that reads the memory of the
-process after a transfer and looks for the cleartext of a known chunk.
+**How it is proved.**  The focused serving-copy regression inspects the
+owned buffers immediately after the wipe and before deallocation, including
+a partial-batch error. It does not inspect all process memory or establish
+that a transfer leaves no plaintext behind. A broader memory-forensics
+regression remains future work.
 
 ### 1.6 The discovery plane needs two operators
 

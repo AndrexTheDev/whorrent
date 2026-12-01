@@ -799,6 +799,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_relay_forwards_to_a_node_of_its_own_routing_table` | the other side of the same rule: a relay that knows the next hop forwards the packet to it |
 | `node::tests::a_request_whose_reply_path_starts_at_a_stranger_is_refused` | the receiver of a request answers over a hop that it knows: a reply path that starts at a host of the choice of the peer is refused, counted and not answered |
 | `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` | the reply path ends at the sender and travels inside the request: the peer that answers reads the identity and the address of the sender, and the header of the answer carries them to the relays of the reply path (limitation 21) |
+| `node::tests::serving_copies_are_wiped_on_drop_and_on_partial_batch_error` | owned serving buffers are zeroed before release on normal drop, a simulated send error and partial-batch failure; this does not cover every copy in process memory |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
@@ -994,9 +995,10 @@ These are not footnotes, they are the most important part of this document.
    technical question: a swarm of the public network would give the
    address of the client to every peer of it, so a swarm of the overlay
    has to be built first.
-11. **The blinded store protects the metadata, not the running memory.**  A
-   process dump of the running client contains the cleartext of the current
-   transfer.
+11. **The blinded store does not protect running memory.**  Some temporary
+   chunk, response and blinding buffers are wiped after use, but other
+   copies and live data can remain. A process dump can still contain the
+   cleartext of the current transfer.
 12. **The directory can be spammed.**  A route is accepted from every
    publisher that can seal it, so an attacker may fill the registry with
    useless routes.  The registry is bounded (number of routes, number of

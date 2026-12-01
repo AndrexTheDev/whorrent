@@ -22,6 +22,7 @@ rand_chacha = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
+zeroize = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The browser has no /dev/urandom, the entropy comes from the Web Crypto API.

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{derive_key, fill_random, Aead, KeyPair, SeededRng};
 use crate::error::{Error, Result};
@@ -279,6 +280,49 @@ pub enum Message {
     },
 }
 
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    static WIPED_CHUNKS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn wipe_chunk(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_CHUNKS.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
+
+// A reply owns the serving copies returned by a handler. Wipe chunk
+// payloads even if encoding or sending the response fails. This does not
+// wipe the handler's source data or other copies made by the transport.
+struct ServingReply(Message);
+
+impl ServingReply {
+    fn wipe_chunks(&mut self) {
+        match &mut self.0 {
+            Message::Response { payload: ResponsePayload::Chunk { data, .. }, .. } => {
+                wipe_chunk(data);
+            }
+            Message::Response { payload: ResponsePayload::Chunks { chunks }, .. } => {
+                for chunk in chunks {
+                    wipe_chunk(&mut chunk.data);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for ServingReply {
+    fn drop(&mut self) {
+        self.wipe_chunks();
+    }
+}
+
 /// Handler that answers the requests of a node.
 pub trait RequestHandler: Send + Sync {
     /// Produce a response for the given payload.
@@ -288,6 +332,17 @@ pub trait RequestHandler: Send + Sync {
         session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload>;
+}
+
+// Protect copies already built if a later request in a batch is invalid.
+struct ServingChunks(Vec<ChunkData>);
+
+impl Drop for ServingChunks {
+    fn drop(&mut self) {
+        for chunk in &mut self.0 {
+            wipe_chunk(&mut chunk.data);
+        }
+    }
 }
 
 /// Serve the chunks that a request asks for.
@@ -320,7 +375,7 @@ pub fn serve_chunk_batch(
     for request in extra {
         wanted.push((request.index, &request.proof));
     }
-    let mut chunks: Vec<ChunkData> = Vec::with_capacity(wanted.len());
+    let mut chunks = ServingChunks(Vec::with_capacity(wanted.len()));
     let mut bytes = 0usize;
     for (position, (chunk_index, chunk_proof)) in wanted.iter().enumerate() {
         // The route of a content is not a secret: the chunks are only
@@ -357,14 +412,14 @@ pub fn serve_chunk_batch(
             break;
         }
         bytes = total;
-        chunks.push(ChunkData {
+        chunks.0.push(ChunkData {
             index: *chunk_index,
             data: data[start..end].to_vec(),
         });
     }
     if extra.is_empty() {
         // The first protocol version knows a single chunk only.
-        let only = chunks.into_iter().next().ok_or_else(|| {
+        let only = std::mem::take(&mut chunks.0).into_iter().next().ok_or_else(|| {
             Error::NotFound("the chunk does not exist in the content".into())
         })?;
         return Ok(ResponsePayload::Chunk {
@@ -372,7 +427,7 @@ pub fn serve_chunk_batch(
             data: only.data,
         });
     }
-    Ok(ResponsePayload::Chunks { chunks })
+    Ok(ResponsePayload::Chunks { chunks: std::mem::take(&mut chunks.0) })
 }
 
 /// Statistics of a node.
@@ -1197,7 +1252,9 @@ impl Node {
                 .copied();
             if let Some(session_key) = session {
                 let aead = Aead::new(session_key);
-                let plaintext = aead.open(&payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes())?;
+                let plaintext = Zeroizing::new(aead.open(
+                    &payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes(),
+                )?);
                 // The answer is either a compact document or the JSON
                 // document of the first protocol version.  The first byte
                 // decides which one it is.
@@ -1258,7 +1315,7 @@ impl Node {
                 let shared = self.identity.keys.diffie_hellman(&session_pub)?;
                 let session_key = derive_key(&shared, b"blackbox-session-v1");
                 let response = self.handle_request(&session_key, payload);
-                let reply = match response {
+                let reply = ServingReply(match response {
                     Ok(payload) => Message::Response {
                         request_id,
                         payload,
@@ -1267,8 +1324,8 @@ impl Node {
                         request_id,
                         message: error.to_string(),
                     },
-                };
-                self.send_response(&reply_path, &reply, &session_key, request_id, compact)?;
+                });
+                self.send_response(&reply_path, &reply.0, &session_key, request_id, compact)?;
                 Ok(())
             }
             _ => Ok(()),
@@ -1519,6 +1576,7 @@ impl Node {
                 stats.answers_compact += 1;
             }
         }
+        let plaintext = Zeroizing::new(plaintext);
         let aead = Aead::new(*session_key);
         let sealed = aead.seal(&plaintext, &request_id.to_be_bytes())?;
         let mut payload = Vec::with_capacity(RESPONSE_HEADER_LEN + sealed.len());
@@ -2339,6 +2397,44 @@ mod tests {
             }
             other => panic!("unexpected answer: {other:?}"),
         }
+    }
+
+    #[test]
+    fn serving_copies_are_wiped_on_drop_and_on_partial_batch_error() {
+        // Capture the allocation after the actual Drop wipe, before free.
+        WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let single = ServingReply(Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunk { index: 0, data: vec![9; 8] },
+        });
+        drop(single);
+        let batch = ServingReply(Message::Response {
+            request_id: 2,
+            payload: ResponsePayload::Chunks { chunks: vec![
+                ChunkData { index: 0, data: vec![7; 4] },
+                ChunkData { index: 1, data: vec![8; 6] },
+            ] },
+        });
+        // This represents an early error while sending the response.
+        fn failed_send(_reply: ServingReply) -> Result<()> {
+            Err(Error::Protocol("test failure".into()))
+        }
+        assert!(failed_send(batch).is_err());
+
+        // A valid first chunk followed by a bad proof used to drop the first
+        // serving copy without wiping it.
+        let source = vec![13; 16];
+        let bad = [0u8; 32];
+        let error = serve_chunk_batch(
+            &TEST_SECRET, &TEST_INFO_HASH, 8, &source, 0, &test_proof(0),
+            &[ChunkRequest { index: 1, proof: bad }],
+        );
+        assert!(error.is_err());
+        // The caller owns the source and it must not be wiped.
+        assert_eq!(source, vec![13; 16]);
+        let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 4, 6, 8]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     /// The secret of the content that the test server serves.
