@@ -332,10 +332,15 @@ the legacy keyed hash also generates chunk proofs, chunk masks and the
 metadata journal keystream. Existing routes and peers therefore need an
 authenticated version choice with downgrade protection, while stored
 metadata, journal entries, chunk masks and key-derived paths need a
-crash-safe migration. A missing or unknown version must not silently select
-a weaker algorithm. Migrating the store must keep the old copy recoverable
-until the new one is verified and committed. The exact negotiation and
-migration design still needs review; no new format is implemented yet.
+crash-safe migration. A missing or unknown algorithm version must not
+silently select a weaker algorithm. The existing metadata-layout reader now
+refuses unknown layout versions instead of treating them as version 1, and
+writing refuses to overwrite existing unreadable or unknown-version metadata.
+This is not algorithm versioning or a crash-safe migration: legacy metadata
+without a version still means layout version 0. Migrating the store must keep
+the old copy recoverable until the new one is verified and committed. The
+exact negotiation and migration design still needs review; no new format is
+implemented yet.
 
 `crypto::standard` now provides isolated standard HMAC-SHA3-512 and bounded
 HKDF-HMAC-SHA3-512 helpers using RustCrypto libraries. They are preparation

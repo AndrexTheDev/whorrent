@@ -53,7 +53,10 @@ pub const FORGET_SCAN_LIMIT: u64 = 4096;
 /// Version 1 keeps the descriptor in the file and the entries of the chunks
 /// in a journal of their own.  Version 0 kept both in the same file, so
 /// the file had to be rewritten after every chunk.
-const METADATA_VERSION: u32 = 1;
+const JOURNAL_METADATA_VERSION: u32 = 1;
+/// Version written by this client. Readers enumerate supported layouts
+/// independently, so changing the writer cannot implicitly accept a new one.
+const METADATA_VERSION: u32 = JOURNAL_METADATA_VERSION;
 /// Size of a block of the keystream that hides the metadata of a content.
 const METADATA_BLOCK: usize = 64;
 
@@ -426,6 +429,11 @@ pub fn metadata_keystream(torrent_key: &[u8; 32], offset: u64, len: usize) -> Ve
     out
 }
 
+// Unknown metadata versions must never be treated as the current layout.
+fn unsupported_metadata_version(version: u32) -> Error {
+    Error::Unsupported(format!("unsupported descriptor metadata version {version}"))
+}
+
 /// Whether a byte stream repeats with a short period.
 ///
 /// The keystream that hides the mask of a chunk is a pseudo random stream:
@@ -698,6 +706,10 @@ impl BlindedStore {
 
     /// Encrypt and blind the descriptor of a content.
     ///
+    /// An existing descriptor that is damaged, unauthenticated or has an
+    /// unknown metadata version is not overwritten. The error is returned to
+    /// the caller so the existing bytes remain available for recovery.
+    ///
     /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
     /// the file looks exactly like the blinded chunk files.
     ///
@@ -762,7 +774,7 @@ impl BlindedStore {
         }
         let file = self.backend.read(&path)?;
         if file.len() < 32 {
-            return Ok(Vec::new());
+            return Err(Error::Protocol("existing descriptor file is truncated".into()));
         }
         let (padding, blinded) = file.split_at(32);
         let mut sealed = blinded.to_vec();
@@ -770,19 +782,15 @@ impl BlindedStore {
             *byte ^= padding[index % padding.len()];
         }
         let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
-        let plaintext = match aead.open(&sealed, b"descriptor") {
-            Ok(plaintext) => plaintext,
-            // A file that cannot be opened is not a file of this content.
-            Err(_) => return Ok(Vec::new()),
-        };
-        let metadata: MetadataFile = match serde_json::from_slice(&plaintext) {
-            Ok(metadata) => metadata,
-            Err(_) => return Ok(Vec::new()),
-        };
-        if metadata.version >= METADATA_VERSION {
-            return Ok(Vec::new());
+        // A file exists at the key-derived path. If it is damaged or uses
+        // an unknown format, overwriting it could destroy recoverable data.
+        let plaintext = Zeroizing::new(aead.open(&sealed, b"descriptor")?);
+        let metadata: MetadataFile = serde_json::from_slice(&plaintext)?;
+        match metadata.version {
+            0 => Ok(metadata.chunks),
+            JOURNAL_METADATA_VERSION => Ok(Vec::new()),
+            version => Err(unsupported_metadata_version(version)),
         }
-        Ok(metadata.chunks)
     }
 
     /// Append the entry of a chunk to the journal of a content.
@@ -874,7 +882,7 @@ impl BlindedStore {
         Ok(entries)
     }
 
-    /// Load and decrypt a descriptor.
+    /// Load and decrypt a descriptor. Unknown metadata versions are refused.
     pub fn load_descriptor(&self, torrent_key: &[u8; 32]) -> Result<StoredTorrent> {
         let name = Self::descriptor_name(torrent_key);
         let path = self.meta_path(&name);
@@ -891,14 +899,14 @@ impl BlindedStore {
             *byte ^= padding[index % padding.len()];
         }
         let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
-        let plaintext = aead.open(&sealed, b"descriptor")?;
+        let plaintext = Zeroizing::new(aead.open(&sealed, b"descriptor")?);
         let metadata: MetadataFile = serde_json::from_slice(&plaintext)?;
-        // The entries of the chunks live in the journal of the content.  A
-        // file of the first version kept them in the file itself.
-        let chunks = if metadata.version >= METADATA_VERSION {
-            self.load_chunk_entries(torrent_key)?
-        } else {
-            metadata.chunks
+        // Only known layouts may be interpreted. A future version is not
+        // necessarily compatible with the current journal or cryptography.
+        let chunks = match metadata.version {
+            0 => metadata.chunks,
+            JOURNAL_METADATA_VERSION => self.load_chunk_entries(torrent_key)?,
+            version => return Err(unsupported_metadata_version(version)),
         };
         Ok(StoredTorrent {
             descriptor: metadata.descriptor,
@@ -1425,6 +1433,72 @@ mod tests {
             error.to_string().contains("crypto"),
             "unexpected error: {error}"
         );
+    }
+
+    // Build an authenticated metadata file with caller-controlled plaintext.
+    fn metadata_fixture(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+        let aead = Aead::derive(key, b"blackbox-descriptor-store");
+        let sealed = aead.seal(plaintext, b"descriptor").unwrap();
+        let padding = [0x39u8; 32];
+        let mut file = padding.to_vec();
+        file.extend(sealed.iter().enumerate().map(|(i, byte)| *byte ^ padding[i % 32]));
+        file
+    }
+
+    #[test]
+    fn unsupported_metadata_versions_are_not_read_or_overwritten() {
+        let store = temp_store("future-metadata");
+        let key = [31u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Future", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let payload = vec![77u8; 128];
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        store.append_chunk_entry(&key, &entry).unwrap();
+        let journal = store.list_files().unwrap().into_iter()
+            .find(|path| path.ends_with(".chunks")).unwrap();
+        let journal_before = store.read_raw(&journal).unwrap();
+        let chunk_before = store.read_raw(&entry.block.path).unwrap();
+        for version in [METADATA_VERSION + 1, u32::MAX] {
+            let file = MetadataFile { version, descriptor: descriptor.clone(), chunks: vec![entry.clone()] };
+            let bytes = metadata_fixture(&key, &serde_json::to_vec(&file).unwrap());
+            store.write_raw(&reference.path, &bytes).unwrap();
+            let store_version = store.version();
+            for error in [
+                store.load_descriptor(&key).unwrap_err(),
+                store.store_descriptor(&key, &descriptor).unwrap_err(),
+            ] {
+                assert!(matches!(&error, Error::Unsupported(_)));
+                assert!(error.to_string().contains(&version.to_string()));
+            }
+            assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+            assert_eq!(store.read_raw(&journal).unwrap(), journal_before);
+            assert_eq!(store.read_raw(&entry.block.path).unwrap(), chunk_before);
+            assert_eq!(store.version(), store_version);
+        }
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
+    }
+
+    #[test]
+    fn damaged_existing_metadata_is_not_silently_overwritten() {
+        let store = temp_store("damaged-existing-metadata");
+        let key = [34u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Damaged", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        // A short file, an unauthenticated file, and authenticated but
+        // malformed JSON are all errors, not a license to erase the old file.
+        let fixtures = [
+            vec![4u8; 12],
+            vec![0u8; 64],
+            metadata_fixture(&key, br#"{"version":2}"#),
+        ];
+        for bytes in fixtures {
+            store.write_raw(&reference.path, &bytes).unwrap();
+            let store_version = store.version();
+            assert!(store.load_descriptor(&key).is_err());
+            assert!(store.store_descriptor(&key, &descriptor).is_err());
+            assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+            assert_eq!(store.version(), store_version);
+        }
     }
 
     #[test]

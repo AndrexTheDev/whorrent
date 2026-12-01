@@ -809,6 +809,8 @@ The transport and the store have their own regressions, they are part of
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |
 | `storage::tests::an_oversized_chunk_has_its_reconstructed_tail_wiped` | a reconstructed tail is overwritten before truncation, and an oversized stored block still returns the planned chunk |
+| `storage::tests::unsupported_metadata_versions_are_not_read_or_overwritten` | unknown metadata layout versions are refused without altering the descriptor, journal or chunk |
+| `storage::tests::damaged_existing_metadata_is_not_silently_overwritten` | truncated, unauthenticated or malformed existing metadata is preserved and reported as an error |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
