@@ -319,10 +319,13 @@ process with the answers.
 * The **reader of the UDP socket survives its read timeout**.  The socket
   wakes up every 200 milliseconds while it waits for a packet; a reader
   that treated that as an error would stop the node from receiving
-  anything after the first pause of half a second. The current reader has
-  no shutdown signal: after `UdpNet` is dropped, its cloned socket and
-  reader thread can persist. Do not rely on dropping it to close the socket;
-  the in-process engine does not use this UDP transport.
+  anything after the first pause of half a second. When the last owner of
+  `UdpNet` is dropped, it signals and joins the reader and writer before
+  closing their cloned sockets. Queued packets are not deliberately flushed;
+  an already racing send may finish and packets already sent cannot be
+  recalled. Shutdown may wait on the OS and worker scheduling, and is not a
+  system-wide kill switch. The in-process engine does not use this UDP
+  transport.
 * A **provider that does not answer fails the transfer**.  Three attempts
   in a row that reach nobody are enough: the transfer is failed with a
   reason the user can see and the user can start it again.  Without the
