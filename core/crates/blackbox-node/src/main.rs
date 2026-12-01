@@ -450,7 +450,9 @@ fn search(args: &[String]) -> Result<(), String> {
     let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
         .iter()
         .map(|address| {
-            std::sync::Arc::new(blackbox_core::discovery::TcpShard::new(address.clone()))
+            std::sync::Arc::new(
+                blackbox_core::discovery::TcpShard::new_allowing_direct_ip_exposure(address.clone()),
+            )
                 as std::sync::Arc<dyn PirBackend>
         })
         .collect();

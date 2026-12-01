@@ -175,7 +175,11 @@ the protocol of the command line tool `blackbox-node search` — still sees
 the source address of the connection. That command refuses to connect or
 resolve shard hostnames unless `--allow-direct-ip-exposure` is explicitly
 provided, and warns when it is. This is consent to direct exposure, not an
-anonymity feature; the core's `TcpShard` API itself has no such guard. The
+anonymity feature. At the Rust API, `TcpShard::new` now refuses all requests
+before hostname resolution or socket connection. Callers who accept the
+risk can use `TcpShard::new_allowing_direct_ip_exposure`; that method does
+not protect DNS, the source address or other network paths. Existing callers
+of `TcpShard::new` must change their code to retain direct operation. The
 client of the application takes the path of the overlay, where the reply
 path still exposes the sender.
 
@@ -1170,8 +1174,9 @@ These are not footnotes, they are the most important part of this document.
     is explicitly set to `true`. Directory operations that use requests are
     also refused. The in-process simulated engine deliberately opts in so
     its demo continues to work. This is not a network kill switch: relaying,
-    inbound requests and answers, `TcpShard`, transport users, socket binding
-    and other network paths are outside this guard. Enabling it does not
+    inbound requests and answers, direct transport users, socket binding
+    and other network paths are outside this guard. `TcpShard` has its own
+    separate opt-in and is not controlled by `NodeConfig`. Enabling it does not
     make the reply path anonymous. Existing Rust `NodeConfig` struct literals
     must include the new field and make an explicit choice.
 22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its

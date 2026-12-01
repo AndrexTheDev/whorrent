@@ -70,11 +70,12 @@
 //! size and time of the query; the advertised address need not be the
 //! public source IP.
 //!
-//! A shard that is reached over TCP - see [`TcpShard`], the protocol of
-//! a shard that is operated outside of the overlay - sees the address of
-//! the client itself.  That is the path of the command line tool
-//! `blackbox-node search`; the client of the application takes the path
-//! of the [`OverlayShard`].
+//! A shard reached over direct TCP - see [`TcpShard`] - sees the connection's
+//! source IP and hostnames may be resolved locally. `TcpShard::new` denies
+//! requests; its explicitly named opt-in enables the direct path. The CLI
+//! `blackbox-node search` separately requires explicit consent; the app's
+//! client takes the path of the [`OverlayShard`], whose reply path still
+//! discloses the sender.
 //!
 //! A single server PIR cannot achieve information theoretic privacy without
 //! server side preprocessing (see the literature on FrodoPIR / InsPIRe), so
@@ -699,23 +700,52 @@ impl PirBackend for InProcessShard {
     }
 }
 
-/// A shard reached over TCP.  The operator learns the client address, but -
-/// thanks to the PIR construction - never the queried keyword.
+/// A shard reached over direct TCP, not an anonymous transport.
+///
+/// The shard sees the connection's source IP and hostnames may be resolved
+/// locally. Split PIR protects the keyword only under its assumptions,
+/// including independent, non-colluding operators. The default constructor
+/// denies all operations; opting in explicitly permits this disclosure.
 pub struct TcpShard {
     address: String,
     timeout: Duration,
+    allow_direct_ip_exposure: bool,
 }
 
 impl TcpShard {
-    /// Create a TCP shard client.
+    /// Create a TCP shard client that refuses requests by default.
+    ///
+    /// Neither construction nor a refused request resolves the hostname or
+    /// opens a socket. Use [`Self::new_allowing_direct_ip_exposure`] only if
+    /// direct connections and their privacy consequences are acceptable.
     pub fn new(address: impl Into<String>) -> Self {
         TcpShard {
             address: address.into(),
             timeout: Duration::from_secs(10),
+            allow_direct_ip_exposure: false,
+        }
+    }
+
+    /// Allow direct TCP connections that expose the connection's source IP.
+    ///
+    /// Hostnames may be resolved locally. This is not an anonymous mode or
+    /// a VPN/proxy guarantee. Other network paths are unaffected.
+    pub fn new_allowing_direct_ip_exposure(address: impl Into<String>) -> Self {
+        TcpShard {
+            address: address.into(),
+            timeout: Duration::from_secs(10),
+            allow_direct_ip_exposure: true,
         }
     }
 
     fn request(&self, opcode: u8, payload: &[u8]) -> Result<Vec<u8>> {
+        // Check before TcpStream::connect, which can resolve a hostname as
+        // well as open a connection. All PirBackend methods pass here.
+        if !self.allow_direct_ip_exposure {
+            return Err(Error::Unsupported(
+                "direct TCP search exposes the connection's source IP and may resolve hostnames locally; use TcpShard::new_allowing_direct_ip_exposure only if you accept this risk".into(),
+            ));
+        }
         let mut stream = TcpStream::connect(&self.address)
             .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("shard {}: {e}", self.address))))?;
         stream.set_read_timeout(Some(self.timeout))?;
@@ -2007,6 +2037,74 @@ mod tests {
     }
 
     #[test]
+    fn direct_tcp_shard_denies_every_operation_before_connecting() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a local observer listens");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let address = listener.local_addr().expect("the address is known").to_string();
+        let shard = TcpShard::new(address.clone());
+        let results = [
+            shard.slot_count().map(|_| ()),
+            shard.blind_query(&[1]).map(|_| ()),
+            shard.slot_digest().map(|_| ()),
+            shard.index_parameters().map(|_| ()),
+            shard.directory_digest().map(|_| ()),
+            shard.blind_keyword_query(&[1]).map(|_| ()),
+        ];
+        for result in results {
+            let error = result.expect_err("the direct shard requires explicit permission");
+            assert!(matches!(&error, Error::Unsupported(_)));
+            assert!(error.to_string().contains("new_allowing_direct_ip_exposure"));
+        }
+        let shards: Vec<Arc<dyn PirBackend>> = vec![
+            Arc::new(TcpShard::new(address.clone())),
+            Arc::new(TcpShard::new(address)),
+        ];
+        let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [1u8; 32]) {
+            Ok(_) => panic!("constructing a discovery client must not bypass the guard"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, Error::Unsupported(_)));
+        assert!(error.to_string().contains("new_allowing_direct_ip_exposure"));
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("a denied shard contacted the listener: {other:?}"),
+        }
+
+        // Even an unresolvable name fails with the consent error, before
+        // TcpStream::connect could ask the system resolver to resolve it.
+        let error = TcpShard::new("privacy-test.invalid:1234")
+            .slot_count()
+            .expect_err("a hostname also requires permission");
+        assert!(matches!(&error, Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn explicit_direct_tcp_permission_allows_a_valid_shard_response() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a local shard listens");
+        let address = listener.local_addr().expect("the address is known");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the opted-in client connects");
+            let mut header = [0u8; 9];
+            stream.read_exact(&mut header).expect("the header arrives");
+            assert_eq!(&header[..4], SHARD_MAGIC);
+            assert_eq!(header[4], OP_SLOT_COUNT);
+            let mut response = Vec::new();
+            response.extend_from_slice(SHARD_MAGIC);
+            response.push(OP_SLOT_COUNT);
+            response.extend_from_slice(&4u32.to_le_bytes());
+            response.extend_from_slice(&7u32.to_le_bytes());
+            stream.write_all(&response).expect("the answer is sent");
+        });
+        let shard = TcpShard::new_allowing_direct_ip_exposure(address.to_string());
+        assert_eq!(shard.slot_count().expect("the answer arrives"), 7);
+        server.join().expect("the shard finishes");
+    }
+
+    #[test]
     fn a_shard_that_answers_another_operation_is_refused() {
         // The answer of a shard names the operation it belongs to.  A shard
         // that answers a blind query with the slot count would be read as
@@ -2031,7 +2129,7 @@ mod tests {
             stream.flush().expect("the answer is flushed");
         });
 
-        let shard = TcpShard::new(address.to_string());
+        let shard = TcpShard::new_allowing_direct_ip_exposure(address.to_string());
         let error = shard
             .blind_query(&[1u8; 8])
             .expect_err("an answer of another operation is refused");

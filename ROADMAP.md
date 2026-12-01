@@ -259,8 +259,11 @@ item 1.10 below.
 and reached over TCP — the protocol of the command line tool
 `blackbox-node search` — still sees the source address of the connection.
 The command requires `--allow-direct-ip-exposure` before any hostname
-resolution or connection, but this consent gate does not make it anonymous
-and does not apply to other users of the core `TcpShard` API. The
+resolution or connection. Separately, `TcpShard::new` refuses requests by
+default; `TcpShard::new_allowing_direct_ip_exposure` permits direct TCP and
+possible local DNS resolution. Neither opt-in makes the connection anonymous
+or controls other transports. Existing `TcpShard::new` callers must migrate
+to the explicit constructor if they still want direct operation. The
 operator of such a shard has to be deployed inside the overlay, and the
 deployment of the directory, of the shards and of the relays is the last
 item of the second group.
@@ -319,8 +322,8 @@ touches the wire format of the request and of the answer.
 current revealing reply path. Rust callers must explicitly enable
 `allow_sender_disclosure` to send them; the simulated engine and simulated
 QA deliberately do so. This does not redesign the wire format, block relay
-traffic or guard direct transports such as `TcpShard`. It is not an anonymous
-mode or a system-wide kill switch. Adding the configuration field also
+traffic or control the separate direct `TcpShard` opt-in. It is not an
+anonymous mode or a system-wide kill switch. Adding the configuration field also
 requires existing `NodeConfig` struct literals to be updated.
 
 **How it is proved.**  The regression
