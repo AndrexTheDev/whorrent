@@ -343,13 +343,16 @@ silently select a weaker algorithm. The existing metadata-layout reader now
 refuses unknown layout versions instead of treating them as version 1, and
 writing refuses to overwrite existing unreadable or unknown-version metadata.
 Legacy metadata without a version still means layout version 0. Replacing it
-now refuses an existing journal and stages its entries before writing the new
-descriptor. It reads back and compares every staged record, including duplicate
-indices, before replacement. A failed append or verification leaves the old
-descriptor in place and may leave a journal that blocks automatic retry. This
-check does not validate chunk contents, prove durability, or protect against a
-backend that lies about its reads. These are partial safeguards, not algorithm
-versioning or a crash-safe migration. The filesystem
+can resume an existing journal only if its authenticated records exactly match
+a prefix of the old entries, including duplicate indices. It appends missing
+entries, then reads back and compares every staged record before replacing the
+descriptor. A torn, unauthenticated, extra or divergent record is rejected
+without modifying either file. Journal readers also require the authenticated
+header index to match the decoded entry index. A failed append or verification
+leaves the old descriptor in place; retry is possible only with a complete
+matching prefix. This check does not validate chunk contents, prove durability,
+or protect against a backend that lies about its reads. These are partial
+safeguards, not algorithm versioning or a crash-safe migration. The filesystem
 backend synchronizes a temporary encrypted descriptor before renaming it in
 the same directory, but rename semantics depend on the platform and filesystem;
 custom backends may still tear writes. For migrations with entries, the

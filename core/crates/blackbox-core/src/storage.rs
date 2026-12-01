@@ -839,9 +839,10 @@ impl BlindedStore {
     /// An existing descriptor that is damaged, unauthenticated or has an
     /// unknown metadata version is not overwritten. The error is returned to
     /// the caller so the existing bytes remain available for recovery.
-    /// Version 0 migration refuses an existing journal and writes its entries
-    /// before replacing the descriptor, then verifies every staged journal
-    /// record by reading it back. The filesystem backend stages the descriptor
+    /// Version 0 migration resumes an existing journal only when every
+    /// authenticated record is an exact prefix of the legacy entries. It writes
+    /// missing entries before replacing the descriptor and verifies every staged
+    /// journal record by reading it back. The filesystem backend stages the descriptor
     /// in the same directory before renaming it and synchronizes
     /// staged journal data first. On Linux and Android, the filesystem backend
     /// also synchronizes the directory before and after the rename. If the
@@ -868,10 +869,22 @@ impl BlindedStore {
         let legacy = self.legacy_chunk_entries(torrent_key)?;
         let name = Self::descriptor_name(torrent_key);
         let journal = self.journal_path(&name);
-        if legacy.is_some() && self.backend.exists(&journal) {
-            return Err(Error::Unsupported(
-                "cannot migrate version 0 metadata while a journal exists; back up and reconcile both files".into(),
-            ));
+        // An interrupted migration can leave a complete prefix of records.
+        // Verify every record before writing anything; ambiguous or damaged
+        // journals must be retained for manual recovery.
+        let mut prefix_len = 0usize;
+        if let Some(entries) = &legacy {
+            if self.backend.exists(&journal) {
+                self.visit_chunk_records(torrent_key, |record| {
+                    if entries.get(prefix_len) != Some(&record) {
+                        return Err(Error::Unsupported(
+                            "existing journal is not a prefix of the legacy metadata; back up and reconcile both files".into(),
+                        ));
+                    }
+                    prefix_len += 1;
+                    Ok(())
+                })?;
+            }
         }
         let file = MetadataFileRef {
             version: METADATA_VERSION,
@@ -894,11 +907,11 @@ impl BlindedStore {
         file_bytes.extend_from_slice(&padding);
         file_bytes.extend_from_slice(&blinded);
         // Keep the v0 descriptor intact until every entry has been appended.
-        // An interrupted append may leave a partial journal; a retry refuses it
-        // rather than silently choosing between the two copies.
+        // A complete matching prefix can be resumed; a truncated record or
+        // divergent journal is rejected before any additional writes.
         if let Some(entries) = legacy {
             let has_entries = !entries.is_empty();
-            for entry in &entries {
+            for entry in entries.iter().skip(prefix_len) {
                 self.append_chunk_entry(torrent_key, entry)?;
             }
             if has_entries {
@@ -1053,6 +1066,11 @@ impl BlindedStore {
             offset += len;
             let plaintext = Zeroizing::new(aead.open(sealed, &index.to_be_bytes())?);
             let entry: ChunkEntry = serde_json::from_slice(&plaintext)?;
+            if entry.index != index {
+                return Err(Error::Protocol(
+                    "journal record index does not match its authenticated header".into(),
+                ));
+            }
             visit(entry)?;
         }
         Ok(())
@@ -1904,8 +1922,14 @@ mod tests {
         assert_eq!(staged.len(), 1);
         assert_eq!(store.get_chunk(&key, &staged[0]).unwrap(), b"first".to_vec());
         assert_eq!(backend.list("meta").unwrap().len(), 2);
-        assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
-        assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+        let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+        let journal_before = store.read_raw(&journal).unwrap();
+        backend.fail.store(0, Ordering::Relaxed);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        assert_eq!(store.read_raw(&journal).unwrap(), journal_before);
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
     }
 
     #[test]
@@ -1962,7 +1986,7 @@ mod tests {
     struct BarrierBackend {
         inner: MemBackend,
         events: Mutex<Vec<&'static str>>,
-        fail_sync: bool,
+        fail_sync: std::sync::atomic::AtomicBool,
         substitute_at_sync: Mutex<Option<Vec<u8>>>,
     }
 
@@ -1976,7 +2000,7 @@ mod tests {
             crate::guard::lock(&self.events).push("sync");
             // The file must already exist before the barrier is requested.
             self.inner.read(path)?;
-            if self.fail_sync {
+            if self.fail_sync.load(Ordering::Relaxed) {
                 return Err(std::io::Error::other("injected journal sync failure").into());
             }
             if let Some(bytes) = crate::guard::lock(&self.substitute_at_sync).as_ref() {
@@ -2002,7 +2026,7 @@ mod tests {
             let backend = Arc::new(BarrierBackend {
                 inner: MemBackend::new(),
                 events: Mutex::new(Vec::new()),
-                fail_sync,
+                fail_sync: std::sync::atomic::AtomicBool::new(fail_sync),
                 substitute_at_sync: Mutex::new(None),
             });
             let store = BlindedStore {
@@ -2036,9 +2060,12 @@ mod tests {
                 assert_eq!(staged.len(), 2);
                 let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
                 let staged_bytes = store.read_raw(&journal).unwrap();
-                assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
+                backend.fail_sync.store(false, Ordering::Relaxed);
+                crate::guard::lock(&backend.events).clear();
+                store.store_descriptor(&key, &descriptor).unwrap();
                 assert_eq!(store.read_raw(&journal).unwrap(), staged_bytes);
-                assert_eq!(*crate::guard::lock(&backend.events), events);
+                assert_eq!(*crate::guard::lock(&backend.events), vec!["sync", "replace"]);
+                assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), 2);
             } else {
                 result.unwrap();
                 if has_entries {
@@ -2058,7 +2085,7 @@ mod tests {
             let backend = Arc::new(BarrierBackend {
                 inner: MemBackend::new(),
                 events: Mutex::new(Vec::new()),
-                fail_sync: false,
+                fail_sync: std::sync::atomic::AtomicBool::new(false),
                 substitute_at_sync: Mutex::new(None),
             });
             let store = BlindedStore {
@@ -2106,9 +2133,19 @@ mod tests {
             assert_eq!(loaded.chunks, entries);
             assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
             assert_eq!(store.get_chunk(&key, &loaded.chunks[1]).unwrap(), b"second".to_vec());
-            assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
-            assert_eq!(store.read_raw(&reference.path).unwrap(), metadata);
-            assert_eq!(store.read_raw(&journal).unwrap(), fake);
+            if fault == "empty" {
+                // An empty journal is a valid empty prefix once the faulty
+                // backend stops changing it during synchronization.
+                *crate::guard::lock(&backend.substitute_at_sync) = None;
+                store.store_descriptor(&key, &descriptor).unwrap();
+                let mut records = Vec::new();
+                store.visit_chunk_records(&key, |entry| { records.push(entry); Ok(()) }).unwrap();
+                assert_eq!(records, entries);
+            } else {
+                assert!(store.store_descriptor(&key, &descriptor).is_err());
+                assert_eq!(store.read_raw(&reference.path).unwrap(), metadata);
+                assert_eq!(store.read_raw(&journal).unwrap(), fake);
+            }
         }
     }
 
@@ -2136,43 +2173,159 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_refuses_an_existing_journal_without_modifying_files() {
+    fn legacy_migration_refuses_a_divergent_journal_without_modifying_files() {
         for empty_entries in [true, false] {
-            for empty_journal in [true, false] {
-                let store = BlindedStore::in_memory().unwrap();
-                let key = [47u8; 32];
-                let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
-                let entry = store.put_chunk(&key, 0, b"first").unwrap();
-                let newer = store.put_chunk(&key, 1, b"second").unwrap();
-                let reference = store.store_descriptor(&key, &descriptor).unwrap();
-                let legacy = StoredTorrent {
-                    descriptor: descriptor.clone(),
-                    chunks: if empty_entries { vec![] } else { vec![entry.clone()] },
-                };
-                let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
-                store.write_raw(&reference.path, &bytes).unwrap();
-                let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
-                if empty_journal {
-                    store.write_raw(&journal, &[]).unwrap();
-                } else {
-                    store.append_chunk_entry(&key, &newer).unwrap();
-                }
-                let journal_before = store.read_raw(&journal).unwrap();
-                let entry_before = store.read_raw(&entry.block.path).unwrap();
-                let newer_before = store.read_raw(&newer.block.path).unwrap();
-                let version = store.version();
-                let error = store.store_descriptor(&key, &descriptor).unwrap_err();
-                assert!(matches!(error, Error::Unsupported(_)));
-                assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
-                assert_eq!(store.read_raw(&journal).unwrap(), journal_before);
-                assert_eq!(store.read_raw(&entry.block.path).unwrap(), entry_before);
-                assert_eq!(store.read_raw(&newer.block.path).unwrap(), newer_before);
-                assert_eq!(store.version(), version);
-                assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), usize::from(!empty_entries));
-                assert_eq!(store.get_chunk(&key, &entry).unwrap(), b"first".to_vec());
-                assert_eq!(store.get_chunk(&key, &newer).unwrap(), b"second".to_vec());
-            }
+            let store = BlindedStore::in_memory().unwrap();
+            let key = [47u8; 32];
+            let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+            let entry = store.put_chunk(&key, 0, b"first").unwrap();
+            let newer = store.put_chunk(&key, 1, b"second").unwrap();
+            let reference = store.store_descriptor(&key, &descriptor).unwrap();
+            let legacy = StoredTorrent {
+                descriptor: descriptor.clone(),
+                chunks: if empty_entries { vec![] } else { vec![entry.clone()] },
+            };
+            let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+            store.write_raw(&reference.path, &bytes).unwrap();
+            let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+            store.append_chunk_entry(&key, &newer).unwrap();
+            let journal_before = store.read_raw(&journal).unwrap();
+            let entry_before = store.read_raw(&entry.block.path).unwrap();
+            let newer_before = store.read_raw(&newer.block.path).unwrap();
+            let version = store.version();
+            let error = store.store_descriptor(&key, &descriptor).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)));
+            assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+            assert_eq!(store.read_raw(&journal).unwrap(), journal_before);
+            assert_eq!(store.read_raw(&entry.block.path).unwrap(), entry_before);
+            assert_eq!(store.read_raw(&newer.block.path).unwrap(), newer_before);
+            assert_eq!(store.version(), version);
+            assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), usize::from(!empty_entries));
         }
+    }
+
+    #[test]
+    fn legacy_migration_resumes_each_matching_journal_prefix_without_duplicates() {
+        for prefix_len in 0..=3 {
+            let store = BlindedStore::in_memory().unwrap();
+            let key = [55u8; 32];
+            let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+            let first = store.put_chunk(&key, 0, b"first").unwrap();
+            let second = store.put_chunk(&key, 1, b"second").unwrap();
+            let entries = vec![first.clone(), second.clone(), first.clone()];
+            let reference = store.store_descriptor(&key, &descriptor).unwrap();
+            let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: entries.clone() };
+            store.write_raw(&reference.path, &metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap())).unwrap();
+            let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+            if prefix_len == 0 {
+                store.write_raw(&journal, &[]).unwrap();
+            } else {
+                for entry in entries.iter().take(prefix_len) {
+                    store.append_chunk_entry(&key, entry).unwrap();
+                }
+            }
+            let original_prefix = store.read_raw(&journal).unwrap();
+            store.store_descriptor(&key, &descriptor).unwrap();
+            let journal_after = store.read_raw(&journal).unwrap();
+            assert!(journal_after.starts_with(&original_prefix));
+            if prefix_len == entries.len() {
+                assert_eq!(journal_after, original_prefix);
+            }
+            let mut actual = Vec::new();
+            store.visit_chunk_records(&key, |entry| { actual.push(entry); Ok(()) }).unwrap();
+            assert_eq!(actual, entries);
+            let loaded = store.load_descriptor(&key).unwrap();
+            assert_eq!(loaded.chunks, vec![second, first]);
+            assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"second".to_vec());
+            assert_eq!(store.get_chunk(&key, &loaded.chunks[1]).unwrap(), b"first".to_vec());
+        }
+    }
+
+    #[test]
+    fn empty_legacy_metadata_can_resume_with_an_empty_journal() {
+        let store = BlindedStore::in_memory().unwrap();
+        let key = [58u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("empty legacy", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: Vec::new() };
+        store.write_raw(&reference.path, &metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap())).unwrap();
+        let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+        store.write_raw(&journal, &[]).unwrap();
+        store.store_descriptor(&key, &descriptor).unwrap();
+        assert!(store.read_raw(&journal).unwrap().is_empty());
+        assert!(store.load_descriptor(&key).unwrap().chunks.is_empty());
+    }
+
+    #[test]
+    fn migration_refuses_extra_torn_or_unauthenticated_journal_records() {
+        for fault in ["extra", "torn", "unauthenticated"] {
+            let store = BlindedStore::in_memory().unwrap();
+            let key = [56u8; 32];
+            let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+            let first = store.put_chunk(&key, 0, b"first").unwrap();
+            let second = store.put_chunk(&key, 1, b"second").unwrap();
+            let reference = store.store_descriptor(&key, &descriptor).unwrap();
+            let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: vec![first.clone(), second.clone()] };
+            let original = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+            store.write_raw(&reference.path, &original).unwrap();
+            let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+            store.append_chunk_entry(&key, &first).unwrap();
+            store.append_chunk_entry(&key, &second).unwrap();
+            if fault == "extra" {
+                store.append_chunk_entry(&key, &first).unwrap();
+            } else {
+                let mut raw = store.read_raw(&journal).unwrap();
+                if fault == "torn" {
+                    raw.truncate(raw.len() - 1);
+                } else {
+                    let last = raw.len() - 1;
+                    raw[last] ^= 1;
+                }
+                store.write_raw(&journal, &raw).unwrap();
+            }
+            let before = store.read_raw(&journal).unwrap();
+            let version = store.version();
+            assert!(store.store_descriptor(&key, &descriptor).is_err(), "{fault}");
+            assert_eq!(store.read_raw(&reference.path).unwrap(), original);
+            assert_eq!(store.read_raw(&journal).unwrap(), before);
+            assert_eq!(store.version(), version);
+            let legacy_loaded = store.load_descriptor(&key).unwrap();
+            assert_eq!(legacy_loaded.chunks.len(), 2);
+            assert_eq!(store.get_chunk(&key, &legacy_loaded.chunks[0]).unwrap(), b"first".to_vec());
+        }
+    }
+
+    #[test]
+    fn authenticated_journal_header_must_match_the_entry_index() {
+        let store = BlindedStore::in_memory().unwrap();
+        let key = [57u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+        let entry = store.put_chunk(&key, 0, b"first").unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let aead = Aead::derive(&key, b"blackbox-chunk-entry-v1");
+        let header_index = 99u64;
+        let sealed = aead.seal(&serde_json::to_vec(&entry).unwrap(), &header_index.to_be_bytes()).unwrap();
+        let mut record = Vec::new();
+        record.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        record.extend_from_slice(&header_index.to_be_bytes());
+        record.extend_from_slice(&sealed);
+        let mask = metadata_keystream(&key, 0, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask) { *byte ^= mask_byte; }
+        let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+        store.write_raw(&journal, &record).unwrap();
+        // Both ordinary v1 reading and legacy resumption must reject the
+        // authenticated but inconsistent header, even when the body matches.
+        assert!(matches!(store.load_descriptor(&key), Err(Error::Protocol(_))));
+        let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: vec![entry] };
+        let metadata = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+        store.write_raw(&reference.path, &metadata).unwrap();
+        let version = store.version();
+        let error = store.store_descriptor(&key, &descriptor).unwrap_err();
+        assert!(matches!(&error, Error::Protocol(_)));
+        assert!(error.to_string().contains("index does not match"));
+        assert_eq!(store.read_raw(&reference.path).unwrap(), metadata);
+        assert_eq!(store.read_raw(&journal).unwrap(), record);
+        assert_eq!(store.version(), version);
     }
 
     // Inject failures before or during writes, as a real filesystem can do.
@@ -2249,7 +2402,7 @@ mod tests {
             let partial = store.read_raw(&journal).unwrap();
             assert!(!partial.is_empty());
             let after_failure = store.version();
-            assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
+            assert!(store.store_descriptor(&key, &descriptor).is_err());
             assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
             assert_eq!(store.read_raw(&journal).unwrap(), partial);
             assert_eq!(store.version(), after_failure);
@@ -2289,7 +2442,12 @@ mod tests {
             if failure == 1 {
                 assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
                 assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), 1);
-                assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
+                let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+                let journal_before = store.read_raw(&journal).unwrap();
+                backend.descriptor_failure.store(0, Ordering::Relaxed);
+                store.store_descriptor(&key, &descriptor).unwrap();
+                assert_eq!(store.read_raw(&journal).unwrap(), journal_before);
+                assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), 1);
             } else {
                 assert_eq!(store.read_raw(&reference.path).unwrap().len(), 5);
                 assert!(store.load_descriptor(&key).is_err());
