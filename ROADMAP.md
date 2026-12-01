@@ -353,11 +353,14 @@ custom backends may still tear writes. For migrations with entries, the
 filesystem backend synchronizes the journal before replacement, and on Linux
 and Android also synchronizes its directory at that point. A failed barrier
 leaves the old descriptor and staged journal in place; the default custom
-backend barrier is a no-op. The descriptor directory is not synchronized
-after rename, persistence depends on the filesystem and hardware, and no
-power-loss test proves durability. Concurrent modifications must be serialized
-externally. A failed cleanup or crash may leave an encrypted temporary file.
-Back up the store first.
+backend barrier is a no-op. On Linux and Android the filesystem backend also
+synchronizes the descriptor directory after rename; if that fails, the method
+returns an error even though the descriptor has already been replaced. Other
+platforms skip that directory barrier. Persistence depends on the filesystem
+and hardware, ordinary chunk and journal writes have separate durability limits,
+and no power-loss test proves durability. Concurrent modifications must be
+serialized externally. A failed cleanup or crash may leave an encrypted
+temporary file. Back up the store first.
 A complete migration must keep the old copy recoverable until the new one is
 verified and durably committed. The exact negotiation and migration design
 still needs review; no new format is implemented yet.

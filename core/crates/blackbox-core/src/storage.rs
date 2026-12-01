@@ -229,15 +229,15 @@ impl FsBackend {
     }
 
     // Directory synchronization is used only where this backend explicitly
-    // supports it. Other platforms still sync the journal file, but do not
-    // obtain a durability guarantee for the directory entry.
+    // supports it. Other platforms do not obtain a durability guarantee for
+    // journal or descriptor directory entries.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn sync_journal_directory(directory: &Path) -> std::io::Result<()> {
+    fn sync_metadata_directory(directory: &Path) -> std::io::Result<()> {
         std::fs::File::open(directory)?.sync_all()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn sync_journal_directory(_directory: &Path) -> std::io::Result<()> {
+    fn sync_metadata_directory(_directory: &Path) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -247,6 +247,21 @@ impl FsBackend {
     fn replace_descriptor_with<F>(&self, relative: &str, write: F) -> Result<()>
     where
         F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
+        self.replace_descriptor_with_sync(relative, write, Self::sync_metadata_directory)
+    }
+
+    // The separate sync callback permits a test to inject an error after the
+    // rename, where the visible descriptor has already changed.
+    fn replace_descriptor_with_sync<F, S>(
+        &self,
+        relative: &str,
+        write: F,
+        sync_directory: S,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+        S: FnOnce(&Path) -> std::io::Result<()>,
     {
         let target = self.path(relative);
         let directory = target.parent().ok_or_else(|| {
@@ -285,12 +300,22 @@ impl FsBackend {
             drop(file);
             std::fs::rename(&temporary, &target)
         })();
-        if result.is_err() {
+        if let Err(error) = result {
             // Cleanup is best-effort. A crash or a removal failure can leave
             // an encrypted temporary file behind.
             let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
         }
-        result.map_err(Error::from)
+        // The rename already committed the visible descriptor. If the
+        // directory barrier fails, the result is an error, but it must not
+        // imply that the old descriptor remains in place.
+        sync_directory(directory).map_err(|error| {
+            Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("descriptor replaced but directory synchronization failed; durability is uncertain: {error}"),
+            ))
+        })?;
+        Ok(())
     }
 }
 
@@ -312,7 +337,7 @@ impl StoreBackend for FsBackend {
         let directory = journal.parent().ok_or_else(|| {
             Error::InvalidArgument("journal path has no parent".into())
         })?;
-        Self::sync_journal_directory(directory)?;
+        Self::sync_metadata_directory(directory)?;
         Ok(())
     }
 
@@ -817,10 +842,12 @@ impl BlindedStore {
     /// Version 0 migration refuses an existing journal and writes its entries
     /// before replacing the descriptor. The filesystem backend stages the
     /// descriptor in the same directory before renaming it and synchronizes
-    /// staged journal data (and its directory on Linux and Android) first.
-    /// Custom backends may still tear writes or skip synchronization. This is
-    /// not a crash-safe migration; callers must serialize concurrent changes
-    /// and keep a backup.
+    /// staged journal data first. On Linux and Android, the filesystem backend
+    /// also synchronizes the directory before and after the rename. If the
+    /// post-rename synchronization fails, an error is returned even though the
+    /// descriptor has already been replaced. Custom backends may still tear
+    /// writes or skip synchronization. This is not a proven crash-safe
+    /// migration; callers must serialize concurrent changes and keep a backup.
     ///
     /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
     /// the file looks exactly like the blinded chunk files.
@@ -1758,21 +1785,50 @@ mod tests {
         assert_eq!(backend.list("meta").unwrap(), before_rename_failure);
     }
 
+    #[test]
+    fn filesystem_directory_sync_failure_reports_the_visible_replacement() {
+        let store = temp_store("descriptor-directory-sync-failure");
+        let backend = FsBackend::new(store.root().to_path_buf()).unwrap();
+        let path = "meta/descriptor.meta";
+        backend.write(path, b"old descriptor").unwrap();
+        let before = backend.list("meta").unwrap();
+        let result = backend.replace_descriptor_with_sync(
+            path,
+            |file| file.write_all(b"new descriptor"),
+            |directory| {
+                // The callback runs after the rename, not merely after staging.
+                assert_eq!(std::fs::read(directory.join("descriptor.meta"))?, b"new descriptor".to_vec());
+                Err(std::io::Error::other("injected directory sync failure"))
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(&error, Error::Io(_)));
+        assert!(error.to_string().contains("descriptor replaced"));
+        assert!(error.to_string().contains("durability is uncertain"));
+        assert_eq!(backend.read(path).unwrap(), b"new descriptor".to_vec());
+        assert_eq!(backend.list("meta").unwrap(), before);
+    }
+
     struct StagingFailureBackend {
         inner: FsBackend,
-        fail: std::sync::atomic::AtomicBool,
+        // 0: success, 1: partial staging failure, 2: post-rename sync failure.
+        fail: std::sync::atomic::AtomicUsize,
     }
 
     impl StoreBackend for StagingFailureBackend {
         fn write(&self, path: &str, data: &[u8]) -> Result<()> { self.inner.write(path, data) }
         fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
-            if self.fail.load(Ordering::Relaxed) {
-                self.inner.replace_descriptor_with(path, |file| {
+            match self.fail.load(Ordering::Relaxed) {
+                1 => self.inner.replace_descriptor_with(path, |file| {
                     file.write_all(&data[..data.len().min(5)])?;
                     Err(std::io::Error::other("injected staging failure"))
-                })
-            } else {
-                self.inner.replace_descriptor(path, data)
+                }),
+                2 => self.inner.replace_descriptor_with_sync(
+                    path,
+                    |file| file.write_all(data),
+                    |_| Err(std::io::Error::other("injected directory sync failure")),
+                ),
+                _ => self.inner.replace_descriptor(path, data),
             }
         }
         fn sync_migration_journal(&self, path: &str) -> Result<()> {
@@ -1793,7 +1849,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let backend = Arc::new(StagingFailureBackend {
             inner: FsBackend::new(dir.clone()).unwrap(),
-            fail: std::sync::atomic::AtomicBool::new(false),
+            fail: std::sync::atomic::AtomicUsize::new(0),
         });
         let store = BlindedStore {
             backend: backend.clone(),
@@ -1807,7 +1863,7 @@ mod tests {
         let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: vec![entry] };
         let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
         store.write_raw(&reference.path, &bytes).unwrap();
-        backend.fail.store(true, Ordering::Relaxed);
+        backend.fail.store(1, Ordering::Relaxed);
         assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Io(_))));
         assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
         let loaded = store.load_descriptor(&key).unwrap();
@@ -1819,6 +1875,46 @@ mod tests {
         assert_eq!(backend.list("meta").unwrap().len(), 2);
         assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
         assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn post_rename_sync_failure_can_leave_a_migrated_descriptor_visible() {
+        let dir = std::env::temp_dir().join("blackbox-test-fs-post-rename-sync");
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(StagingFailureBackend {
+            inner: FsBackend::new(dir.clone()).unwrap(),
+            fail: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let store = BlindedStore {
+            backend: backend.clone(),
+            root: dir,
+            version: AtomicU64::new(0),
+        };
+        let key = [52u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+        let entry = store.put_chunk(&key, 0, b"first").unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: vec![entry] };
+        let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+        store.write_raw(&reference.path, &bytes).unwrap();
+        let version_before = store.version();
+        backend.fail.store(2, Ordering::Relaxed);
+        let error = store.store_descriptor(&key, &descriptor).unwrap_err();
+        assert!(matches!(&error, Error::Io(_)));
+        assert!(error.to_string().contains("descriptor replaced"));
+        assert!(store.version() > version_before);
+        assert_ne!(store.read_raw(&reference.path).unwrap(), bytes);
+        assert!(store.legacy_chunk_entries(&key).unwrap().is_none());
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
+        assert_eq!(backend.list("meta").unwrap().len(), 2);
+        // This is an ordinary v1 rewrite, not a second v0 migration.
+        backend.fail.store(0, Ordering::Relaxed);
+        store.store_descriptor(&key, &descriptor).unwrap();
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
     }
 
     #[test]

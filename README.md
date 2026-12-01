@@ -375,8 +375,11 @@ keep both files and reconcile them rather than deleting either blindly.
 
 The filesystem backend writes the encrypted, blinded descriptor to a unique
 file in the same directory, synchronizes that file and renames it over the
-destination. A staging error leaves the existing descriptor untouched; rename
-atomicity depends on the filesystem and platform. Failed cleanup or a crash
+destination. On Linux and Android it then synchronizes the directory. A staging
+error leaves the existing descriptor untouched; rename atomicity depends on
+the filesystem and platform. If the post-rename directory synchronization fails,
+the call reports an error **after the descriptor was replaced**; its durability
+is uncertain, so inspect the store before retrying. Failed cleanup or a crash
 can leave a temporary encrypted file. The in-memory backend replaces it under
 a lock; a custom backend using the default method can still tear writes.
 
@@ -388,11 +391,12 @@ blocks automatic retry. On other platforms the directory is not synchronized;
 custom backends can use the default no-op barrier. Regular journal appends do
 not use this migration barrier.
 
-This is **not a crash-safe migration**: the descriptor's directory is not
-synchronized after rename, and persistence still depends on the filesystem,
-platform and hardware. No power-loss test proves durability. Concurrent
-changes to the same store must be serialized by the caller, including across
-processes. Keep a backup before migrating.
+This is **not a proven crash-safe migration**: directory synchronization after
+rename is only attempted on Linux and Android, and persistence depends on the
+filesystem, platform and hardware. Ordinary chunk and journal writes have their
+own durability limits. No power-loss test proves durability. Concurrent changes
+to the same store must be serialized by the caller, including across processes.
+Keep a backup before migrating.
 
 ### Layer 4 — adaptive mid latency mode
 
@@ -841,6 +845,8 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::descriptor_write_failures_after_staging_are_not_claimed_crash_safe` | injected descriptor failures demonstrate both preserved and torn old metadata after staging |
 | `storage::tests::filesystem_descriptor_replacement_keeps_the_old_file_on_staging_failure` | staging and rename errors preserve the old filesystem file and clean up the temporary file in the tested cases |
 | `storage::tests::failed_filesystem_staging_preserves_the_legacy_descriptor_and_journal` | a partial filesystem staging failure leaves the legacy descriptor readable and the staged journal intact |
+| `storage::tests::filesystem_directory_sync_failure_reports_the_visible_replacement` | an injected post-rename sync error reports uncertainty after the new descriptor is visible |
+| `storage::tests::post_rename_sync_failure_can_leave_a_migrated_descriptor_visible` | a migration can return a sync error after the v1 descriptor and journal are already readable |
 | `storage::tests::filesystem_journal_barrier_propagates_errors_and_preserves_bytes` | the filesystem barrier reports a missing journal and leaves an existing journal unchanged |
 | `storage::tests::legacy_migration_waits_for_the_journal_barrier_and_preserves_on_failure` | migration orders appends before the barrier and replacement, and a barrier error preserves the old descriptor and journal |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
