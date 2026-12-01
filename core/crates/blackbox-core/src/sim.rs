@@ -1,7 +1,7 @@
 //! Deterministic adversarial QA.
 //!
 //! Before a single real socket is opened, the whole system is exercised
-//! inside the deterministic simulator.  The nine scenarios below are the
+//! inside the deterministic simulator.  The ten scenarios below are the
 //! machine checkable version of the attack table of the architecture
 //! document:
 //!
@@ -16,6 +16,7 @@
 //! | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 //! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
 //! | `relay_to_a_stranger` | a layer that names a host that is not a node of the network | the relay drops the packet, counts the drop and forwards nothing |
+//! | `reply_path_to_a_stranger` | a reply path whose first hop is a host that is not a node of the network | the request is refused and counted, and no packet reaches the host of the attacker |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1193,13 +1194,125 @@ pub fn scenario_relay_to_a_stranger() -> Result<ScenarioResult> {
     })
 }
 
+/// Scenario 10: a reply path that starts at a host that is not a node of
+/// the network.
+///
+/// The reply path is part of the request, so the peer decides where the
+/// answer starts.  A peer that announces a host that is not a node of the
+/// network would use the receiver to send a packet to an arbitrary
+/// address.  The receiver looks the first hop up in its own routing table
+/// and refuses the request when it does not know it.
+pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([107u8; 32], 8, qa_config(false))?;
+
+    // The client fetches the route of the provider, so that the request
+    // reaches it over a private route.
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+
+    // The reply path of the attacker: its first hop is a host that is not
+    // a node of the network.
+    let stranger = NodeAddr::new("127.0.0.1", 9);
+    let mut public = [0u8; 32];
+    public[0] = 0xB6;
+    let message = Message::Request {
+        session_pub: overlay.client.identity.keys.public(),
+        reply_path: vec![NodeInfo {
+            node_id: NodeId::from_public_key(&public),
+            public_key: public,
+            addr: stranger.clone(),
+        }],
+        // An id of its own, so that the answer of the provider can never be
+        // mixed up with the answer of a request of the client.
+        request_id: 0xF1_0D_F1_0E,
+        payload: RequestPayload::Descriptor {
+            descriptor_id: overlay.descriptor_id,
+        },
+        // The peer of the first protocol version does not know the compact
+        // format, the answer stays a JSON document.
+        wire_version: 0,
+    };
+    let payload = serde_json::to_vec(&message)?;
+    let mut mux = Mux::new();
+    let frames = mux.encode_frames(CONTROL_CHANNEL, FrameKind::Control, &payload, None)?;
+    let frame_count = frames.len();
+    overlay.network.clear_log();
+    for frame in &frames {
+        let onion = wrap_onion(&hops, frame)?;
+        overlay.client.net.send(&hops[0].addr, &onion);
+    }
+
+    // The provider refuses the request: it does not send a packet to the
+    // host of the attacker.
+    let received_before = overlay.provider.stats().packets_received;
+    let sent_before = overlay.provider.stats().packets_sent;
+    let refused_before = overlay.provider.stats().reply_paths_refused;
+    for _ in 0..256 {
+        for node in &overlay.nodes {
+            node.poll_once();
+        }
+    }
+    let received = overlay
+        .provider
+        .stats()
+        .packets_received
+        .saturating_sub(received_before);
+    let sent = overlay
+        .provider
+        .stats()
+        .packets_sent
+        .saturating_sub(sent_before);
+    let refused = overlay
+        .provider
+        .stats()
+        .reply_paths_refused
+        .saturating_sub(refused_before);
+    let to_the_stranger = overlay
+        .network
+        .log()
+        .iter()
+        .filter(|record| record.to == stranger)
+        .count();
+
+    // The provider still answers a normal request.
+    let served = overlay.fetch_descriptor(&overlay.client, None, None).is_ok();
+
+    let passed = received > 0 && refused > 0 && sent == 0 && to_the_stranger == 0 && served;
+    Ok(ScenarioResult {
+        id: "reply_path_to_a_stranger".into(),
+        title: "A peer that names a host of the attacker in the reply path".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the request arrived, the provider refused it {refused} time and sent no packet \
+                 to the host of the attacker, and it still answers a normal request: {served}"
+            )
+        } else {
+            format!(
+                "packets received by the provider: {received}, refusals: {refused}, packets sent \
+                 by the provider: {sent}, packets to the host of the attacker: \
+                 {to_the_stranger}, still serving: {served}"
+            )
+        },
+        metrics: serde_json::json!({
+            "frames_of_the_request": frame_count,
+            "packets_received_by_the_provider": received,
+            "requests_refused_by_the_provider": refused,
+            "packets_sent_by_the_provider": sent,
+            "packets_to_the_host_of_the_attacker": to_the_stranger,
+            "the_provider_still_answers": served,
+        }),
+    })
+}
+
 /// Every adversarial scenario of the self test.
 ///
 /// The list is the one place that knows the scenarios: the self test runs
 /// them and the number of them is read from the same list, so that a
 /// scenario that is added cannot drift away from the count that is
 /// published.
-const SCENARIOS: [fn() -> Result<ScenarioResult>; 9] = [
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 10] = [
     scenario_sybil_eclipse,
     scenario_disk_forensics,
     scenario_liveness_leak,
@@ -1209,6 +1322,7 @@ const SCENARIOS: [fn() -> Result<ScenarioResult>; 9] = [
     scenario_chunk_access,
     scenario_reply_path_flood,
     scenario_relay_to_a_stranger,
+    scenario_reply_path_to_a_stranger,
 ];
 
 /// Run every adversarial scenario.
