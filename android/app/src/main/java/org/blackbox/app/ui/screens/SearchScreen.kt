@@ -58,9 +58,9 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     ) {
         SectionCard(
             title = "Blind search",
-            subtitle = "The keyword is resolved with a split PIR over two independent index shards. " +
-                "Neither shard learns which entry was requested. The query travels through the " +
-                "overlay, so a shard does not see your address."
+            subtitle = "Split PIR is designed to hide the keyword from each non-colluding shard. " +
+                "The query travels through the overlay, but the reply path reveals your node " +
+                "identity and address to the answering shard. The default overlay is simulated."
         ) {
             OutlinedTextField(
                 value = query,
@@ -140,14 +140,10 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     "${hits.size} hit(s) of the last search that answered - " +
                         "the search that failed did not answer, the reason is above."
                 } else {
-                    // The keyword stays hidden from the operator of a
-                    // shard, and the operator still sees the address of
-                    // the client, the size of the query and the time of
-                    // the query.  The catalogue of the overlay is never
-                    // handed out.  A screen that says "only" would be
-                    // wrong.
-                    "${hits.size} hit(s) - the shards never saw the keyword and never saw " +
-                        "the catalogue, but they saw your address and the size of the query."
+                    // The reply path exposes the sender even when the
+                    // request itself arrives from a relay.
+                    "${hits.size} hit(s) - the reply path exposes your identity and address " +
+                        "to the answering shard; query size and timing are also visible."
                 }
             ) {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {

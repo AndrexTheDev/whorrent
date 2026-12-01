@@ -211,10 +211,8 @@ REQUIRED_IN_TEXTS = {
     "core/crates/blackbox-core/src/lib.rs": ["public protocol of BitTorrent"],
 }
 
-# The statement that the surfaces of the discovery plane have to carry:
-# the blind query travels through the overlay, so a shard sees a relay
-# and not the address of the client.  A surface that still says the
-# opposite tells the user that the operator of a shard knows who asked.
+# Discovery takes the overlay route, but the reply path still exposes the
+# sender to the answering shard. A relay as immediate source is not anonymity.
 REQUIRED_OVERLAY_DISCOVERY = {
     "README.md": ["the blind query travels"],
     "ROADMAP.md": ["the blind query travels"],
@@ -234,8 +232,8 @@ REQUIRED_OVERLAY_DISCOVERY = {
 # the document is the promise that the user reads.
 REQUIRED_FACTS = {
     "README.md": [
-        # The operator of an index shard sees the address of a relay and
-        # not the address of the client.
+        # A relay is the immediate source, but the reply path discloses
+        # the sender to the answering shard.
         "the address of a relay",
         # A shard that is reached over TCP still sees the address of the
         # client: the document has to name the observer that it does not
@@ -314,6 +312,39 @@ def plain(text, html=False):
     text = text.replace("**", "").replace("__", "")
     text = text.replace("*", "").replace("`", "")
     return re.sub(r"\s+", " ", text)
+
+
+def check_search_privacy(kotlin, rust):
+    """Check the actual search subtitle and CLI strings, not nearby comments.
+
+    These are narrow regression checks, not a proof that all privacy claims
+    across the project are correct or that the network is anonymous.
+    """
+    failures = []
+    subtitle = re.search(
+        r'title\s*=\s*"Blind search"\s*,\s*subtitle\s*=(.*?)\n\s*\)\s*\{',
+        kotlin, re.DOTALL,
+    )
+    if subtitle:
+        visible = " ".join(re.findall(r'"([^"\n]*)"', subtitle.group(1))).lower()
+        for phrase in ("reply path reveals", "identity and address", "default overlay is simulated"):
+            if phrase not in visible:
+                failures.append(f"Android search subtitle must say '{phrase}'")
+    else:
+        failures.append("Android blind search subtitle not found")
+    for name, phrases in {
+        "DIRECT_SEARCH_WARNING": ("direct tcp", "source ip address", "not an anonymous overlay search"),
+        "DEMO_SEARCH_BANNER": ("reply path reveals", "identity and address"),
+    }.items():
+        match = re.search(r'const\s+' + name + r'\s*:\s*&str\s*=\s*"([^"\n]*)"', rust)
+        if not match:
+            failures.append(f"CLI privacy message {name} not found")
+            continue
+        visible = match.group(1).lower()
+        for phrase in phrases:
+            if phrase not in visible:
+                failures.append(f"CLI {name} must say '{phrase}'")
+    return failures
 
 
 def source_files():
@@ -445,8 +476,7 @@ def main():
             if phrase.lower() not in text.lower():
                 failures.append(
                     f"{relative} does not say '{phrase}': the blind query travels "
-                    "through the overlay, and the user has to be told that a shard "
-                    "sees a relay and not the address of the client"
+                    "through the overlay, without implying sender anonymity"
                 )
 
     # Every surface that the user reads carries the statement of the
@@ -479,6 +509,11 @@ def main():
                     f"{relative} does not name '{phrase}': the screen that talks about "
                     "the privacy has to name the observer that the client does not hide"
                 )
+
+    failures.extend(check_search_privacy(
+        read("android/app/src/main/java/org/blackbox/app/ui/screens/SearchScreen.kt"),
+        read("core/crates/blackbox-node/src/main.rs"),
+    ))
 
     # Do not let the nonstandard keyed hash disappear from privacy surfaces.
     for relative in REQUIRED_CRYPTO_DISCLOSURE:

@@ -243,12 +243,12 @@ enough to be disagreed with.
 **How it is proved.**  A review that is published, and the scenarios of
 the self test extended to the side channels that the review names.
 
-### 1.8 The operator of an index shard does not see the address of the client
+### 1.8 The index shard is reached through a relay (sender still disclosed)
 
 The blind query hides the keyword and nothing else.  The blind query travels
 **inside** the overlay now, the way the chunks travel: the client sends it
-over a compiled private route, so the operator of a shard sees the address
-of a *relay* and not the address of the client.  The operator still sees
+over a compiled private route, so the immediate source is the address
+of a *relay*. This does not hide the sender in the reply path. The operator sees
 the size of the query and the time of it, and it can link the queries that
 travel over the same relay together.  It can link them to the client that
 asked for them as well: the reply path of the request ends at the client,
