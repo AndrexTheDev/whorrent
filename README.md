@@ -825,6 +825,7 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::an_export_that_cannot_be_moved_leaves_no_cleartext_behind` | the export is the one place where cleartext reaches the disk: a file that cannot be moved into place leaves no cleartext behind |
 | `engine::tests::a_configuration_with_one_index_shard_is_refused` | a single operator sees the whole query: a configuration that asks for one shard is refused instead of being raised to two in silence |
 | `engine::tests::the_cache_of_the_search_results_is_bounded` | the cache holds the provider of every content that was found: a client that searches a million keywords does not fill the memory of the process with the answers |
+| `crypto::tests::legacy_keyed_hash_is_not_standard_hmac_sha3_512` | the legacy keyed hash matches its 128-byte-pad vector and differs from standard HMAC-SHA3-512 (limitation 22) |
 | `crypto::tests::a_derived_generator_depends_on_its_parent_and_on_its_label` | a derived generator draws from its parent and from its label: two nodes of the simulation never share their stream, and the same parent with the same label always gives the same stream back |
 | `crypto::tests::the_tail_of_the_generator_is_rejected` | a bounded draw throws the draws of the tail of the generator away instead of reducing them: a reduction would give the first values of the range a larger probability, and the shards of a split PIR query would not be drawn uniformly |
 | `torrent::tests::a_magnet_that_names_two_contents_is_refused` | a magnet link names one content: a link that names two of them is refused instead of pairing the secret of one content with the content id of the other |
@@ -1100,6 +1101,14 @@ These are not footnotes, they are the most important part of this document.
     it.  A rendezvous point for the reply path would close the gap: the
     peer would answer to a point that the sender keeps to itself.  That is
     not implemented; it is item 1.10 of the roadmap.
+22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its
+    name, the implementation uses 128-byte pads instead of SHA3-512's
+    72-byte block size. Its HKDF-like expansion is therefore not
+    interoperable HKDF-HMAC-SHA3-512, and its counter wraps beyond 255
+    blocks. The security of this custom construction has not been
+    independently reviewed. Changing it in place would break existing
+    protocol keys and stored data; a versioned replacement and migration
+    are needed (roadmap §1.11).
 
 ---
 

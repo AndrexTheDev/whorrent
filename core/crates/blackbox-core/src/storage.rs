@@ -1159,13 +1159,13 @@ mod tests {
 
     #[test]
     fn chunk_keystream_keeps_its_format_without_growing_past_the_target() {
-        // Independently generated with HMAC-SHA3-512; this also protects the
-        // on-disk format across the partial-block change.
+        // Independently generated from the legacy 128-byte-pad construction
+        // in crypto.rs; this protects the existing on-disk format.
         let expected = hex::decode(concat!(
-            "e5af865950c28c580d77f41c679a50fc68bcd86a653d4e9995bdf532a4cfac59",
-            "f494dc1879ce37f1c6f9ea8f5cca7f808859dead574a9fc9fcd3df4404936417",
-            "c49411095f04b127d402211a8731edda5087eba7c00851f7d06b5641259dd37c",
-            "316593c18a0d30ca19d1be741efd2ef8068d036237b76b9bef617f970a82d3053be6",
+            "0e6488fbb1871bfd7eb87e4a257784bb752d988b308ec76714abfff41624c3cc",
+            "507af19d3adcdd267648d6a288221322067c8e5760f445c0465b9aee622ae7ac",
+            "3a374d168b1ed6d40b4316d41ddfcd678e78c2c8e5c02ee75603b7daa249aad",
+            "53a72226cd45f579f448093211bc3f825a92843674bccaf32af859d4dc7e7d9b12f38",
         )).unwrap();
         for len in [0usize, 1, 63, 64, 65, 130] {
             let stream = chunk_keystream(&[7; 32], &[3; NONCE_LEN], 19, len);
