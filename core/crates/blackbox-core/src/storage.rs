@@ -98,6 +98,14 @@ struct MetadataFile {
     chunks: Vec<ChunkEntry>,
 }
 
+// The writer borrows the descriptor instead of cloning its sensitive fields.
+#[derive(Serialize)]
+struct MetadataFileRef<'a> {
+    version: u32,
+    descriptor: &'a TorrentDescriptor,
+    chunks: &'a [ChunkEntry],
+}
+
 /// Reference to a chunk inside the store.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChunkEntry {
@@ -412,8 +420,9 @@ fn wipe_chunk_tail(data: &mut [u8], len: usize) {
 /// stream depends on the position of the byte and not on the length of the
 /// file, so a record can be appended to the journal without rewriting it
 /// and without breaking the mask of the records that are already there.
+/// The returned keystream belongs to the caller, who must protect and wipe it.
 pub fn metadata_keystream(torrent_key: &[u8; 32], offset: u64, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     let mut position = offset;
     while out.len() < len {
         let block = position / METADATA_BLOCK as u64;
@@ -421,12 +430,14 @@ pub fn metadata_keystream(torrent_key: &[u8; 32], offset: u64, len: usize) -> Ve
         let mut material = Vec::with_capacity(20 + 8);
         material.extend_from_slice(b"blackbox-metadata-v1");
         material.extend_from_slice(&block.to_be_bytes());
-        let digest = crate::crypto::hmac_sha3_512(torrent_key, &material);
+        let digest = Zeroizing::new(crate::crypto::hmac_sha3_512(torrent_key, &material));
         let take = (METADATA_BLOCK - inside).min(len - out.len());
         out.extend_from_slice(&digest[inside..inside + take]);
         position += take as u64;
     }
-    out
+    // The public API transfers the stream to its caller, which is responsible
+    // for wiping it when appropriate.
+    std::mem::take(&mut *out)
 }
 
 // Unknown metadata versions must never be treated as the current layout.
@@ -726,12 +737,15 @@ impl BlindedStore {
         // file itself.  They are moved to the journal, so that a store that
         // was written by an older client keeps its chunks.
         let legacy = self.legacy_chunk_entries(torrent_key)?;
-        let file = MetadataFile {
+        let file = MetadataFileRef {
             version: METADATA_VERSION,
-            descriptor: descriptor.clone(),
-            chunks: Vec::new(),
+            descriptor,
+            chunks: &[],
         };
-        let plaintext = serde_json::to_vec(&file)?;
+        // Keep the partially serialized buffer guarded even if serialization
+        // fails. The descriptor itself remains owned by the caller.
+        let mut plaintext = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *plaintext, &file)?;
         let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
         let sealed = aead.seal(&plaintext, b"descriptor")?;
         let mut padding = vec![0u8; 32];
@@ -807,9 +821,10 @@ impl BlindedStore {
         entry: &ChunkEntry,
     ) -> Result<()> {
         let aead = Aead::derive(torrent_key, b"blackbox-chunk-entry-v1");
-        let plaintext = serde_json::to_vec(entry)?;
+        let mut plaintext = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *plaintext, entry)?;
         let sealed = aead.seal(&plaintext, &entry.index.to_be_bytes())?;
-        let mut record = Vec::with_capacity(12 + sealed.len());
+        let mut record = Zeroizing::new(Vec::with_capacity(12 + sealed.len()));
         record.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
         record.extend_from_slice(&entry.index.to_be_bytes());
         record.extend_from_slice(&sealed);
@@ -824,7 +839,7 @@ impl BlindedStore {
         } else {
             0
         };
-        let mask = metadata_keystream(torrent_key, offset, record.len());
+        let mask = Zeroizing::new(metadata_keystream(torrent_key, offset, record.len()));
         for (byte, mask_byte) in record.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }
@@ -840,8 +855,8 @@ impl BlindedStore {
             return Ok(Vec::new());
         }
         let raw = self.backend.read(&path)?;
-        let mask = metadata_keystream(torrent_key, 0, raw.len());
-        let mut plain = raw;
+        let mask = Zeroizing::new(metadata_keystream(torrent_key, 0, raw.len()));
+        let mut plain = Zeroizing::new(raw);
         for (byte, mask_byte) in plain.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }
@@ -871,8 +886,8 @@ impl BlindedStore {
             }
             let sealed = &plain[offset..offset + len];
             offset += len;
-            let entry: ChunkEntry =
-                serde_json::from_slice(&aead.open(sealed, &index.to_be_bytes())?)?;
+            let plaintext = Zeroizing::new(aead.open(sealed, &index.to_be_bytes())?);
+            let entry: ChunkEntry = serde_json::from_slice(&plaintext)?;
             // A chunk that is stored again replaces its entry: the masks
             // are picked at random, so the entry has to describe the file
             // that is on the disk now.
@@ -1443,6 +1458,51 @@ mod tests {
         let mut file = padding.to_vec();
         file.extend(sealed.iter().enumerate().map(|(i, byte)| *byte ^ padding[i % 32]));
         file
+    }
+
+    #[test]
+    fn borrowed_descriptor_serialization_preserves_the_metadata_layout() {
+        let descriptor = TorrentDescriptor::from_bytes("Name \"with\" unicode: ü", b"payload", 64);
+        let previous = MetadataFile {
+            version: METADATA_VERSION,
+            descriptor: descriptor.clone(),
+            chunks: Vec::new(),
+        };
+        let borrowed = MetadataFileRef {
+            version: METADATA_VERSION,
+            descriptor: &descriptor,
+            chunks: &[],
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *bytes, &borrowed).unwrap();
+        assert_eq!(*bytes, serde_json::to_vec(&previous).unwrap());
+    }
+
+    #[test]
+    fn authenticated_malformed_journal_entry_is_refused_without_changes() {
+        let store = temp_store("malformed-authenticated-journal");
+        let key = [43u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("Journal", b"payload", 64);
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let descriptor_before = store.read_raw(&reference.path).unwrap();
+        let aead = Aead::derive(&key, b"blackbox-chunk-entry-v1");
+        let index = 42u64;
+        let sealed = aead.seal(br#"{"index":42}"#, &index.to_be_bytes()).unwrap();
+        let mut record = Vec::new();
+        record.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        record.extend_from_slice(&index.to_be_bytes());
+        record.extend_from_slice(&sealed);
+        let mask = metadata_keystream(&key, 0, record.len());
+        for (byte, mask_byte) in record.iter_mut().zip(mask) {
+            *byte ^= mask_byte;
+        }
+        let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+        store.write_raw(&journal, &record).unwrap();
+        let version_before = store.version();
+        assert!(matches!(store.load_descriptor(&key), Err(Error::Serde(_))));
+        assert_eq!(store.read_raw(&reference.path).unwrap(), descriptor_before);
+        assert_eq!(store.read_raw(&journal).unwrap(), record);
+        assert_eq!(store.version(), version_before);
     }
 
     #[test]
