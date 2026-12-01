@@ -243,6 +243,10 @@ REQUIRED_FACTS = {
         "sees the address of the client",
         # The operator of the local network sees the first hop.
         "first hop",
+        # The peer that answers a request reads the identity and the
+        # address of the sender from the reply path: the document has to
+        # name that observer as well.
+        "the peer that answers",
         # Nobody outside the project has read the protocol.
         "not been audited",
     ],

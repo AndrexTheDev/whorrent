@@ -8,7 +8,9 @@
 //!   combines both into a **compiled route**,
 //! * the payload is wrapped in an onion with one encrypted layer per hop,
 //! * every request carries the reply path, so the answer travels back through
-//!   relays and the receiver never learns the address of the sender.
+//!   relays instead of straight to the sender.  The reply path ends at the
+//!   sender and travels inside the request, so the peer that answers reads
+//!   the identity and the address of the sender.
 //!
 //! The node is deliberately transport agnostic: it only needs a [`Net`]
 //! implementation, which makes it usable with the deterministic simulator as

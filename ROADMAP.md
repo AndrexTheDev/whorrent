@@ -6,7 +6,9 @@ not a wish list: it is the order of the promise of the project.
 The promise is this: *the metadata lookup and the data transfer must not
 reveal who is talking to whom — not to the index, not to the peers and not
 to the relays.  The operator of the local network sees the address of the
-client and the first hop, and item 1.9 below is about that gap.*
+client and the first hop, and item 1.9 below is about that gap.  The peer
+that answers a request reads the identity and the address of the client
+today, and item 1.10 below is about that gap.*
 
 Two rules decide the order of every item below.
 
@@ -225,8 +227,10 @@ The blind query hides the keyword and nothing else.  The blind query travels
 over a compiled private route, so the operator of a shard sees the address
 of a *relay* and not the address of the client.  The operator still sees
 the size of the query and the time of it, and it can link the queries that
-travel over the same relay together — it cannot link them to the client
-that asked for them.
+travel over the same relay together.  It can link them to the client that
+asked for them as well: the reply path of the request ends at the client,
+so the shard reads the identity and the address of the client — that is
+item 1.10 below.
 
 **What is still open.**  A shard that is operated *outside* of the overlay
 and reached over TCP — the protocol of the command line tool
@@ -242,9 +246,10 @@ instead, and the keyword that the shard sees is still blind.
 
 ### 1.9 The first hop of the route sees the address of the client
 
-A safety route hides the sender from the *receiver*, not from the
-operator that observes the first packet.  Without a network level
-anonymiser, the local operator learns that *somebody* talked to
+A safety route hides the sender from the *relays of the request*, not from
+the operator that observes the first packet — and not from the peer that
+answers the request either, which is item 1.10 below.  Without a network
+level anonymiser, the local operator learns that *somebody* talked to
 *somebody*.  This is a property of every onion routing scheme, and the
 project does not pretend otherwise: the first hop is the weak point of
 the promise.
@@ -258,6 +263,30 @@ not about the operator of the local network.
 the interface of the client names the operator of the first hop as an
 observer, and the adversarial scenarios of the self test say which of the
 observers they model.
+
+### 1.10 The peer that answers a request learns who is talking to it
+
+The reply path is part of the request, and it ends at the sender.  The
+provider of a content and the operator of an index shard read the node id
+and the address of the sender, and the header of the answer carries them
+to the relays of the reply path.  A peer that keeps the node id of a
+sender can link every request of that sender together, and it knows the
+address of the sender as well.  The safety route does not help here: it
+hides the sender from the relays of the *request*, not from the peer that
+answers it.
+
+**What it needs.**  A rendezvous point for the reply path: the sender
+hands the peer a point that it keeps to itself, the answer ends at the
+rendezvous and not at the sender, and the peer learns neither the node id
+nor the address of the sender.  It is the mirror of item 1.1, and it
+touches the wire format of the request and of the answer.
+
+**How it is proved.**  The regression
+`node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender`
+shows what the peer learns today: it captures the packet of the answer
+and opens the layer with the key of the first hop of the reply path, and
+the header names the sender.  When the gap is closed, the same
+regression has to show a rendezvous instead of the sender.
 
 ---
 
