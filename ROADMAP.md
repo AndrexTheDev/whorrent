@@ -172,8 +172,10 @@ after a reply or a partial-batch error, partially decoded compact batches,
 responses that cannot be delivered or are abandoned in the request channel,
 unexpected chunk responses rejected by internal directory, descriptor and
 shard callers, encoded and decrypted response buffers, and the store's
-temporary blinding buffers. Export buffers are also wiped after use, but the
-exported file is intentionally cleartext.
+temporary blinding buffers. Chunk keystream generation avoids overshooting
+its requested length and wipes its block buffers; an oversized reconstructed
+chunk has its discarded tail wiped. Export buffers are also wiped after use,
+but the exported file is intentionally cleartext.
 
 **What it needs.**  Identify and protect remaining copies across the wire,
 transport, providers and caller-owned data; release them as soon as their
@@ -184,7 +186,8 @@ copies, swap, crash dumps already taken, or memory outside the process.
 after the wipe and before deallocation, including partial serving and compact
 decoding errors, failed delivery and responses abandoned in the channel. The
 descriptor and shard regressions exercise unexpected chunk responses through
-the simulated overlay. These tests do not inspect all process memory or
+the simulated overlay; storage tests check keystream compatibility and the
+truncated-tail wipe. These tests do not inspect all process memory or
 establish that a transfer leaves no plaintext behind. A broader
 memory-forensics regression remains future work.
 

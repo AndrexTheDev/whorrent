@@ -807,6 +807,8 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::unexpected_chunks_in_shard_responses_are_wiped` | unexpected chunk answers to a shard query are wiped by sender and receiver |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
+| `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |
+| `storage::tests::an_oversized_chunk_has_its_reconstructed_tail_wiped` | a reconstructed tail is overwritten before truncation, and an oversized stored block still returns the planned chunk |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | a store of the previous version keeps its chunks |
