@@ -296,12 +296,11 @@ fn wipe_chunk(data: &mut [u8]) {
     });
 }
 
-// A reply owns the serving copies returned by a handler. Wipe chunk
-// payloads even if encoding or sending the response fails. This does not
-// wipe the handler's source data or other copies made by the transport.
-struct ServingReply(Message);
+// Wipe owned response chunks after serving, or if delivery to a waiting
+// requester fails. This does not wipe the source data or transport copies.
+struct WipeResponse(Message);
 
-impl ServingReply {
+impl WipeResponse {
     fn wipe_chunks(&mut self) {
         match &mut self.0 {
             Message::Response { payload: ResponsePayload::Chunk { data, .. }, .. } => {
@@ -317,9 +316,22 @@ impl ServingReply {
     }
 }
 
-impl Drop for ServingReply {
+impl Drop for WipeResponse {
     fn drop(&mut self) {
         self.wipe_chunks();
+    }
+}
+
+// If a request has timed out, or its receiver has disappeared, reclaim and
+// wipe the response instead of silently dropping its owned chunk buffers.
+fn deliver_response(sender: Option<Sender<Message>>, message: Message) {
+    match sender {
+        Some(sender) => {
+            if let Err(error) = sender.send(message) {
+                drop(WipeResponse(error.0));
+            }
+        }
+        None => drop(WipeResponse(message)),
     }
 }
 
@@ -334,10 +346,10 @@ pub trait RequestHandler: Send + Sync {
     ) -> Result<ResponsePayload>;
 }
 
-// Protect copies already built if a later request in a batch is invalid.
-struct ServingChunks(Vec<ChunkData>);
+// Protect partially constructed serving and decoded batches on errors.
+pub(crate) struct ChunkBuffers(pub(crate) Vec<ChunkData>);
 
-impl Drop for ServingChunks {
+impl Drop for ChunkBuffers {
     fn drop(&mut self) {
         for chunk in &mut self.0 {
             wipe_chunk(&mut chunk.data);
@@ -375,7 +387,7 @@ pub fn serve_chunk_batch(
     for request in extra {
         wanted.push((request.index, &request.proof));
     }
-    let mut chunks = ServingChunks(Vec::with_capacity(wanted.len()));
+    let mut chunks = ChunkBuffers(Vec::with_capacity(wanted.len()));
     let mut bytes = 0usize;
     for (position, (chunk_index, chunk_proof)) in wanted.iter().enumerate() {
         // The route of a content is not a secret: the chunks are only
@@ -1260,10 +1272,8 @@ impl Node {
                 // decides which one it is.
                 let message = wire::decode(&plaintext, request_id)?;
                 let sender = crate::guard::lock(&self.pending).remove(&request_id);
-                if let Some(sender) = sender {
-                    let _ = sender.send(message);
-                    return Ok(());
-                }
+                deliver_response(sender, message);
+                return Ok(());
             }
             // The response belongs to a request that was answered or that
             // timed out long ago, it is dropped silently.
@@ -1315,7 +1325,7 @@ impl Node {
                 let shared = self.identity.keys.diffie_hellman(&session_pub)?;
                 let session_key = derive_key(&shared, b"blackbox-session-v1");
                 let response = self.handle_request(&session_key, payload);
-                let reply = ServingReply(match response {
+                let reply = WipeResponse(match response {
                     Ok(payload) => Message::Response {
                         request_id,
                         payload,
@@ -2403,12 +2413,12 @@ mod tests {
     fn serving_copies_are_wiped_on_drop_and_on_partial_batch_error() {
         // Capture the allocation after the actual Drop wipe, before free.
         WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
-        let single = ServingReply(Message::Response {
+        let single = WipeResponse(Message::Response {
             request_id: 1,
             payload: ResponsePayload::Chunk { index: 0, data: vec![9; 8] },
         });
         drop(single);
-        let batch = ServingReply(Message::Response {
+        let batch = WipeResponse(Message::Response {
             request_id: 2,
             payload: ResponsePayload::Chunks { chunks: vec![
                 ChunkData { index: 0, data: vec![7; 4] },
@@ -2416,7 +2426,7 @@ mod tests {
             ] },
         });
         // This represents an early error while sending the response.
-        fn failed_send(_reply: ServingReply) -> Result<()> {
+        fn failed_send(_reply: WipeResponse) -> Result<()> {
             Err(Error::Protocol("test failure".into()))
         }
         assert!(failed_send(batch).is_err());
@@ -2435,6 +2445,71 @@ mod tests {
         let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
         assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 4, 6, 8]);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn malformed_compact_batches_wipe_partially_decoded_chunks() {
+        WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let message = Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![
+                    ChunkData { index: 0, data: vec![11; 4] },
+                    ChunkData { index: 1, data: vec![12; 5] },
+                ],
+            },
+        };
+        let encoded = wire::encode(&message).unwrap();
+        // The first chunk is already copied when the second is truncated.
+        assert!(wire::decode(&encoded[..encoded.len() - 1], 1).is_err());
+        // Trailing bytes are rejected after both chunks have been copied.
+        let mut trailing = encoded.clone();
+        trailing.push(99);
+        assert!(wire::decode(&trailing, 1).is_err());
+        let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 4, 5]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        // Success transfers ownership to the caller without wiping the data.
+        match wire::decode(&encoded, 1).unwrap() {
+            Message::Response { payload: ResponsePayload::Chunks { chunks }, .. } => {
+                assert_eq!(chunks[0].data, vec![11; 4]);
+                assert_eq!(chunks[1].data, vec![12; 5]);
+            }
+            _ => panic!("unexpected response"),
+        }
+    }
+
+    #[test]
+    fn undeliverable_responses_wipe_their_chunks() {
+        WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let message = || Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunk { index: 0, data: vec![5; 8] },
+        };
+        deliver_response(None, message());
+        let (sender, receiver) = channel();
+        drop(receiver);
+        deliver_response(Some(sender), Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::Chunks {
+                chunks: vec![
+                    ChunkData { index: 0, data: vec![6; 3] },
+                    ChunkData { index: 1, data: vec![7; 4] },
+                ],
+            },
+        });
+        let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 3, 4]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        // Successful delivery leaves the message intact for its recipient.
+        let (sender, receiver) = channel();
+        deliver_response(Some(sender), message());
+        match receiver.recv().unwrap() {
+            Message::Response { payload: ResponsePayload::Chunk { data, .. }, .. } => {
+                assert_eq!(data, vec![5; 8]);
+            }
+            _ => panic!("unexpected response"),
+        }
     }
 
     /// The secret of the content that the test server serves.
