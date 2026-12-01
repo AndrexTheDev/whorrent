@@ -169,9 +169,10 @@ A process dump of the running client can contain cleartext. The store on
 the disk is blinded, but the memory is not. Some transient buffers are
 now explicitly wiped: the received chunk after processing, serving copies
 after a reply or a partial-batch error, partially decoded compact batches,
-responses that cannot be delivered, encoded and decrypted response buffers,
-and the store's temporary blinding buffers. Export buffers are
-also wiped after use, but the exported file is intentionally cleartext.
+responses that cannot be delivered or are abandoned in the request channel,
+encoded and decrypted response buffers, and the store's temporary blinding
+buffers. Export buffers are also wiped after use, but the exported file is
+intentionally cleartext.
 
 **What it needs.**  Identify and protect remaining copies across the wire,
 transport, providers and caller-owned data; release them as soon as their
@@ -180,9 +181,9 @@ copies, swap, crash dumps already taken, or memory outside the process.
 
 **How it is proved.**  Focused regressions inspect owned buffers immediately
 after the wipe and before deallocation, including partial serving and compact
-decoding errors and failed response delivery. They do not inspect all process
-memory or establish that a transfer leaves no plaintext behind. A broader memory-forensics
-regression remains future work.
+decoding errors, failed delivery and responses abandoned in the channel. They
+do not inspect all process memory or establish that a transfer leaves no
+plaintext behind. A broader memory-forensics regression remains future work.
 
 ### 1.6 The discovery plane needs two operators
 

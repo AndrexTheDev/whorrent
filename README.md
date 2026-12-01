@@ -802,6 +802,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::serving_copies_are_wiped_on_drop_and_on_partial_batch_error` | owned serving buffers are zeroed before release on normal drop, a simulated send error and partial-batch failure; this does not cover every copy in process memory |
 | `node::tests::malformed_compact_batches_wipe_partially_decoded_chunks` | partially decoded chunks are wiped on truncation or trailing-byte errors, without changing successful decoding |
 | `node::tests::undeliverable_responses_wipe_their_chunks` | chunks are wiped when no requester is waiting or its channel is disconnected; successful delivery remains intact |
+| `node::tests::queued_responses_are_wiped_if_the_receiver_is_dropped` | chunks in an accepted but abandoned channel message are wiped when the receiver is dropped |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
