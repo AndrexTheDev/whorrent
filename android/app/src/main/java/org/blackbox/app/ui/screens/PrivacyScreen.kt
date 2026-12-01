@@ -121,6 +121,13 @@ fun PrivacyScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier, s
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Text(
+            text = "The legacy keyed hash used for key derivation and chunk proofs is not " +
+                "standard HMAC-SHA3-512. Its security has not been independently reviewed; " +
+                "replacing it requires a versioned migration.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         // The promise of the overlay covers the index, the peers and the
         // relays.  The observers that are outside of it are named here,
         // because a screen that talks about the privacy has to say who

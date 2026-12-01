@@ -73,6 +73,11 @@
         </div>
         <p class="footnote">No Tor, no VPN, no proxy: the privacy comes from the protocol itself.</p>
         <p class="footnote">
+            The legacy keyed hash used for key derivation and chunk proofs is
+            not standard HMAC-SHA3-512. Its security has not been independently
+            reviewed; replacing it requires a versioned migration.
+        </p>
+        <p class="footnote">
             This console drives the <strong>private overlay</strong> of
             BlackBox, and it drives nothing else.  The public network of
             BitTorrent is never contacted: a tracker and the peers of a
