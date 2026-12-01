@@ -1258,7 +1258,10 @@ impl Engine {
                 }
                 return Err(Error::Protocol(message));
             }
-            _ => return Err(Error::Protocol("unexpected descriptor response".into())),
+            unexpected => {
+                crate::node::discard_response(unexpected);
+                return Err(Error::Protocol("unexpected descriptor response".into()));
+            }
         };
 
         // The descriptor is encrypted with the magnet secret.  A client that
@@ -2394,6 +2397,79 @@ mod tests {
             matches!(answer, ProviderAnswer::Unexpected),
             "an acknowledgement is not a chunk"
         );
+    }
+
+    #[test]
+    fn unexpected_chunks_in_descriptor_responses_are_wiped() {
+        struct WrongDescriptor { batch: bool }
+        impl RequestHandler for WrongDescriptor {
+            fn handle(
+                &self,
+                _node: &Node,
+                _session_key: &[u8; 32],
+                payload: &RequestPayload,
+            ) -> Result<ResponsePayload> {
+                match payload {
+                    RequestPayload::Descriptor { .. } if self.batch => {
+                        Ok(ResponsePayload::Chunks { chunks: vec![
+                            crate::node::ChunkData { index: 0, data: vec![91; 173] },
+                            crate::node::ChunkData { index: 1, data: vec![92; 181] },
+                        ] })
+                    }
+                    RequestPayload::Descriptor { .. } => {
+                        Ok(ResponsePayload::Chunk { index: 0, data: vec![91; 173] })
+                    }
+                    _ => Err(Error::Unsupported("test handler".into())),
+                }
+            }
+        }
+
+        for batch in [false, true] {
+            let name = if batch { "unexpected-batch" } else { "unexpected-chunk" };
+            let engine = Engine::new(temp_config(name)).unwrap();
+            let hits = engine.search("blackbox").unwrap();
+            assert!(!hits.is_empty());
+            engine.overlay_nodes[1].set_handler(Arc::new(WrongDescriptor { batch }));
+            crate::node::WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+            let error = engine.add_torrent(&hits[0].magnet_uri).unwrap_err();
+            let wiped = crate::node::WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+            assert!(error.to_string().contains("unexpected descriptor response"));
+            // Each chunk has a serving copy and a decoded receiver copy. Both
+            // must have been wiped before their allocations were released.
+            for length in if batch { vec![173, 181] } else { vec![173] } {
+                let buffers: Vec<_> = wiped.iter().filter(|buffer| buffer.len() == length).collect();
+                assert!(buffers.len() >= 2, "missing a wipe for length {length}");
+                assert!(buffers.iter().all(|buffer| buffer.iter().all(|byte| *byte == 0)));
+            }
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn unexpected_chunks_in_shard_responses_are_wiped() {
+        struct WrongShard;
+        impl RequestHandler for WrongShard {
+            fn handle(
+                &self,
+                _node: &Node,
+                _session_key: &[u8; 32],
+                _payload: &RequestPayload,
+            ) -> Result<ResponsePayload> {
+                Ok(ResponsePayload::Chunks { chunks: vec![
+                    crate::node::ChunkData { index: 0, data: vec![91; 173] },
+                ] })
+            }
+        }
+        let engine = Engine::new(temp_config("unexpected-shard-chunk")).unwrap();
+        engine.overlay_nodes[2].set_handler(Arc::new(WrongShard));
+        crate::node::WIPED_CHUNKS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let error = engine.search("blackbox").unwrap_err();
+        let wiped = crate::node::WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert!(error.to_string().contains("unexpected answer of the shard"));
+        let buffers: Vec<_> = wiped.iter().filter(|buffer| buffer.len() == 173).collect();
+        assert!(buffers.len() >= 2, "both the sender and receiver must wipe their copies");
+        assert!(buffers.iter().all(|buffer| buffer.iter().all(|byte| *byte == 0)));
+        engine.shutdown();
     }
 
     #[test]

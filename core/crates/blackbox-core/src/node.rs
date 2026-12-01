@@ -283,7 +283,7 @@ pub enum Message {
 // Tests may inspect the live allocations after wiping, before they are freed.
 #[cfg(test)]
 thread_local! {
-    static WIPED_CHUNKS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static WIPED_CHUNKS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn wipe_chunk(data: &mut [u8]) {
@@ -320,6 +320,11 @@ impl Drop for WipeResponse {
     fn drop(&mut self) {
         self.wipe_chunks();
     }
+}
+
+// Discard an unexpected response without leaving its owned chunk data behind.
+pub(crate) fn discard_response(message: Message) {
+    drop(WipeResponse(message));
 }
 
 // The channel may accept a response immediately before the requester times
@@ -828,7 +833,10 @@ impl Node {
             Message::Error { message, .. } => {
                 return Err(Error::Protocol(format!("directory error: {message}")))
             }
-            _ => return Err(Error::Protocol("unexpected directory response".into())),
+            unexpected => {
+                discard_response(unexpected);
+                return Err(Error::Protocol("unexpected directory response".into()));
+            }
         }
         *crate::guard::lock(&self.private_route) = Some(route.clone());
         Ok(route)
@@ -858,7 +866,10 @@ impl Node {
             Message::Error { message, .. } => {
                 return Err(Error::Protocol(format!("directory error: {message}")))
             }
-            _ => return Err(Error::Protocol("unexpected directory response".into())),
+            unexpected => {
+                discard_response(unexpected);
+                return Err(Error::Protocol("unexpected directory response".into()));
+            }
         };
         // The directory re-sealed the blob to our ephemeral key.
         let shared = ephemeral.diffie_hellman(&directory.public_key)?;
@@ -893,7 +904,10 @@ impl Node {
                 payload: ResponsePayload::Nodes { nodes },
                 ..
             } => nodes,
-            _ => return Err(Error::Protocol("unexpected node list response".into())),
+            unexpected => {
+                discard_response(unexpected);
+                return Err(Error::Protocol("unexpected node list response".into()));
+            }
         };
         let count = nodes.len();
         for node in nodes {
