@@ -525,6 +525,11 @@ fn the_client_refuses_to_ask_a_shard_without_a_relay() {
     for node in &nodes {
         node.set_directory(directory.identity.info.clone());
     }
+    // The directory knows the nodes that talk to it: the first hop of the
+    // reply path is the only hop that the directory sends a packet to, and
+    // a hop that is not a node of the network is refused.
+    directory.add_node(shard_node.identity.info.clone());
+    directory.add_node(client.identity.info.clone());
     {
         let handles = nodes.clone();
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
