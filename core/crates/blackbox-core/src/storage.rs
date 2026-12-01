@@ -184,6 +184,13 @@ pub trait StoreBackend: Send + Sync {
     fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
         self.write(path, data)
     }
+    /// Prepare a newly staged legacy journal before replacing its descriptor.
+    /// The default is a no-op and gives no persistence guarantees. A backend
+    /// may synchronize the journal and its directory; an error stops migration
+    /// before descriptor replacement.
+    fn sync_migration_journal(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     /// Append bytes to a file (the file is created when it is missing).
     ///
     /// The journal of the chunks of a content grows with every chunk, so
@@ -219,6 +226,19 @@ impl FsBackend {
 
     fn path(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
+    }
+
+    // Directory synchronization is used only where this backend explicitly
+    // supports it. Other platforms still sync the journal file, but do not
+    // obtain a durability guarantee for the directory entry.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn sync_journal_directory(directory: &Path) -> std::io::Result<()> {
+        std::fs::File::open(directory)?.sync_all()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn sync_journal_directory(_directory: &Path) -> std::io::Result<()> {
+        Ok(())
     }
 
     // Write the new descriptor into a uniquely created file in the same
@@ -282,6 +302,18 @@ impl StoreBackend for FsBackend {
 
     fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
         self.replace_descriptor_with(path, |file| file.write_all(data))
+    }
+
+    fn sync_migration_journal(&self, path: &str) -> Result<()> {
+        let journal = self.path(path);
+        // Open without truncation; a successful flush in append is not a
+        // durable-write barrier. The directory entry needs its own barrier.
+        std::fs::OpenOptions::new().write(true).open(&journal)?.sync_all()?;
+        let directory = journal.parent().ok_or_else(|| {
+            Error::InvalidArgument("journal path has no parent".into())
+        })?;
+        Self::sync_journal_directory(directory)?;
+        Ok(())
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -784,10 +816,11 @@ impl BlindedStore {
     /// the caller so the existing bytes remain available for recovery.
     /// Version 0 migration refuses an existing journal and writes its entries
     /// before replacing the descriptor. The filesystem backend stages the
-    /// descriptor in the same directory before renaming it; custom backends
-    /// may still tear writes. Migration is not crash-safe: durable journal and
-    /// rename ordering is not guaranteed. Callers must serialize concurrent
-    /// changes and keep a backup.
+    /// descriptor in the same directory before renaming it and synchronizes
+    /// staged journal data (and its directory on Linux and Android) first.
+    /// Custom backends may still tear writes or skip synchronization. This is
+    /// not a crash-safe migration; callers must serialize concurrent changes
+    /// and keep a backup.
     ///
     /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
     /// the file looks exactly like the blinded chunk files.
@@ -836,8 +869,14 @@ impl BlindedStore {
         // An interrupted append may leave a partial journal; a retry refuses it
         // rather than silently choosing between the two copies.
         if let Some(entries) = legacy {
+            let has_entries = !entries.is_empty();
             for entry in entries {
                 self.append_chunk_entry(torrent_key, &entry)?;
+            }
+            if has_entries {
+                // If the backend cannot finish the barrier, leave the old
+                // descriptor in place and retain the staged journal.
+                self.backend.sync_migration_journal(&journal)?;
             }
         }
         // A custom backend may partially modify the descriptor on failure.
@@ -1736,6 +1775,9 @@ mod tests {
                 self.inner.replace_descriptor(path, data)
             }
         }
+        fn sync_migration_journal(&self, path: &str) -> Result<()> {
+            self.inner.sync_migration_journal(path)
+        }
         fn append(&self, path: &str, data: &[u8]) -> Result<()> { self.inner.append(path, data) }
         fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
         fn exists(&self, path: &str) -> bool { self.inner.exists(path) }
@@ -1777,6 +1819,105 @@ mod tests {
         assert_eq!(backend.list("meta").unwrap().len(), 2);
         assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
         assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn filesystem_journal_barrier_propagates_errors_and_preserves_bytes() {
+        let store = temp_store("journal-sync");
+        let backend = FsBackend::new(store.root().to_path_buf()).unwrap();
+        let path = "meta/staged.chunks";
+        assert!(matches!(backend.sync_migration_journal(path), Err(Error::Io(_))));
+        backend.append(path, b"staged journal").unwrap();
+        backend.sync_migration_journal(path).unwrap();
+        assert_eq!(backend.read(path).unwrap(), b"staged journal".to_vec());
+    }
+
+    struct BarrierBackend {
+        inner: MemBackend,
+        events: Mutex<Vec<&'static str>>,
+        fail_sync: bool,
+    }
+
+    impl StoreBackend for BarrierBackend {
+        fn write(&self, path: &str, data: &[u8]) -> Result<()> { self.inner.write(path, data) }
+        fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
+            crate::guard::lock(&self.events).push("replace");
+            self.inner.write(path, data)
+        }
+        fn sync_migration_journal(&self, path: &str) -> Result<()> {
+            crate::guard::lock(&self.events).push("sync");
+            // The file must already exist before the barrier is requested.
+            self.inner.read(path)?;
+            if self.fail_sync {
+                return Err(std::io::Error::other("injected journal sync failure").into());
+            }
+            Ok(())
+        }
+        fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+            crate::guard::lock(&self.events).push("append");
+            self.inner.append(path, data)
+        }
+        fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
+        fn exists(&self, path: &str) -> bool { self.inner.exists(path) }
+        fn len(&self, path: &str) -> Result<u64> { self.inner.len(path) }
+        fn list(&self, directory: &str) -> Result<Vec<String>> { self.inner.list(directory) }
+        fn remove(&self, path: &str) -> Result<()> { self.inner.remove(path) }
+        fn clear(&self, directory: &str) -> Result<()> { self.inner.clear(directory) }
+    }
+
+    #[test]
+    fn legacy_migration_waits_for_the_journal_barrier_and_preserves_on_failure() {
+        for (fail_sync, has_entries) in [(false, true), (true, true), (false, false)] {
+            let backend = Arc::new(BarrierBackend {
+                inner: MemBackend::new(),
+                events: Mutex::new(Vec::new()),
+                fail_sync,
+            });
+            let store = BlindedStore {
+                backend: backend.clone(),
+                root: PathBuf::from("/memory"),
+                version: AtomicU64::new(0),
+            };
+            let key = [51u8; 32];
+            let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+            let entries = if has_entries {
+                vec![store.put_chunk(&key, 0, b"first").unwrap(),
+                     store.put_chunk(&key, 1, b"second").unwrap()]
+            } else {
+                Vec::new()
+            };
+            let reference = store.store_descriptor(&key, &descriptor).unwrap();
+            let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: entries };
+            let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+            store.write_raw(&reference.path, &bytes).unwrap();
+            crate::guard::lock(&backend.events).clear();
+            let result = store.store_descriptor(&key, &descriptor);
+            let events = crate::guard::lock(&backend.events).clone();
+            if fail_sync {
+                assert!(matches!(result, Err(Error::Io(_))));
+                assert_eq!(events, vec!["append", "append", "sync"]);
+                assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+                let loaded = store.load_descriptor(&key).unwrap();
+                assert_eq!(loaded.chunks.len(), 2);
+                assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
+                let staged = store.load_chunk_entries(&key).unwrap();
+                assert_eq!(staged.len(), 2);
+                let journal = store.journal_path(&BlindedStore::descriptor_name(&key));
+                let staged_bytes = store.read_raw(&journal).unwrap();
+                assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
+                assert_eq!(store.read_raw(&journal).unwrap(), staged_bytes);
+                assert_eq!(*crate::guard::lock(&backend.events), events);
+            } else {
+                result.unwrap();
+                if has_entries {
+                    assert_eq!(events, vec!["append", "append", "sync", "replace"]);
+                    assert_eq!(store.load_descriptor(&key).unwrap().chunks.len(), 2);
+                } else {
+                    assert_eq!(events, vec!["replace"]);
+                    assert!(store.load_descriptor(&key).unwrap().chunks.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
