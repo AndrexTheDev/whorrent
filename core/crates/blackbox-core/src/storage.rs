@@ -178,6 +178,12 @@ pub struct ForensicsReport {
 pub trait StoreBackend: Send + Sync {
     /// Write a file (path relative to the store root).
     fn write(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Replace a descriptor. The default delegates to `write` and may tear;
+    /// implementations can override it with an atomic replacement. This does
+    /// not promise durable ordering with the journal.
+    fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.write(path, data)
+    }
     /// Append bytes to a file (the file is created when it is missing).
     ///
     /// The journal of the chunks of a content grows with every chunk, so
@@ -214,12 +220,68 @@ impl FsBackend {
     fn path(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
     }
+
+    // Write the new descriptor into a uniquely created file in the same
+    // directory, then rename it over the old descriptor. The injectable
+    // writer also lets tests exercise a failure after a partial write.
+    fn replace_descriptor_with<F>(&self, relative: &str, write: F) -> Result<()>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
+        let target = self.path(relative);
+        let directory = target.parent().ok_or_else(|| {
+            Error::InvalidArgument("descriptor path has no parent".into())
+        })?;
+        let mut created = None;
+        for _ in 0..16 {
+            let mut random = [0u8; 16];
+            fill_random(&mut random)?;
+            let temporary = directory.join(format!(".blackbox-{}.tmp", hex::encode(random)));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&temporary) {
+                Ok(file) => {
+                    created = Some((temporary, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let (temporary, mut file) = created.ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create a unique temporary descriptor",
+            ))
+        })?;
+        let result = (|| -> std::io::Result<()> {
+            write(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &target)
+        })();
+        if result.is_err() {
+            // Cleanup is best-effort. A crash or a removal failure can leave
+            // an encrypted temporary file behind.
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.map_err(Error::from)
+    }
 }
 
 impl StoreBackend for FsBackend {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         std::fs::write(self.path(path), data)?;
         Ok(())
+    }
+
+    fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.replace_descriptor_with(path, |file| file.write_all(data))
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -721,9 +783,11 @@ impl BlindedStore {
     /// unknown metadata version is not overwritten. The error is returned to
     /// the caller so the existing bytes remain available for recovery.
     /// Version 0 migration refuses an existing journal and writes its entries
-    /// before replacing the descriptor. It is not crash-safe: descriptor
-    /// writes can be torn and the backend does not guarantee durable ordering.
-    /// The caller must serialize concurrent changes and keep a backup.
+    /// before replacing the descriptor. The filesystem backend stages the
+    /// descriptor in the same directory before renaming it; custom backends
+    /// may still tear writes. Migration is not crash-safe: durable journal and
+    /// rename ordering is not guaranteed. Callers must serialize concurrent
+    /// changes and keep a backup.
     ///
     /// The file layout is `[32 byte random padding][blinded ciphertext]`, so
     /// the file looks exactly like the blinded chunk files.
@@ -776,8 +840,8 @@ impl BlindedStore {
                 self.append_chunk_entry(torrent_key, &entry)?;
             }
         }
-        // A failed backend write may still have modified the descriptor.
-        let result = self.backend.write(&self.meta_path(&name), &file_bytes);
+        // A custom backend may partially modify the descriptor on failure.
+        let result = self.backend.replace_descriptor(&self.meta_path(&name), &file_bytes);
         self.changed();
         result?;
         Ok(FileRef {
@@ -1624,6 +1688,95 @@ mod tests {
         let reloaded = store.load_descriptor(&key).unwrap();
         assert_eq!(reloaded.chunks.len(), 1);
         assert_eq!(store.get_chunk(&key, &reloaded.chunks[0]).unwrap(), payload);
+    }
+
+    #[test]
+    fn filesystem_descriptor_replacement_keeps_the_old_file_on_staging_failure() {
+        let store = temp_store("atomic-descriptor-backend");
+        let backend = FsBackend::new(store.root().to_path_buf()).unwrap();
+        let path = "meta/descriptor.meta";
+        backend.write(path, b"old descriptor").unwrap();
+        let before = backend.list("meta").unwrap();
+        let failure = backend.replace_descriptor_with(path, |file| {
+            file.write_all(b"partial new descriptor")?;
+            Err(std::io::Error::other("injected staging failure"))
+        });
+        assert!(matches!(failure, Err(Error::Io(_))));
+        assert_eq!(backend.read(path).unwrap(), b"old descriptor".to_vec());
+        assert_eq!(backend.list("meta").unwrap(), before);
+
+        backend.replace_descriptor(path, b"new descriptor").unwrap();
+        assert_eq!(backend.read(path).unwrap(), b"new descriptor".to_vec());
+        assert_eq!(backend.list("meta").unwrap(), before);
+        backend.replace_descriptor("meta/created.meta", b"created").unwrap();
+        assert_eq!(backend.read("meta/created.meta").unwrap(), b"created".to_vec());
+
+        // A target directory makes rename fail. The temporary file is removed.
+        std::fs::create_dir(store.root().join("meta/occupied.meta")).unwrap();
+        let before_rename_failure = backend.list("meta").unwrap();
+        assert!(backend.replace_descriptor("meta/occupied.meta", b"data").is_err());
+        assert!(store.root().join("meta/occupied.meta").is_dir());
+        assert_eq!(backend.list("meta").unwrap(), before_rename_failure);
+    }
+
+    struct StagingFailureBackend {
+        inner: FsBackend,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl StoreBackend for StagingFailureBackend {
+        fn write(&self, path: &str, data: &[u8]) -> Result<()> { self.inner.write(path, data) }
+        fn replace_descriptor(&self, path: &str, data: &[u8]) -> Result<()> {
+            if self.fail.load(Ordering::Relaxed) {
+                self.inner.replace_descriptor_with(path, |file| {
+                    file.write_all(&data[..data.len().min(5)])?;
+                    Err(std::io::Error::other("injected staging failure"))
+                })
+            } else {
+                self.inner.replace_descriptor(path, data)
+            }
+        }
+        fn append(&self, path: &str, data: &[u8]) -> Result<()> { self.inner.append(path, data) }
+        fn read(&self, path: &str) -> Result<Vec<u8>> { self.inner.read(path) }
+        fn exists(&self, path: &str) -> bool { self.inner.exists(path) }
+        fn len(&self, path: &str) -> Result<u64> { self.inner.len(path) }
+        fn list(&self, directory: &str) -> Result<Vec<String>> { self.inner.list(directory) }
+        fn remove(&self, path: &str) -> Result<()> { self.inner.remove(path) }
+        fn clear(&self, directory: &str) -> Result<()> { self.inner.clear(directory) }
+    }
+
+    #[test]
+    fn failed_filesystem_staging_preserves_the_legacy_descriptor_and_journal() {
+        let dir = std::env::temp_dir().join("blackbox-test-fs-staging-migration");
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(StagingFailureBackend {
+            inner: FsBackend::new(dir.clone()).unwrap(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store = BlindedStore {
+            backend: backend.clone(),
+            root: dir,
+            version: AtomicU64::new(0),
+        };
+        let key = [50u8; 32];
+        let descriptor = TorrentDescriptor::from_bytes("legacy", b"payload", 64);
+        let entry = store.put_chunk(&key, 0, b"first").unwrap();
+        let reference = store.store_descriptor(&key, &descriptor).unwrap();
+        let legacy = StoredTorrent { descriptor: descriptor.clone(), chunks: vec![entry] };
+        let bytes = metadata_fixture(&key, &serde_json::to_vec(&legacy).unwrap());
+        store.write_raw(&reference.path, &bytes).unwrap();
+        backend.fail.store(true, Ordering::Relaxed);
+        assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Io(_))));
+        assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
+        let loaded = store.load_descriptor(&key).unwrap();
+        assert_eq!(loaded.chunks.len(), 1);
+        assert_eq!(store.get_chunk(&key, &loaded.chunks[0]).unwrap(), b"first".to_vec());
+        let staged = store.load_chunk_entries(&key).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(store.get_chunk(&key, &staged[0]).unwrap(), b"first".to_vec());
+        assert_eq!(backend.list("meta").unwrap().len(), 2);
+        assert!(matches!(store.store_descriptor(&key, &descriptor), Err(Error::Unsupported(_))));
+        assert_eq!(store.read_raw(&reference.path).unwrap(), bytes);
     }
 
     #[test]
