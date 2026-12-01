@@ -1164,6 +1164,16 @@ These are not footnotes, they are the most important part of this document.
     it.  A rendezvous point for the reply path would close the gap: the
     peer would answer to a point that the sender keeps to itself.  That is
     not implemented; it is item 1.10 of the roadmap.
+
+    For direct users of the Rust node API, `NodeConfig::default()` now
+    refuses outgoing `Node::request` calls unless `allow_sender_disclosure`
+    is explicitly set to `true`. Directory operations that use requests are
+    also refused. The in-process simulated engine deliberately opts in so
+    its demo continues to work. This is not a network kill switch: relaying,
+    inbound requests and answers, `TcpShard`, transport users, socket binding
+    and other network paths are outside this guard. Enabling it does not
+    make the reply path anonymous. Existing Rust `NodeConfig` struct literals
+    must include the new field and make an explicit choice.
 22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its
     name, the implementation uses 128-byte pads instead of SHA3-512's
     72-byte block size. Its HKDF-like expansion is therefore not

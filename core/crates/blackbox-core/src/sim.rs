@@ -358,6 +358,7 @@ fn qa_config(padded: bool) -> NodeConfig {
         safety_hops: 2,
         private_hops: 1,
         request_timeout: Duration::from_secs(4),
+        allow_sender_disclosure: true, // QA uses a simulated network
     }
 }
 

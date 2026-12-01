@@ -639,6 +639,10 @@ impl Engine {
             safety_hops: config.privacy.safety_hops(),
             private_hops: config.privacy.private_hops(),
             request_timeout: Duration::from_secs(8),
+            // The engine currently uses only an in-process simulated
+            // overlay. Its legacy reply path discloses the sender; this is
+            // not permission or protection for a real network deployment.
+            allow_sender_disclosure: true,
         };
 
         // The overlay: one directory, one seeder, the index shards and a
