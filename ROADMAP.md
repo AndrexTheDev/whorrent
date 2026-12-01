@@ -342,7 +342,11 @@ touches the wire format of the request and of the answer.
 current revealing reply path. Rust callers must explicitly enable
 `allow_sender_disclosure` to send them; the simulated engine and simulated
 QA deliberately do so. Relaying the traffic of other nodes has its own
-guard (`allow_relaying`, item 1.3). This does not redesign the wire format
+guard (`allow_relaying`, item 1.3), and answering incoming requests has
+its own guard (`allow_answering`): a node that never opted in drops a
+request silently, counts the refusal in `NodeStats::answers_refused` and
+sends nothing, before the reply path is even looked at. This does not
+redesign the wire format
 or control the separate direct `TcpShard` opt-in. It is not an
 anonymous mode or a system-wide kill switch. Adding the configuration field also
 requires existing `NodeConfig` struct literals to be updated.

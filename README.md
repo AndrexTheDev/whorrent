@@ -850,6 +850,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_relay_drops_a_packet_that_names_a_node_it_does_not_know` | a relay forwards to the nodes of its own routing table: a packet that names a node it does not know is dropped and counted, and nothing reaches the host of the attacker |
 | `node::tests::a_relay_forwards_to_a_node_of_its_own_routing_table` | the other side of the same rule: a relay that knows the next hop forwards the packet to it |
 | `node::tests::relaying_is_refused_by_default_before_the_routing_table_is_consulted` | a node that never opted into relaying drops the layer silently, counts the refusal in `relays_refused` and sends nothing, even when it knows the next hop |
+| `node::tests::answering_is_refused_by_default_before_the_reply_path_is_looked_at` | a node that never opted into answering drops the request silently, counts the refusal in `answers_refused` and sends nothing, whatever the reply path of the request looks like |
 | `node::tests::a_request_whose_reply_path_starts_at_a_stranger_is_refused` | the receiver of a request answers over a hop that it knows: a reply path that starts at a host of the choice of the peer is refused, counted and not answered |
 | `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` | the reply path ends at the sender and travels inside the request: the peer that answers reads the identity and the address of the sender, and the header of the answer carries them to the relays of the reply path (limitation 21) |
 | `node::tests::serving_copies_are_wiped_on_drop_and_on_partial_batch_error` | owned serving buffers are zeroed before release on normal drop, a simulated send error and partial-batch failure; this does not cover every copy in process memory |
@@ -1189,7 +1190,7 @@ These are not footnotes, they are the most important part of this document.
     is explicitly set to `true`. Directory operations that use requests are
     also refused. The in-process simulated engine deliberately opts in so
     its demo continues to work. This is not a network kill switch:
-    inbound requests and answers, direct transport users, socket binding
+    direct transport users, socket binding
     and other network paths are outside this guard. `TcpShard` has its own
     separate opt-in and is not controlled by `NodeConfig`. Enabling it does not
     make the reply path anonymous. Existing Rust `NodeConfig` struct literals
@@ -1205,6 +1206,17 @@ These are not footnotes, they are the most important part of this document.
     because their overlay only works when the nodes relay. This guard does
     not make relaying anonymous, and it does not cover answering requests
     or other transports.
+
+    Answering has its own guard too: `NodeConfig::default()` refuses to
+    answer incoming requests unless `allow_answering` is explicitly set to
+    `true`. An answer reveals that the node is alive and participates, the
+    work of the answer is spent on the request of the peer, and the answer
+    travels over a reply path the peer chose. A refused request is dropped
+    silently and counted in `NodeStats::answers_refused`, before its reply
+    path is even looked at. The simulated engine and the simulated QA opt
+    in because their overlay only works when the nodes answer. This guard
+    does not make answering anonymous, and it does not cover relaying,
+    outgoing requests or other transports.
 22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its
     name, the implementation uses 128-byte pads instead of SHA3-512's
     72-byte block size. Its HKDF-like expansion is therefore not
