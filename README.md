@@ -373,9 +373,16 @@ is replaced; an already existing journal causes the migration to be refused
 without changing either file. A failed append may leave a partial journal:
 keep both files and reconcile them rather than deleting either blindly.
 
-This is **not a crash-safe migration**. A torn descriptor write can still
-lose the old descriptor, and the backend does not guarantee durable write
-ordering. Concurrent changes to the same store must be serialized by the
+The filesystem backend writes the encrypted, blinded descriptor to a unique
+file in the same directory, synchronizes that file and renames it over the
+destination. A staging error leaves the existing descriptor untouched; rename
+atomicity depends on the filesystem and platform. Failed cleanup or a crash
+can leave a temporary encrypted file. The in-memory backend replaces it under
+a lock; a custom backend using the default method can still tear writes.
+
+This is **not a crash-safe migration**. The journal and directory are not
+synchronized for durable ordering, so a power loss can still lose entries or
+metadata. Concurrent changes to the same store must be serialized by the
 caller, including across processes. Keep a backup before migrating.
 
 ### Layer 4 — adaptive mid latency mode
@@ -823,6 +830,8 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::legacy_migration_refuses_an_existing_journal_without_modifying_files` | version 0 migration refuses existing journals, including empty ones, and preserves both files |
 | `storage::tests::failed_legacy_journal_appends_keep_the_old_descriptor_and_block_retry` | injected partial appends preserve the old descriptor and prevent an unsafe retry |
 | `storage::tests::descriptor_write_failures_after_staging_are_not_claimed_crash_safe` | injected descriptor failures demonstrate both preserved and torn old metadata after staging |
+| `storage::tests::filesystem_descriptor_replacement_keeps_the_old_file_on_staging_failure` | staging and rename errors preserve the old filesystem file and clean up the temporary file in the tested cases |
+| `storage::tests::failed_filesystem_staging_preserves_the_legacy_descriptor_and_journal` | a partial filesystem staging failure leaves the legacy descriptor readable and the staged journal intact |
 | `storage::tests::the_metadata_of_a_content_is_not_rewritten_for_every_chunk` | the file of the descriptor does not grow with the number of chunks |
 | `storage::tests::an_entry_cannot_be_moved_to_another_chunk` | an entry of the journal is bound to the chunk it describes |
 | `storage::tests::a_store_of_the_first_version_is_still_readable` | compatible version 0 metadata remains readable and its chunks survive an uninterrupted migration with no existing journal |

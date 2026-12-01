@@ -346,9 +346,13 @@ Legacy metadata without a version still means layout version 0. Replacing it
 now refuses an existing journal and stages its entries before writing the new
 descriptor; an interrupted append leaves the old descriptor in place and a
 possibly partial journal that blocks automatic retry. This is a partial
-safeguard, not algorithm versioning or a crash-safe migration: the descriptor
-write can still tear, durable ordering is not guaranteed, and concurrent
-modifications must be serialized externally. Back up the store first.
+safeguard, not algorithm versioning or a crash-safe migration. The filesystem
+backend synchronizes a temporary encrypted descriptor before renaming it in
+the same directory, but rename semantics depend on the platform and filesystem;
+custom backends may still tear writes. The journal and directory are not
+synchronized for durable ordering, and concurrent modifications must be
+serialized externally. A failed cleanup or crash may leave an encrypted
+temporary file. Back up the store first.
 A complete migration must keep the old copy recoverable until the new one is
 verified and durably committed. The exact negotiation and migration design
 still needs review; no new format is implemented yet.
