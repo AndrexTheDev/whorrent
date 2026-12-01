@@ -1017,7 +1017,10 @@ impl OverlayShard {
                 Ok(answer)
             }
             Message::Error { message, .. } => Err(Error::Protocol(message)),
-            _ => Err(Error::Protocol("unexpected answer of the shard".into())),
+            unexpected => {
+                crate::node::discard_response(unexpected);
+                Err(Error::Protocol("unexpected answer of the shard".into()))
+            }
         }
     }
 }
