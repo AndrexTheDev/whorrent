@@ -163,14 +163,12 @@ whole catalogue.  The catalogue is therefore expensive to collect and not
 invisible while it is collected; the *interest* of a client that searches
 for one word stays hidden either way.
 
-The blind query hides the **keyword** and nothing else, but it does not
-cost the address of the client any more.  The query travels **inside the
-overlay**, the way the chunks travel: the client sends it over a compiled
-private route, so the operator of a shard sees the address of a *relay* and
-not the address of the client.  The operator still sees the size of the
-query and the time of it, and it can link the queries that travel over the
-same relay together — but it cannot link them to the client that asked for
-them.
+The blind query is designed to hide the **keyword** from each non-colluding
+shard. The blind query travels **inside the overlay**, the way the chunks
+travel: the immediate network source is a relay, not the client. However,
+the answering shard can read the sender's node identity and advertised
+address in the reply path (limitation 21). It also sees query size and
+timing. An advertised address is not necessarily the public source IP.
 
 A shard that is operated *outside* of the overlay and reached over TCP —
 the protocol of the command line tool `blackbox-node search` — still sees
@@ -1037,8 +1035,7 @@ These are not footnotes, they are the most important part of this document.
    seeder, relays) so that the application is usable without external
    infrastructure.  Real deployments need a directory operator and a set of
    relays; the client part of the protocol does not change.
-9. **The operator of an index shard does not see the address of the
-   client, but it sees the address of a relay.**  The blind query hides
+9. **The answering index shard can see the sender's identity and address.**  The blind query hides
    the **keyword**: a shard sees a vector that is distributed
    independently of what was asked for.  It sees everything else.  The
    query travels inside the overlay, over a compiled private route, so the

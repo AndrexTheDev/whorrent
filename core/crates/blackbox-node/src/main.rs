@@ -36,6 +36,10 @@ const MAX_SHARD_REQUEST: usize = 16 * 1024 * 1024;
 /// beyond the bound is closed without an answer.
 const MAX_SHARD_CONNECTIONS: usize = 64;
 
+// This is the direct TCP command, not the overlay search used by the app.
+const DIRECT_SEARCH_WARNING: &str = "warning: direct TCP search exposes your source IP address to shards it reaches; it is not an anonymous overlay search. Hostnames may also be resolved locally.";
+const DEMO_SEARCH_BANNER: &str = "-- blind search: the request reaches each shard through a relay, but the reply path reveals the sender's identity and address to the answering shard --";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned().unwrap_or_else(|| "demo".to_string());
@@ -200,15 +204,9 @@ fn demo(args: &[String]) -> Result<(), String> {
             .unwrap_or(0)
     );
 
-    // The keyword stays hidden from the operator of a shard, and so does
-    // the address of the client: the query travels through the overlay,
-    // so the operator of a shard sees the address of a relay.  The
-    // catalogue of the overlay is never handed out either.
-    println!(
-        "\n-- blind search (the shards never learn the keyword and never the \
-         catalogue, and they never see the address of the client either: the \
-         query travels through the overlay) --"
-    );
+    // The immediate source is a relay, but the reply path discloses the
+    // sender to the answering shard. This demonstration is simulated.
+    println!("\n{DEMO_SEARCH_BANNER}");
     for query in ["ubuntu", "debian", "blackbox"] {
         match engine.search(query) {
             Ok(hits) => {
@@ -435,6 +433,9 @@ fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
 /// Query a split PIR index.
 fn search(args: &[String]) -> Result<(), String> {
     let (shards, query) = parse_search_args(args)?;
+    // DiscoveryClient::new may contact the shards. Warn before constructing
+    // it or resolving any shard hostnames, not after the first connection.
+    eprintln!("{DIRECT_SEARCH_WARNING}");
     let backends: Vec<std::sync::Arc<dyn PirBackend>> = shards
         .iter()
         .map(|address| {
@@ -742,6 +743,14 @@ mod tests {
             );
         }
         server.join().expect("the server finishes");
+    }
+
+    #[test]
+    fn privacy_messages_distinguish_direct_and_overlay_search() {
+        assert!(DIRECT_SEARCH_WARNING.contains("direct TCP"));
+        assert!(DIRECT_SEARCH_WARNING.contains("source IP address"));
+        assert!(DEMO_SEARCH_BANNER.contains("reply path reveals"));
+        assert!(DEMO_SEARCH_BANNER.contains("identity and address"));
     }
 
     #[test]

@@ -64,12 +64,11 @@
 //!
 //! The keyword stays hidden, and the rest does not.  The blind query
 //! travels **inside** the overlay, the way the chunks travel: the client
-//! sends it over a compiled private route, so the operator of a shard
-//! sees the **address of a relay** and not the address of the client.
-//! The operator still sees the size of the query and the time of it, and
-//! an operator that keeps the address of a relay can link the queries
-//! that travel over the same relay together - but it cannot link them
-//! to the client that asked for them.
+//! sends it over a compiled private route, so the immediate source is a
+//! relay. The answering shard can nevertheless read the sender's node
+//! identity and advertised address from the reply path. It also sees the
+//! size and time of the query; the advertised address need not be the
+//! public source IP.
 //!
 //! A shard that is reached over TCP - see [`TcpShard`], the protocol of
 //! a shard that is operated outside of the overlay - sees the address of
@@ -903,8 +902,9 @@ impl RequestHandler for ShardHandler {
 /// A shard that is reached through the private overlay.
 ///
 /// The blind query travels inside the tunnel of the overlay, the way the
-/// chunks of a content travel: the operator of the shard sees the
-/// address of a relay and not the address of the client.
+/// chunks of a content travel: the immediate source is a relay, but the
+/// reply path reveals the sender's identity and advertised address to the
+/// answering shard.
 ///
 /// The shard is reached over a **private route** that the operator
 /// published in the directory.  A route is needed: a query that went
@@ -976,9 +976,8 @@ impl OverlayShard {
         }
         let route = self.route()?;
         self.check_route(&route)?;
-        // The route is compiled with a safety route of the client, so the
-        // operator of the shard sees the address of a relay and not the
-        // address of the client.
+        // The immediate network source is a relay. The answering shard
+        // still reads the sender's identity and address from the reply path.
         let compiled = self.node.build_compiled_route(&route);
         // The shard must never be the first hop of the route.  A route
         // without a relay in front of the shard would carry the query

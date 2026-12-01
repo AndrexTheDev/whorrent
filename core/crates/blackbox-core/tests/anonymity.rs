@@ -307,9 +307,10 @@ fn overlay_backend(
 
 #[test]
 fn the_blind_query_travels_through_the_overlay() {
-    // The operator of a shard must not learn the address of the client.
-    // It sees the address of a relay: the blind query travels over a
-    // compiled private route, exactly like the chunks of a content.
+    // The shard is reached by a relay, not directly by the client. This
+    // test only checks the simulated network log, not sender anonymity:
+    // the answering shard can read the sender's identity and address from
+    // the reply path.
     //
     // The regression builds a small overlay, asks a shard for the block
     // of a bucket and reads the log of the simulated network: the shard

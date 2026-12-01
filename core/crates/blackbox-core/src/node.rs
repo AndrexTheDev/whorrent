@@ -181,8 +181,8 @@ pub enum RequestPayload {
     /// A blind query for the index of a shard.
     ///
     /// The query travels inside the overlay, the way the chunks travel:
-    /// the operator of a shard sees the address of a relay and not the
-    /// address of the client.  The operation is named by `kind`, and the
+    /// immediate source is a relay, but the answering shard can read the
+    /// sender's identity and address from the reply path. The operation is named by `kind`, and the
     /// scalars are the random vector of the blind query.
     BlindQuery {
         /// The operation of the shard that is asked.
