@@ -172,8 +172,10 @@ after a reply or a partial-batch error, partially decoded compact batches,
 responses that cannot be delivered or are abandoned in the request channel,
 unexpected chunk responses rejected by internal directory, descriptor and
 shard callers, encoded and decrypted response buffers, and the store's
-temporary blinding buffers. Export buffers are also wiped after use, but the
-exported file is intentionally cleartext.
+temporary blinding buffers. Chunk keystream generation avoids overshooting
+its requested length and wipes its block buffers; an oversized reconstructed
+chunk has its discarded tail wiped. Export buffers are also wiped after use,
+but the exported file is intentionally cleartext.
 
 **What it needs.**  Identify and protect remaining copies across the wire,
 transport, providers and caller-owned data; release them as soon as their
@@ -184,7 +186,8 @@ copies, swap, crash dumps already taken, or memory outside the process.
 after the wipe and before deallocation, including partial serving and compact
 decoding errors, failed delivery and responses abandoned in the channel. The
 descriptor and shard regressions exercise unexpected chunk responses through
-the simulated overlay. These tests do not inspect all process memory or
+the simulated overlay; storage tests check keystream compatibility and the
+truncated-tail wipe. These tests do not inspect all process memory or
 establish that a transfer leaves no plaintext behind. A broader
 memory-forensics regression remains future work.
 
@@ -309,6 +312,25 @@ shows what the peer learns today: it captures the packet of the answer
 and opens the layer with the key of the first hop of the reply path, and
 the header names the sender.  When the gap is closed, the same
 regression has to show a rendezvous instead of the sender.
+
+### 1.11 The legacy keyed hash is not standard HMAC-SHA3-512
+
+The function named `hmac_sha3_512` uses 128-byte pads, not the 72-byte
+block size of SHA3-512. Its HKDF-like expansion is therefore not standard
+HKDF-HMAC-SHA3-512; its counter also wraps after 255 blocks. This custom
+construction has not been independently reviewed. It is used to derive
+protocol and storage keys, so changing it in place would break existing
+peers and persisted data.
+
+**What it needs.** A reviewed, standards-compliant replacement with
+explicit protocol and store versions, bounded expansion, compatibility and
+migration plans. Do not silently reinterpret existing data.
+
+**How it is proved.** The regression
+`crypto::tests::legacy_keyed_hash_is_not_standard_hmac_sha3_512` compares
+the current output with independently calculated legacy and standard
+vectors. A replacement also needs published standard vectors and migration
+and interoperability tests.
 
 ---
 

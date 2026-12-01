@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{derive_key, fill_random, sha3_512, Aead, NONCE_LEN};
 use crate::error::{Error, Result};
@@ -371,19 +371,34 @@ pub fn chunk_keystream(
     index: u64,
     len: usize,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
+    // Guard the partially built stream if construction unwinds. Append only
+    // the required bytes of the last block: extending by a full block and
+    // truncating later could reallocate and leave old secret bytes behind.
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     let mut counter: u32 = 0;
     while out.len() < len {
         let mut material = Vec::with_capacity(NONCE_LEN + 8 + 4);
         material.extend_from_slice(nonce);
         material.extend_from_slice(&index.to_be_bytes());
         material.extend_from_slice(&counter.to_be_bytes());
-        let block = crate::crypto::hmac_sha3_512(torrent_key, &material);
-        out.extend_from_slice(&block);
+        let block = Zeroizing::new(crate::crypto::hmac_sha3_512(torrent_key, &material));
+        append_keystream_block(&mut out, &block, len);
         counter = counter.wrapping_add(1);
     }
-    out.truncate(len);
-    out
+    std::mem::take(&mut *out)
+}
+
+// `out` has capacity for the complete requested stream. Never append beyond
+// that length, even temporarily, so the secret buffer does not grow again.
+fn append_keystream_block(out: &mut Vec<u8>, block: &[u8; 64], len: usize) {
+    let take = (len - out.len()).min(block.len());
+    out.extend_from_slice(&block[..take]);
+}
+
+// A corrupted block can be longer than its declared chunk length. Wipe the
+// reconstructed tail before Vec::truncate makes it inaccessible.
+fn wipe_chunk_tail(data: &mut [u8], len: usize) {
+    data[len..].zeroize();
 }
 
 /// The keystream that hides the metadata of a content.
@@ -676,6 +691,7 @@ impl BlindedStore {
         for (byte, mask_byte) in blinded.iter_mut().zip(mask.iter()) {
             *byte ^= *mask_byte;
         }
+        wipe_chunk_tail(&mut blinded, entry.len as usize);
         blinded.truncate(entry.len as usize);
         Ok(blinded)
     }
@@ -1139,6 +1155,54 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("blackbox-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         BlindedStore::open(dir).unwrap()
+    }
+
+    #[test]
+    fn chunk_keystream_keeps_its_format_without_growing_past_the_target() {
+        // Independently generated from the legacy 128-byte-pad construction
+        // in crypto.rs; this protects the existing on-disk format.
+        let expected = hex::decode(concat!(
+            "0e6488fbb1871bfd7eb87e4a257784bb752d988b308ec76714abfff41624c3cc",
+            "507af19d3adcdd267648d6a288221322067c8e5760f445c0465b9aee622ae7ac",
+            "3a374d168b1ed6d40b4316d41ddfcd678e78c2c8e5c02ee75603b7daa249aad",
+            "53a72226cd45f579f448093211bc3f825a92843674bccaf32af859d4dc7e7d9b12f38",
+        )).unwrap();
+        for len in [0usize, 1, 63, 64, 65, 130] {
+            let stream = chunk_keystream(&[7; 32], &[3; NONCE_LEN], 19, len);
+            assert_eq!(stream, expected[..len]);
+
+            // Exercise each append, including the last partial block. The
+            // buffer must not reallocate or temporarily exceed the target.
+            let mut out = Vec::with_capacity(len);
+            let capacity = out.capacity();
+            let address = out.as_ptr();
+            while out.len() < len {
+                append_keystream_block(&mut out, &[0xa5; 64], len);
+                assert!(out.len() <= len);
+                assert_eq!(out.capacity(), capacity);
+                assert_eq!(out.as_ptr(), address);
+            }
+            assert_eq!(out, vec![0xa5; len]);
+        }
+    }
+
+    #[test]
+    fn an_oversized_chunk_has_its_reconstructed_tail_wiped() {
+        let mut bytes = vec![1, 2, 3, 4, 5];
+        wipe_chunk_tail(&mut bytes, 3);
+        // Inspect the tail before truncation makes those bytes inaccessible.
+        assert_eq!(bytes, vec![1, 2, 3, 0, 0]);
+
+        // An oversized block remains readable for compatibility, but the
+        // result still contains only the planned chunk.
+        let store = temp_store("oversized-chunk-tail");
+        let key = [8u8; 32];
+        let payload = vec![19u8; 129];
+        let entry = store.put_chunk(&key, 0, &payload).unwrap();
+        let mut raw = store.read_raw(&entry.block.path).unwrap();
+        raw.extend_from_slice(&[77; 7]);
+        store.write_raw(&entry.block.path, &raw).unwrap();
+        assert_eq!(store.get_chunk(&key, &entry).unwrap(), payload);
     }
 
     #[test]

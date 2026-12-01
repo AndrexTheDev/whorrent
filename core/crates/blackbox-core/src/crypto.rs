@@ -82,7 +82,12 @@ pub fn sha3_256(data: &[u8]) -> [u8; HASH256_LEN] {
     result
 }
 
-/// HMAC-SHA3-512 (RFC 2104 construction on top of SHA3-512).
+/// Legacy SHA3-512 keyed hash used by the existing protocol and store.
+///
+/// Despite the historical name, this is **not standard HMAC-SHA3-512**:
+/// it uses 128-byte pads rather than SHA3-512's 72-byte block size. Changing
+/// it in place would make existing keys and persisted data incompatible; a
+/// replacement needs protocol and storage versioning and migration.
 pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     const BLOCK: usize = 128;
     let mut key_block = [0u8; BLOCK];
@@ -110,7 +115,10 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     result
 }
 
-/// HKDF (RFC 5869) instantiated with HMAC-SHA3-512.
+/// Legacy HKDF-like expansion using the nonstandard keyed hash above.
+///
+/// This is not interoperable HKDF-HMAC-SHA3-512. The counter also wraps
+/// beyond 255 blocks; callers must not rely on RFC 5869 compliance.
 pub fn hkdf_sha3_512(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
     let prk = hmac_sha3_512(salt, ikm);
     let mut out = Vec::with_capacity(out_len);
@@ -446,6 +454,23 @@ mod tests {
              15b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
                 .replace(['\n', ' '], "")
         );
+    }
+
+    #[test]
+    fn legacy_keyed_hash_is_not_standard_hmac_sha3_512() {
+        // Both vectors are independently computed: the legacy construction
+        // uses 128-byte pads, while standard HMAC-SHA3-512 uses 72 bytes.
+        let legacy = concat!(
+            "df1b57ee84a3ef85bab3623c4ff54c8e182aae42b266825b9c923e4fee71eaa4",
+            "ceb72a58a43c0f070458bb63d4676d22bed4d4f1241263b3c69f08efcadd5e56",
+        );
+        let standard = concat!(
+            "752bf49d54115aaa670ea62bdf79eb95e6df787938bec5fabdfc4745cf49f7fe",
+            "11b7c2f73989ad2e568f06ced3a2d99536b05a121f43647b98ea43f818f38b33",
+        );
+        let actual = hex::encode(hmac_sha3_512(b"key", b"data"));
+        assert_eq!(actual, legacy);
+        assert_ne!(actual, standard);
     }
 
     #[test]
