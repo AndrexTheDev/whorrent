@@ -4,7 +4,7 @@
 //! blackbox-node demo                 run the full loopback demonstration
 //! blackbox-node bench                measure the throughput of a transfer
 //! blackbox-node selftest             run the ten adversarial QA scenarios
-//! blackbox-node search <query>       query a split PIR index (two shards)
+//! blackbox-node search ...           query two TCP shards after explicit IP exposure consent
 //! blackbox-node index --port 9000    run an index shard
 //! blackbox-node wipe [directory]     remove the blinded store of a directory
 //! blackbox-node panic-probe          prove that the build unwinds a panic
@@ -384,14 +384,22 @@ fn selftest(args: &[String]) -> Result<(), String> {
 /// Read the arguments of the search command.
 ///
 /// The split PIR needs the addresses of at least two shards and the keyword
-/// to look for.  An argument that is not understood is a mistake of the
-/// caller, and it is named instead of being ignored.
+/// to look for. Direct TCP search requires explicit consent to IP exposure;
+/// argument parsing itself does not resolve names or contact any shard.
+/// An argument that is not understood is named instead of being ignored.
 fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
     let mut shards: Vec<String> = Vec::new();
     let mut query = None;
+    let mut allow_direct_ip_exposure = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--allow-direct-ip-exposure" => {
+                if allow_direct_ip_exposure {
+                    return Err("--allow-direct-ip-exposure must be specified only once".into());
+                }
+                allow_direct_ip_exposure = true;
+            }
             "--shard" => {
                 index += 1;
                 // A shard without an address is a mistake of the caller: it
@@ -400,7 +408,7 @@ fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
                 let address = args.get(index).ok_or_else(|| {
                     "--shard needs the address of a shard (host:port)".to_string()
                 })?;
-                if address.trim().is_empty() {
+                if address.trim().is_empty() || address.starts_with("--") {
                     return Err("--shard needs the address of a shard (host:port)".to_string());
                 }
                 shards.push(address.clone());
@@ -409,7 +417,7 @@ fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
             // it is named instead of being taken for the keyword.
             other if other.starts_with("--") => {
                 return Err(format!(
-                    "unknown argument '{other}' (the search takes --shard host:port and a keyword)"
+                    "unknown argument '{other}' (the search takes --allow-direct-ip-exposure, --shard host:port and a keyword)"
                 ));
             }
             other => {
@@ -427,6 +435,9 @@ fn parse_search_args(args: &[String]) -> Result<(Vec<String>, String), String> {
         return Err("the split PIR needs at least two shards (--shard host:port)".into());
     }
     let query = query.ok_or_else(|| "a search query is required".to_string())?;
+    if !allow_direct_ip_exposure {
+        return Err("direct TCP search exposes your source IP address to shards it reaches and may resolve hostnames locally; no network connection was attempted. To proceed, pass --allow-direct-ip-exposure".into());
+    }
     Ok((shards, query))
 }
 
@@ -756,6 +767,7 @@ mod tests {
     #[test]
     fn the_shards_and_the_query_are_read() {
         let (shards, query) = parse_search_args(&args(&[
+            "--allow-direct-ip-exposure",
             "--shard",
             "127.0.0.1:9000",
             "--shard",
@@ -765,6 +777,35 @@ mod tests {
         .expect("the arguments are read");
         assert_eq!(shards, vec!["127.0.0.1:9000", "127.0.0.1:9001"]);
         assert_eq!(query, "ubuntu");
+    }
+
+    #[test]
+    fn direct_search_requires_explicit_unambiguous_consent() {
+        let error = parse_search_args(&args(&[
+            "--shard", "a:1", "--shard", "b:2", "ubuntu",
+        ]))
+        .expect_err("direct search requires consent");
+        assert!(error.contains("--allow-direct-ip-exposure"));
+        assert!(error.contains("source IP address"));
+        let (shards, query) = parse_search_args(&args(&[
+            "--shard", "a:1", "--shard", "b:2", "ubuntu", "--allow-direct-ip-exposure",
+        ]))
+        .expect("consent is accepted after the query as well");
+        assert_eq!(shards.len(), 2);
+        assert_eq!(query, "ubuntu");
+
+        let error = parse_search_args(&args(&[
+            "--shard", "--allow-direct-ip-exposure", "--shard", "b:2", "ubuntu",
+        ]))
+        .expect_err("a flag is not a shard address");
+        assert!(error.contains("--shard"));
+
+        let error = parse_search_args(&args(&[
+            "--allow-direct-ip-exposure", "--allow-direct-ip-exposure",
+            "--shard", "a:1", "--shard", "b:2", "ubuntu",
+        ]))
+        .expect_err("duplicate consent flags are refused");
+        assert!(error.contains("only once"));
     }
 
     #[test]
@@ -869,6 +910,7 @@ mod tests {
         // An argument that is not understood is a mistake of the caller:
         // it is named instead of being taken for the keyword.
         let (shards, query) = parse_search_args(&args(&[
+            "--allow-direct-ip-exposure",
             "--shard",
             "127.0.0.1:9000",
             "--shard",

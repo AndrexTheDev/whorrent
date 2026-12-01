@@ -172,8 +172,12 @@ timing. An advertised address is not necessarily the public source IP.
 
 A shard that is operated *outside* of the overlay and reached over TCP —
 the protocol of the command line tool `blackbox-node search` — still sees
-the address of the client.  The client of the application takes the path of
-the overlay.
+the source address of the connection. That command refuses to connect or
+resolve shard hostnames unless `--allow-direct-ip-exposure` is explicitly
+provided, and warns when it is. This is consent to direct exposure, not an
+anonymity feature; the core's `TcpShard` API itself has no such guard. The
+client of the application takes the path of the overlay, where the reply
+path still exposes the sender.
 
 The client refuses to ask a shard that has no relay in front of it.  The
 two halves of a route can each come up empty — the publisher of a private
@@ -522,10 +526,18 @@ cargo run -p blackbox-node -- bench
 # the proof that the build unwinds a panic (the release build has to do it)
 cargo run --release -p blackbox-node -- panic-probe
 
-# a split PIR query against two shards
+# start two local demo shards in separate terminals
 cargo run -p blackbox-node -- index --port 9000
-cargo run -p blackbox-node -- search --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
+cargo run -p blackbox-node -- index --port 9001
+
+# In a third terminal: direct TCP search requires explicit consent.
+# Remote shards see the connection's source IP; hostnames may resolve locally.
+cargo run -p blackbox-node -- search --allow-direct-ip-exposure --shard 127.0.0.1:9000 --shard 127.0.0.1:9001 ubuntu
 ```
+
+The two local demo shards are not independent operators. They demonstrate
+the protocol, not the non-collusion assumption needed for split-PIR privacy.
+The flag is required for every direct CLI search, including loopback searches.
 
 Every command names an argument that it does not understand: a command
 that ignores an argument that was typed runs something that the caller did
