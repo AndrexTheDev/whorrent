@@ -319,7 +319,10 @@ process with the answers.
 * The **reader of the UDP socket survives its read timeout**.  The socket
   wakes up every 200 milliseconds while it waits for a packet; a reader
   that treated that as an error would stop the node from receiving
-  anything after the first pause of half a second.
+  anything after the first pause of half a second. The current reader has
+  no shutdown signal: after `UdpNet` is dropped, its cloned socket and
+  reader thread can persist. Do not rely on dropping it to close the socket;
+  the in-process engine does not use this UDP transport.
 * A **provider that does not answer fails the transfer**.  Three attempts
   in a row that reach nobody are enough: the transfer is failed with a
   reason the user can see and the user can start it again.  Without the
@@ -1037,7 +1040,15 @@ These are not footnotes, they are the most important part of this document.
    the operator that observes the first packet — and not from the peer that
    answers the request either (limitation 21).  Without a network level
    anonymiser, the local operator learns that *somebody* talked to
-   *somebody*.
+   *somebody*. The Rust `UdpNet::bind` API now refuses to create a direct
+   UDP transport; `bind_allowing_direct_ip_exposure` explicitly opts in,
+   including for loopback. Once enabled, the next hop sees the packet's
+   source IP and binding a hostname may use local DNS. Independently,
+   `net::resolve` accepts only IP literals; callers must explicitly use
+   `resolve_allowing_local_dns` to resolve hostnames. These are breaking
+   behavior changes for existing Rust callers, not a network-wide kill
+   switch: raw sockets, other transports and the opted-in UDP transport
+   remain outside the guard.
 7. **The receiver of a route is not hidden.**  The private route is sealed to
    the publisher and the directory, but the directory has to open it to hand
    it out to a sender, and the exit of the route *is* the receiver, with its
