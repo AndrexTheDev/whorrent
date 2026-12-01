@@ -283,10 +283,10 @@ level anonymiser, the local operator learns that *somebody* talked to
 project does not pretend otherwise: the first hop is the weak point of
 the promise.
 
-**What it needs.**  Either a network level anonymiser in front of the
-client, or an explicit statement of what the promise covers: that the
-promise is about the index, the peers and the relays of the overlay, and
-not about the operator of the local network.
+**What it needs.** A reviewed network-level anonymity design and an
+explicit threat model for what each observer can see. The current overlay
+also discloses the sender to the answering peer through the reply path;
+there is no general sender-anonymity guarantee (item 1.10).
 
 **What it is now.**  The gap itself stays — it is a property of every
 onion routing scheme, and a network level anonymiser is not part of this
@@ -294,7 +294,14 @@ project.  The *statement* is made: the README and the interface of the
 client name the operator of the local network as an observer that the
 client does not hide, next to the peer that answers a request (item 1.10
 below).  The checker requires both surfaces to name the observers, so the
-statement cannot be dropped silently.
+statement cannot be dropped silently. The direct `UdpNet::bind` now refuses
+by default; `bind_allowing_direct_ip_exposure` explicitly permits a direct
+socket, whose packets expose the source IP to the next hop. `net::resolve`
+accepts IP literals only; `resolve_allowing_local_dns` explicitly permits
+system hostname resolution. These Rust API behavior changes do not cover
+raw sockets or provide a system kill switch. The opted-in UDP reader also
+currently has no shutdown signal and can retain its socket after drop; it
+needs a separately tested lifecycle fix before real deployment.
 
 **How it is proved.**  The statement of the promise in the README and in
 the interface of the client names the operator of the first hop as an

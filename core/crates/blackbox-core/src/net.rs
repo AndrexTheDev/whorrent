@@ -5,8 +5,8 @@
 //! * [`SimNetwork`] - a deterministic, in process network with a virtual
 //!   clock.  It is used by the loopback overlay that ships with the app and by
 //!   the adversarial QA scenarios.
-//! * [`UdpNet`] - a thin UDP transport used when the node joins a real
-//!   private routing network.
+//! * [`UdpNet`] - a thin direct UDP transport. Creating it requires explicit
+//!   consent to IP exposure; it is not an anonymity network.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::UdpSocket;
@@ -349,7 +349,11 @@ impl Net for SimHandle {
     }
 }
 
-/// A real UDP transport.
+/// A direct UDP transport, not an anonymous transport.
+///
+/// Sent packets expose the connection's source IP to the next hop. Binding
+/// with a hostname can also trigger local DNS resolution. [`Self::bind`]
+/// refuses by default; the explicit opt-in permits these risks.
 pub struct UdpNet {
     socket: UdpSocket,
     addr: NodeAddr,
@@ -361,8 +365,24 @@ pub struct UdpNet {
 }
 
 impl UdpNet {
-    /// Bind a UDP socket.
-    pub fn bind(host: &str, port: u16) -> Result<Self> {
+    /// Refuse direct UDP transport by default, before resolution or binding.
+    ///
+    /// This method no longer starts a transport. Use
+    /// [`Self::bind_allowing_direct_ip_exposure`] only after accepting the
+    /// direct network and possible local DNS exposure. Loopback addresses
+    /// also require explicit permission.
+    pub fn bind(_host: &str, _port: u16) -> Result<Self> {
+        Err(Error::Unsupported(
+            "direct UDP can expose the source IP and hostname binding can resolve locally; use UdpNet::bind_allowing_direct_ip_exposure only if you accept this risk".into(),
+        ))
+    }
+
+    /// Bind a direct UDP transport after accepting IP and local DNS exposure.
+    ///
+    /// The next hop can see the source IP when packets are exchanged. This
+    /// is not an anonymity mode or VPN/proxy guarantee. Other network paths
+    /// are unaffected, and incoming packets and relaying are not blocked.
+    pub fn bind_allowing_direct_ip_exposure(host: &str, port: u16) -> Result<Self> {
         let socket = UdpSocket::bind((host, port))?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         let local = socket.local_addr()?;
@@ -469,8 +489,21 @@ impl Net for UdpNet {
     }
 }
 
-/// Resolve a host name into an IP address (helper for the UDP transport).
+/// Parse an IP literal without making a DNS request.
+///
+/// Hostnames are rejected by default. Use [`resolve_allowing_local_dns`]
+/// only when local name resolution is acceptable.
 pub fn resolve(host: &str) -> Result<std::net::IpAddr> {
+    host.parse::<std::net::IpAddr>().map_err(|_| Error::Unsupported(
+        "hostname resolution can expose DNS queries locally; use resolve_allowing_local_dns only if you accept this risk".into(),
+    ))
+}
+
+/// Resolve a hostname using the system resolver after accepting DNS exposure.
+///
+/// This can disclose the queried name locally or to the configured resolver;
+/// it does not route DNS through an anonymity network.
+pub fn resolve_allowing_local_dns(host: &str) -> Result<std::net::IpAddr> {
     host.parse::<std::net::IpAddr>()
         .or_else(|_| {
             use std::net::ToSocketAddrs;
@@ -511,12 +544,50 @@ mod tests {
     }
 
     #[test]
+    fn udp_bind_and_hostname_resolution_are_refused_by_default() {
+        // Occupying a loopback port first distinguishes the privacy refusal
+        // from the usual OS address-in-use error without requiring DNS.
+        let reserved = UdpSocket::bind(("127.0.0.1", 0)).expect("a local port is reserved");
+        let port = reserved.local_addr().expect("the port is known").port();
+        for host in ["127.0.0.1", "::1", "privacy-test.invalid"] {
+            let error = match UdpNet::bind(host, port) {
+                Ok(_) => panic!("direct UDP requires explicit permission"),
+                Err(error) => error,
+            };
+            assert!(matches!(&error, Error::Unsupported(_)));
+            assert!(error.to_string().contains("bind_allowing_direct_ip_exposure"));
+        }
+        let error = resolve("privacy-test.invalid").expect_err("hostnames require permission");
+        assert!(matches!(&error, Error::Unsupported(_)));
+        assert!(error.to_string().contains("resolve_allowing_local_dns"));
+        assert_eq!(resolve("127.0.0.1").unwrap(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(resolve("::1").unwrap(), std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(resolve_allowing_local_dns("127.0.0.1").unwrap(), std::net::IpAddr::from([127, 0, 0, 1]));
+    }
+
+    #[test]
+    fn explicitly_allowed_udp_exposes_its_source_to_the_receiver() {
+        let observer = UdpSocket::bind(("127.0.0.1", 0)).expect("the local observer binds");
+        observer.set_read_timeout(Some(Duration::from_secs(5))).expect("the observer has a deadline");
+        let observer_addr = observer.local_addr().expect("the observer address");
+        let net = UdpNet::bind_allowing_direct_ip_exposure("127.0.0.1", 0)
+            .expect("the explicitly allowed transport binds");
+        let source = net.local_addr().expect("the transport address");
+        net.send(&NodeAddr::new(observer_addr.ip().to_string(), observer_addr.port()), b"test");
+        let mut buf = [0u8; 16];
+        let (size, from) = observer.recv_from(&mut buf).expect("the direct UDP packet arrives");
+        assert_eq!(&buf[..size], b"test");
+        assert_eq!(from.ip().to_string(), source.host);
+        assert_eq!(from.port(), source.port);
+    }
+
+    #[test]
     fn the_transport_counts_the_packets_that_it_could_not_hand_over() {
         // A packet that the transport cannot hand over never reaches the
         // node, so the node cannot count it.  The transport counts it
         // itself, otherwise the sender would believe that the packet left
         // the machine.
-        let Ok(net) = UdpNet::bind("127.0.0.1", 0) else {
+        let Ok(net) = UdpNet::bind_allowing_direct_ip_exposure("127.0.0.1", 0) else {
             // A sandbox that does not allow a socket cannot run this test.
             return;
         };
@@ -562,7 +633,7 @@ mod tests {
     #[test]
     fn the_udp_transport_keeps_working() {
         // The bounded queue must not break the transport itself.
-        let Ok(net) = UdpNet::bind("127.0.0.1", 0) else {
+        let Ok(net) = UdpNet::bind_allowing_direct_ip_exposure("127.0.0.1", 0) else {
             // A sandbox that does not allow a socket cannot run this test.
             return;
         };
