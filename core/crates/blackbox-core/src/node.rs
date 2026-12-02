@@ -2456,10 +2456,10 @@ impl Node {
                     // that moment.
                     let slot = crate::discovery::IndexSlot::new(
                         announced,
-                        descriptor_id,
+                        *descriptor_id,
                         NodeId::from_public_key(&publisher),
-                        provider_route,
-                        size,
+                        *provider_route,
+                        *size,
                         // The flag names where the slot came from: a slot of
                         // an announcement is not one of the catalogue of the
                         // demonstration, and a client can tell them apart.
