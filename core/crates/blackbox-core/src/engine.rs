@@ -799,6 +799,11 @@ impl Engine {
         // content with the engine, so there is only one state: a change of
         // the served descriptor is seen by both the seeder and the client.
         if let Some(content) = catalogue {
+            // The provider announces the plan of its content to the
+            // directory before it serves it: the client checks the plan that
+            // the seeder hands out against this announcement, so a seeder
+            // cannot serve a plan of its own under the name of a content.
+            provider.publish_descriptor(&content.magnet.descriptor_secret, &content.descriptor)?;
             *crate::guard::lock(&*engine.provider) = Some(content);
             provider.set_handler(Arc::new(SeederHandler {
                 content: engine.provider.clone(),
@@ -884,6 +889,10 @@ impl Engine {
             provider_node: Some(slot.provider_node),
             provider_route: Some(slot.provider_route),
             descriptor_id: Some(slot.descriptor_id),
+            // The announcement of the content is opened with the secret
+            // that its content id derives, not with the secret of the
+            // magnet: a search result carries no magnet secret.
+            descriptor_secret: crate::torrent::announcement_secret(&slot.magnet),
         };
         hits.push(SearchHit {
             magnet: hex::encode(slot.magnet),
@@ -1233,6 +1242,54 @@ impl Engine {
         self.audit_runs.load(Ordering::Relaxed)
     }
 
+    /// Check the plan of a content against the announcement of the directory.
+    ///
+    /// A content is announced to the directory before it is indexed, and the
+    /// announcement is sealed to the secret that the content id derives (see
+    /// `torrent::announcement_secret`).  The client fetches that blob and
+    /// compares the plan with the one that the seeder served: the two have to
+    /// be the same content, and the client does not have to trust the seeder
+    /// for it.
+    ///
+    /// The announcement is sealed to the secret that the content id derives,
+    /// so the client opens it with the very same derivation and does not
+    /// need the magnet secret for it: a search result can check the plan of
+    /// the seeder before it knows the secret of the content.
+    ///
+    /// A content whose plan is not announced is refused by name.  The
+    /// demonstration announces every content of its catalogue; a seeder that
+    /// serves a content that nobody announced is not trusted by silence.
+    fn check_against_announcement(
+        &self,
+        magnet: &Magnet,
+        descriptor: &TorrentDescriptor,
+    ) -> Result<()> {
+        let (blob, alias) = self.node.fetch_descriptor(magnet.info_hash).map_err(|error| {
+            Error::Protocol(format!(
+                "the content is not announced to the directory: {error}"
+            ))
+        })?;
+        // The secret of an announcement is derived from the content id
+        // alone, so the client does not need the magnet secret to check it.
+        let announced = crate::torrent::open_descriptor(&magnet.descriptor_secret, &blob)
+            .map_err(|error| {
+                Error::Protocol(format!(
+                    "the announcement does not open with the secret of the content: {error}"
+                ))
+            })?;
+        if announced.info_hash != descriptor.info_hash {
+            return Err(Error::Protocol(
+                "the seeder serves a plan that the directory does not announce".into(),
+            ));
+        }
+        if alias != announced.alias {
+            return Err(Error::Protocol(
+                "the directory names another public alias than the announced plan".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Remember a failure that happened outside of a transfer.
     ///
     /// The reason is written on every transfer that is still running: the
@@ -1330,6 +1387,12 @@ impl Engine {
         // buffer of the cleartext once the descriptor has been parsed out
         // of it.
         let descriptor: TorrentDescriptor = crate::torrent::open_descriptor(&secret, &blob)?;
+        // The directory holds an announcement of the content, and the plan
+        // that came over the private route has to be the one that the
+        // publisher announced: a seeder can serve any chunk plan it likes,
+        // and a client that only trusted it would download the bytes of the
+        // seeder under the name of the content it asked for.
+        self.check_against_announcement(&magnet, &descriptor)?;
         if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
             return Err(Error::Protocol(format!(
                 "the descriptor has version {}, this client speaks version {}",
@@ -2208,6 +2271,90 @@ mod tests {
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_plan_that_the_directory_does_not_announce_is_refused() {
+        // A seeder can serve any plan it likes over its private route, and
+        // the plan of the engine has to be the one that its provider
+        // announced: a client that only trusted the seeder would download
+        // the bytes of the seeder under the name of the content.
+        let engine = Engine::new(temp_config("announced-plan")).unwrap();
+        let (magnet, descriptor) = {
+            let provider = crate::guard::lock(&*engine.provider);
+            let content = provider.as_ref().expect("the engine serves a content");
+            (content.magnet.clone(), content.descriptor.clone())
+        };
+        engine
+            .check_against_announcement(&magnet, &descriptor)
+            .expect("the served plan is the announced plan");
+        // A plan of another content is not announced under this id.
+        let mut other = descriptor.clone();
+        other.name = "another name".into();
+        other.info_hash = other.compute_info_hash();
+        let error = engine
+            .check_against_announcement(&magnet, &other)
+            .expect_err("the plan is not the announced one");
+        assert!(
+            error.to_string().contains("does not announce"),
+            "unexpected error: {error}"
+        );
+        // The same plan behind a transfer: the transfer fails with the
+        // reason and the content is not stored under a plan that nobody
+        // announced.
+        let hits = engine.search("blackbox").unwrap();
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        {
+            let mut provider = crate::guard::lock(&*engine.provider);
+            let content = provider.as_mut().expect("the engine serves a content");
+            let mut swapped = content.descriptor.clone();
+            swapped.name = "another name".into();
+            swapped.info_hash = swapped.compute_info_hash();
+            content.descriptor = swapped;
+        }
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .unwrap();
+            entry.descriptor = None;
+            entry.status.state = TorrentStateKind::Paused;
+        }
+        let error = engine
+            .resume(&status.id)
+            .expect_err("the transfer has to refuse the unannounced plan");
+        assert!(
+            error.to_string().contains("does not announce"),
+            "unexpected error: {error}"
+        );
+        let listed = engine.list_torrents();
+        let entry = listed.iter().find(|item| item.id == status.id).unwrap();
+        assert!(entry.error.is_some(), "the reason stays visible");
+        assert_eq!(entry.completed, 0, "nothing was stored for the plan");
+    }
+
+    #[test]
+    fn the_engine_announces_its_content_to_the_directory() {
+        // The publishing path of item 2.3 is what puts a content into the
+        // network: the seeder of the demonstration has to use it, otherwise
+        // the catalogue is a list in the code and not an announcement.
+        let engine = Engine::new(temp_config("announced")).unwrap();
+        let (magnet, descriptor) = {
+            let provider = crate::guard::lock(&*engine.provider);
+            let content = provider.as_ref().expect("the engine serves a content");
+            (content.magnet.clone(), content.descriptor.clone())
+        };
+        let (blob, alias) = engine
+            .node
+            .fetch_descriptor(magnet.info_hash)
+            .expect("the directory knows the content");
+        assert!(alias.is_none(), "the demo content carries no public alias");
+        let announced = crate::torrent::open_descriptor(&magnet.descriptor_secret, &blob)
+            .expect("the announcement opens with the derived secret");
+        assert_eq!(announced.info_hash, descriptor.info_hash);
+        assert_eq!(announced.chunk_count(), descriptor.chunk_count());
+        assert_eq!(announced.name, descriptor.name);
     }
 
     #[test]

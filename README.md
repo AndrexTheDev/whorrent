@@ -957,6 +957,9 @@ The transport and the store have their own regressions, they are part of
 | `storage::tests::a_damaged_journal_is_refused` | the journal of a card that fails holds any length at all, and the reader refuses it with an ordinary error |
 | `storage::tests::a_damaged_journal_never_panics` | not one of the bytes of a damaged journal makes the reader slice out of the file |
 | `engine::tests::the_wire_overhead_of_a_transfer_stays_small` | a whole transfer stays below eight bytes of the wire for every byte of the content (the JSON document of the first protocol version needed five to seven) |
+| `engine::tests::the_engine_announces_its_content_to_the_directory` | the seeder of the demonstration announces the plan of its content through the publishing path, and the client reads it back with the secret that the content id derives |
+| `engine::tests::a_plan_that_the_directory_does_not_announce_is_refused` | a seeder that serves a plan the directory does not announce is refused by the client, and a transfer that meets such a plan fails with the reason and stores nothing |
+| `torrent::tests::the_secret_of_an_announcement_comes_from_the_content_id` | two magnet links of one content agree on the secret of the announcement without carrying it, and a parsed link carries the same derivation |
 | `engine::tests::a_client_without_entropy_gets_no_seed` | a client that cannot draw a random seed is told so instead of running with a seed that everybody knows |
 | `engine::tests::every_run_of_the_engine_draws_a_seed_of_its_own` | two runs of the engine never share their seed, and neither of them uses the fixed seed of the deterministic configuration |
 | `engine::tests::a_transfer_that_cannot_reach_its_provider_fails_with_a_reason` | a provider that does not answer fails the transfer with a reason the user can see, instead of leaving it waiting forever |
