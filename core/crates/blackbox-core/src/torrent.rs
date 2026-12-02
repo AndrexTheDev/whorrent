@@ -77,6 +77,33 @@ pub struct Magnet {
     pub provider_route: Option<[u8; 32]>,
     /// Identifier of the encrypted descriptor.
     pub descriptor_id: Option<[u8; 16]>,
+    /// Secret of the announcement that the provider made to the directory.
+    ///
+    /// [`Node::publish_descriptor`] seals the plan of a content to a secret,
+    /// and the client that fetches the announcement opens it with the same
+    /// one.  The secret lives in the magnet link, next to the content id it
+    /// belongs to, so that a link that is handed out carries everything that
+    /// is needed to check the announcement.  [`Magnet::new`] derives it, so
+    /// a magnet link of either shape opens the announcement of its content.
+    ///
+    /// [`Node::publish_descriptor`]: crate::node::Node::publish_descriptor
+    pub descriptor_secret: [u8; SECRET_LEN],
+}
+
+/// The secret that a content is announced to the directory under.
+///
+/// The secret is a function of the content id alone, so every magnet link of
+/// the same content names the same announcement without carrying a second
+/// secret, and a provider that announces a content and a client that looks it
+/// up agree without any further negotiation.  The secret is not a secret of
+/// the content: the announcement is sealed to it and the content id is part
+/// of the sealed document, so a directory that hands the wrong blob out is
+/// caught by the client that opens it.
+pub fn announcement_secret(info_hash: &[u8; CONTENT_ID_LEN]) -> [u8; SECRET_LEN] {
+    let digest = sha3_512(&[b"blackbox-announcement-v1".as_slice(), info_hash].concat());
+    let mut secret = [0u8; SECRET_LEN];
+    secret.copy_from_slice(&digest[..SECRET_LEN]);
+    secret
 }
 
 impl Magnet {
@@ -94,6 +121,7 @@ impl Magnet {
             provider_node: None,
             provider_route: None,
             descriptor_id: None,
+            descriptor_secret: announcement_secret(&info_hash),
         }
     }
 
@@ -280,6 +308,10 @@ impl Magnet {
             provider_node,
             provider_route,
             descriptor_id,
+            // The announcement of a content is opened with the secret that
+            // its content id derives: a link that was parsed carries it as
+            // well, whether the link was written by this version or not.
+            descriptor_secret: announcement_secret(&info_hash),
         })
     }
 }
@@ -763,6 +795,28 @@ mod tests {
         assert_eq!(parsed.name.as_deref(), Some("My Film"));
         // The scheme token states the length of the body.
         assert!(uri.starts_with(&magnet_scheme()));
+    }
+
+    #[test]
+    fn the_secret_of_an_announcement_comes_from_the_content_id() {
+        // The announcement of a content is sealed to a secret that the
+        // content id derives, so two magnet links of the same content agree
+        // on it without carrying it, and a link of another content does not.
+        let content = [9u8; CONTENT_ID_LEN];
+        let first = Magnet::new(content, [3u8; SECRET_LEN], None);
+        let second = Magnet::new(content, [4u8; SECRET_LEN], None);
+        assert_eq!(first.descriptor_secret, second.descriptor_secret);
+        assert_eq!(first.descriptor_secret, announcement_secret(&content));
+        assert_ne!(
+            first.descriptor_secret,
+            announcement_secret(&[8u8; CONTENT_ID_LEN])
+        );
+        // A parsed link carries the same derivation, so an old link and a
+        // new one open the same announcement.
+        let parsed = Magnet::parse(&first.to_uri()).unwrap();
+        assert_eq!(parsed.descriptor_secret, first.descriptor_secret);
+        // The announcement secret is not the secret of the link.
+        assert_ne!(first.descriptor_secret, first.secret);
     }
 
     #[test]

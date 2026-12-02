@@ -581,11 +581,26 @@ the number of descriptors of one publisher and by the bytes.  A client
 fetches with `Node::fetch_descriptor` and opens the plan with the secret of
 its magnet link.
 
-**What it still needs.**  The engine does not use the path yet: the
-catalogue of the demonstration is still the fixed list in `build_demo_catalogue`,
-so a publisher outside of the engine cannot put a content into the
-*demonstration*, and a shard does not index an announced descriptor — the
-keyword index is built from the catalogue, not from the announcements.  A
+**The engine uses the path.**  The seeder of the demonstration announces the
+plan of its content to the directory before it serves a chunk
+(`Engine::new`), and the client checks the plan that the seeder hands out
+against that announcement before it stores anything.  The secret of an
+announcement is derived from the content id alone
+(`torrent::announcement_secret`), so a magnet link of either shape carries
+everything a client needs to check it, and a search result can check the plan
+before it knows the secret of the content.  The check runs after the
+identity of the plan, so a plan of another content is still named as such,
+and a content that nobody announced is refused with the announcement as the
+reason.  This closes the part of item 2.3 that was about *the engine trusting
+its own seeder* — for the plan that a seeder serves over its route; a plan
+that keeps the content id of the magnet and only changes its public alias is
+still caught, because the alias is part of the content id.
+
+**What it still needs.**  A publisher outside of the engine still cannot put a
+content into the *demonstration*: the catalogue is the fixed list in
+`build_demo_catalogue`, and an announcement that the index does not know is
+reachable by its content id but not by a keyword search — a shard does not
+index an announced descriptor, its keyword index is built from the catalogue.  A
 publishing path that a user can drive end to end therefore needs the
 engine to announce, index and serve a content of its own.
 
