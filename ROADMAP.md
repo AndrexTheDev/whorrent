@@ -489,9 +489,24 @@ needed, done in the only way that keeps the promise.
 A magnet link of the public network is mapped onto an identifier of the
 overlay today: the bytes of the `btih` field are hashed with SHA3-512, and
 the result is the content id of the overlay.  The transfer then needs a
-provider for that content id, and the provider is found in the cache of
-the last search or in the slot of the index.  A user who pastes a link
-that the overlay does not know gets a transfer that fails with a reason.
+provider for that content id.
+
+**What is there.**  The discovery plane answers a lookup of a content id
+(`OP_CONTENT_LOOKUP`).  The lookup is deliberately **not** blind: the
+content id travels in the link that the user pasted, so the shard learns
+nothing that the client did not bring.  The shard keeps the position of
+every content id in its slot vector - the first announcement wins, so a
+lookup cannot flip between two providers - and answers with the slot, or
+with an empty answer when the index does not know the content.  The
+client asks one shard (no halves to combine, the shard is picked at random
+so that no operator sees every lookup), binds the answer to the id that
+was asked for, and refuses a shard that answers with another content.  A
+deployment whose shards do not answer the lookup reports the missing
+feature instead of turning it into a protocol error.  `add_torrent` uses
+the cache of the last search first and falls back to the lookup, then
+remembers the slot like one of a search.
+A user who pastes a link that the overlay does not know still gets a
+transfer that fails with a reason that names the missing provider.
 
 **What it needs.**  A lookup of a content id in the discovery plane that
 does not need a prior search: the content id is not a secret — it is in

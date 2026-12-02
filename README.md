@@ -942,6 +942,11 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::the_blind_keyword_query_finds_the_keyword` | the client does not know the directory: it asks for the bucket of its keyword with a blind query, and the block of that bucket holds the position of the keyword |
 | `discovery::tests::the_same_shard_backend_twice_is_refused` | the same backend configured twice is one operator that would see both halves of the query: the configuration is refused before anything is contacted |
 | `discovery::tests::two_handles_of_the_same_shard_database_are_refused` | two wrappers of one database are still one operator: the split over two operators is refused |
+| `discovery::tests::a_content_id_is_resolved_without_a_prior_search` | a content id alone resolves the slot of a content, and an id that the index does not know is answered with "nothing" instead of an error |
+| `discovery::tests::a_content_lookup_answers_with_the_slot_of_the_content` | the lookup answers with the slot of the content, counts one entry per content and keeps the first announcement of a content that is announced twice |
+| `discovery::tests::a_deployment_without_the_lookup_says_so` | a shard of the first protocol version turns a missing feature into a reason, not into a protocol error |
+| `discovery::tests::a_lookup_that_answers_with_another_content_is_refused` | a shard that answers a lookup with another content is refused |
+| `engine::tests::a_link_that_was_never_searched_for_is_resolved_by_its_content_id` | a link without a provider is resolved by its content id, the resolved slot is remembered, and an unknown id names the missing provider |
 | `discovery::tests::the_identity_of_an_endpoint_is_its_parsed_form` | the spellings of one endpoint fold into one identity: the mapped IPv6 form, the expanded IPv6 form and the parsed IPv4 form; a name, a missing port and a broken port yield no identity |
 | `discovery::tests::a_name_and_its_literal_endpoint_are_the_same_operator` | `localhost:9` and `127.0.0.1:9` provably reach the same operator, a name that stands for nothing provable does not, and a non-collision fails at the denied connection instead |
 | `discovery::tests::a_name_and_the_address_it_stands_for_are_refused` | `localhost:9` next to `[::1]:9` is refused as the same operator before anything is contacted |
