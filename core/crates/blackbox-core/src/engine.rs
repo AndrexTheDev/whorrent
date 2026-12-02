@@ -743,8 +743,11 @@ impl Engine {
             provider.identity.node_id,
             provider_route.route_id,
         );
+        let mut shard_handlers: Vec<Arc<ShardHandler>> = Vec::with_capacity(shard_nodes.len());
         for shard_node in &shard_nodes {
-            shard_node.set_handler(Arc::new(ShardHandler::new(db.clone())));
+            let handler = Arc::new(ShardHandler::new(db.clone()));
+            shard_node.set_handler(handler.clone());
+            shard_handlers.push(handler);
         }
         // Every shard publishes a private route.  A blind query that went
         // straight to the shard would tell its operator the address of
@@ -765,11 +768,45 @@ impl Engine {
             shard.set_route(private);
             backend.push(shard);
         }
+        // The seeder announces the plan of its content to the directory
+        // before the client of the discovery plane is built: the count of
+        // the slots of the index is read once, at the start, and an
+        // announcement after that would append a slot that the blind query
+        // of the client does not address.
+        if let Some(content) = &catalogue {
+            // The provider announces the plan of its content to the
+            // directory before it serves it: the client checks the plan that
+            // the seeder hands out against this announcement, so a seeder
+            // cannot serve a plan of its own under the name of a content.
+            // The keywords of the announcement are the ones a blind search
+            // uses: the title, its words and the file name of the content.
+            let keywords = DiscoveryClient::announce_keywords(&content.descriptor.name, None);
+            provider.publish_descriptor(
+                &content.magnet.descriptor_secret,
+                &content.descriptor,
+                &keywords,
+            )?;
+        }
         let discovery = Arc::new(DiscoveryClient::new(
             config.discovery_mode,
             backend,
             seed_bytes,
         )?);
+        // The directory hands the slot of every announcement that it takes
+        // to the shards of the index.  Without this list an announced
+        // content is a descriptor that a client can fetch when it already
+        // knows the content id, and not a content that a lookup finds.
+        //
+        // The shards are written **locally**: the handler of each shard is
+        // the index of the operator, and the directory of this overlay is
+        // the operator that runs it.  A deployment whose shards are at
+        // another operator reaches them over the private route of that
+        // operator; the list of the directory is the same either way.
+        let shard_backends: Vec<Arc<dyn crate::discovery::PirBackend>> = shard_handlers
+            .iter()
+            .map(|handler| handler.clone() as Arc<dyn crate::discovery::PirBackend>)
+            .collect();
+        directory.set_index_shards(shard_backends);
 
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
@@ -799,11 +836,8 @@ impl Engine {
         // content with the engine, so there is only one state: a change of
         // the served descriptor is seen by both the seeder and the client.
         if let Some(content) = catalogue {
-            // The provider announces the plan of its content to the
-            // directory before it serves it: the client checks the plan that
-            // the seeder hands out against this announcement, so a seeder
-            // cannot serve a plan of its own under the name of a content.
-            provider.publish_descriptor(&content.magnet.descriptor_secret, &content.descriptor)?;
+            // The plan was announced above, before the client of the
+            // discovery plane read the shape of the index.
             *crate::guard::lock(&*engine.provider) = Some(content);
             provider.set_handler(Arc::new(SeederHandler {
                 content: engine.provider.clone(),

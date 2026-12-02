@@ -474,7 +474,7 @@ fn a_shard_that_holds_another_index_is_refused_over_the_overlay() {
     // The second shard holds another directory.
     let mut other_keywords = std::collections::HashMap::new();
     other_keywords.insert("file0".to_string(), 0u32);
-    let other = Arc::new(ShardDb::build(db.slots.clone(), &other_keywords));
+    let other = Arc::new(ShardDb::build(db.slots().to_vec(), &other_keywords));
     client
         .refresh_routing_table()
         .expect("the routing table is refreshed");

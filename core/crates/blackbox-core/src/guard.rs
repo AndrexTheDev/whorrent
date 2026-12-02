@@ -10,7 +10,7 @@
 //! [`Error`].  The caller sees the reason and can carry on.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::error::{Error, Result};
 
@@ -27,6 +27,23 @@ use crate::error::{Error, Result};
 /// is the only way to keep the console alive there.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Read a lock and recover from a poisoned lock.
+///
+/// The read side of a [`RwLock`] is used where a value is read by many
+/// callers and written by few - the index of a shard, which answers a query
+/// at a time and grows when an announcement arrives.  The recovery is the
+/// one of [`lock`]: a poisoned lock is not a reason to lose the value.
+pub fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write a lock and recover from a poisoned lock.
+///
+/// See [`read`] for why the recovery exists.
+pub fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Run a closure and turn a panic into an error.

@@ -172,6 +172,14 @@ pub struct ChunkData {
 }
 
 /// Request payloads exchanged inside the tunnel.
+/// The route of an announcement that names none.
+///
+/// Serde needs a function and not a value for a default, and an
+/// announcement that was written before the field existed names no route.
+fn zero_route_id() -> [u8; 32] {
+    [0u8; 32]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RequestPayload {
     /// Ask the directory for a published private route.
@@ -204,6 +212,31 @@ pub enum RequestPayload {
         alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
         /// The descriptor, sealed to the secret of the magnet.
         blob: Vec<u8>,
+        /// The number of bytes of the content, as the plan of the
+        /// announcement states it.
+        ///
+        /// The directory cannot read the sealed plan, so the size and the
+        /// identifier below are what the publisher states about its own
+        /// content, and they are what the slot of the index carries.  A
+        /// client does not trust them: it opens the plan and checks it
+        /// against the content id, and the plan is what the transfer uses.
+        #[serde(default)]
+        size: u64,
+        /// The opaque identifier of the sealed descriptor.
+        #[serde(default)]
+        descriptor_id: [u8; 16],
+        /// The route that serves the content; all zeroes when the
+        /// publisher has not published one yet.
+        #[serde(default = "zero_route_id")]
+        provider_route: [u8; 32],
+        /// The keywords that the content is found by in a blind search.
+        ///
+        /// They are the write side of the keyword directory of the index:
+        /// without them an announced content is reachable by its content id
+        /// only, which is what a client that pasted a magnet link needs and
+        /// what a client that searches does not have.
+        #[serde(default)]
+        keywords: Vec<String>,
     },
     /// Ask the directory for the descriptor of a content.
     ///
@@ -912,6 +945,16 @@ pub struct Node {
     /// The registry is private: it is filled through
     /// [`Node::register_node`], which keeps it inside its bounds.
     directory_nodes: Mutex<HashMap<NodeId, NodeInfo>>,
+    /// Directory role: the index shards that the directory writes to.
+    ///
+    /// An announcement is not only a descriptor that the directory hands
+    /// out: it is also a slot that the index has to hold, otherwise a
+    /// client that pasted the magnet link of the content would never find
+    /// a provider for it.  The directory therefore hands the slot and the
+    /// keywords of every announcement that it takes to the shards of the
+    /// index.  The list is private: it is set by the operator of the
+    /// directory with [`Node::set_index_shards`].
+    index_shards: Mutex<Vec<Arc<dyn crate::discovery::PirBackend>>>,
     /// Application handler.
     handler: Mutex<Option<Arc<dyn RequestHandler>>>,
     /// Random source.
@@ -957,6 +1000,7 @@ impl Node {
             directory_descriptors: Mutex::new(HashMap::new()),
             directory_aliases: Mutex::new(HashMap::new()),
             directory_nodes: Mutex::new(HashMap::new()),
+            index_shards: Mutex::new(Vec::new()),
             handler: Mutex::new(None),
             rng: Mutex::new(SeededRng::from_seed(seed)),
             mux: Mutex::new(Mux::new()),
@@ -976,6 +1020,24 @@ impl Node {
     }
 
     /// Install the application handler.
+    /// Install the index shards that the directory hands announcements to.
+    ///
+    /// A directory that indexes its announcements is the only way a content
+    /// that a publisher announces becomes findable: the descriptor alone
+    /// reaches a client that already holds the content id, and the slot is
+    /// what answers the lookup of that id.  The shards are the backends of
+    /// the index of the deployment; an empty list is a directory that only
+    /// stores descriptors, which is what a test that checks the registry
+    /// alone uses.
+    pub fn set_index_shards(&self, shards: Vec<Arc<dyn crate::discovery::PirBackend>>) {
+        *crate::guard::lock(&self.index_shards) = shards;
+    }
+
+    /// The index shards of this directory.
+    pub fn index_shards(&self) -> Vec<Arc<dyn crate::discovery::PirBackend>> {
+        crate::guard::lock(&self.index_shards).clone()
+    }
+
     pub fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
         *crate::guard::lock(&self.handler) = Some(handler);
     }
@@ -1187,6 +1249,7 @@ impl Node {
         &self,
         secret: &[u8; crate::torrent::SECRET_LEN],
         descriptor: &crate::torrent::TorrentDescriptor,
+        keywords: &[String],
     ) -> Result<[u8; crate::torrent::CONTENT_ID_LEN]> {
         let directory = self
             .directory()
@@ -1230,10 +1293,33 @@ impl Node {
         let mut payload_blob = Vec::with_capacity(32 + sealed_envelope.len());
         payload_blob.extend_from_slice(&self.identity.keys.public());
         payload_blob.extend_from_slice(&sealed_envelope);
+        // The directory cannot open the plan, so it cannot index the
+        // content by itself.  The publisher states the size, the identifier
+        // of the sealed plan and the keywords of its own content, and the
+        // directory hands them to the index together with the slot.  A
+        // client does not trust any of them: it opens the plan and checks it
+        // against the content id before it acts on it.
+        let descriptor_id = crate::torrent::descriptor_id(descriptor);
+        // A keyword that normalises to nothing is not a keyword, and the
+        // shards would drop it.  The publisher drops it here, so that the
+        // payload that travels is the list that is indexed.
+        let keywords: Vec<String> = keywords
+            .iter()
+            .map(|keyword| crate::discovery::normalise_keyword(keyword))
+            .filter(|keyword| !keyword.is_empty())
+            .collect();
+        let provider_route = crate::guard::lock(&self.private_route)
+            .as_ref()
+            .map(|route| route.route_id)
+            .unwrap_or([0u8; 32]);
         let request = RequestPayload::PublishDescriptor {
             content_id,
             alias: descriptor.alias,
             blob: payload_blob,
+            size: descriptor.size,
+            descriptor_id,
+            provider_route,
+            keywords,
         };
         let hops = self.hops_to_node(&directory);
         match self.request(&hops, request, self.config.request_timeout)? {
@@ -2217,6 +2303,10 @@ impl Node {
                 content_id,
                 alias,
                 blob,
+                size,
+                descriptor_id,
+                provider_route,
+                keywords,
             } => {
                 if self.directory().is_none() {
                     return Err(Error::InvalidArgument("this node is not a directory".into()));
@@ -2330,6 +2420,13 @@ impl Node {
                 if let Some(claimed) = alias {
                     aliases.insert(*claimed, publisher);
                 }
+                // The announcement is also the slot of the content in the
+                // index.  The directory is the one place that sees every
+                // announcement, so it is the one place that can hand the
+                // slot to the shards in a single order: a publisher that
+                // announced to the shards itself would race with another
+                // publisher, and two shards that took the announcements in
+                // another order would hold two different indexes.
                 descriptors.insert(
                     announced,
                     PublishedDescriptor {
@@ -2339,6 +2436,46 @@ impl Node {
                         blob: sealed,
                     },
                 );
+                // The announcement is also the slot of the content in the
+                // index, and the keywords of it.  The directory is the one
+                // place that takes every announcement, so it is the one
+                // place that can hand the slots to the shards in a single
+                // order: a publisher that wrote to the shards itself would
+                // race with another publisher, and two shards that took the
+                // announcements in another order would commit to two
+                // different indexes.
+                let shards = self.index_shards();
+                if !shards.is_empty() {
+                    // The route of the provider and its node id travel in
+                    // the announcement: the publisher is the one that knows
+                    // them, and the directory can only repeat what it was
+                    // told.  A publisher that announces before it published
+                    // a route announces a route of zeroes, and a client that
+                    // resolves such a content finds the provider and no way
+                    // to reach it - which is the truth about that content at
+                    // that moment.
+                    let slot = crate::discovery::IndexSlot::new(
+                        announced,
+                        *descriptor_id,
+                        NodeId::from_public_key(&publisher),
+                        *provider_route,
+                        *size,
+                        // The flag names where the slot came from: a slot of
+                        // an announcement is not one of the catalogue of the
+                        // demonstration, and a client can tell them apart.
+                        crate::discovery::SLOT_FLAG_ANNOUNCED,
+                    );
+                    // The encoder refuses a list that is too long as well;
+                    // the check here names the limit instead of the frame.
+                    let body = crate::discovery::announce_slot_payload(&slot, keywords)?;
+                    for (number, shard) in shards.iter().enumerate() {
+                        shard.announce_slot(&body).map_err(|error| {
+                            Error::Protocol(format!(
+                                "the index shard {number} refused the announcement: {error}"
+                            ))
+                        })?;
+                    }
+                }
                 Ok(ResponsePayload::Ok)
             }
             RequestPayload::FetchDescriptor { content_id } => {
@@ -3037,6 +3174,10 @@ mod tests {
 
     #[test]
     fn a_publisher_announces_a_descriptor_and_a_client_fetches_it() {
+        // The keywords of an announcement: what a blind search finds the
+        // content by.  A test that announces without them is a content that
+        // is reachable by its content id only.
+        let keywords = vec!["a documentary".to_string()];
         // Item 2.3: a publisher outside of the engine announces a content
         // to the directory, and a client that knows the content id receives
         // the descriptor of it.  The directory hands the blob out without
@@ -3045,7 +3186,7 @@ mod tests {
         let (directory, publisher, client) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_of(None);
         let content_id = publisher
-            .publish_descriptor(&secret, &descriptor)
+            .publish_descriptor(&secret, &descriptor, &keywords)
             .expect("the directory accepts the descriptor");
         assert_eq!(content_id, descriptor.info_hash);
         // The directory holds it sealed and can hand it out.
@@ -3068,7 +3209,120 @@ mod tests {
     }
 
     #[test]
+    fn an_announced_content_is_found_by_its_content_id_and_by_a_search() {
+        // The gap that item 2.3 named: an announced descriptor was reachable
+        // by a client that already knew the content id, and the index never
+        // learned the content.  A publisher outside of the engine announces
+        // a content, the directory hands the slot to the shards, and a
+        // client that never searched for anything finds it afterwards - by
+        // the content id of its magnet link and by a blind search.
+        let network = SimNetwork::new([84u8; 32]);
+        let (directory, publisher, client) = build_publishing_trio(&network);
+        let (descriptor, secret) = a_descriptor_named(None, "the announced documentary");
+        // Two shards, because the split PIR needs two independent
+        // operators, and the directory writes to both of them.
+        let shard_a = Arc::new(crate::discovery::ShardHandler::new(Arc::new(
+            crate::discovery::ShardDb::default(),
+        )));
+        let shard_b = Arc::new(crate::discovery::ShardHandler::new(Arc::new(
+            crate::discovery::ShardDb::default(),
+        )));
+        directory.set_index_shards(vec![
+            shard_a.clone() as Arc<dyn crate::discovery::PirBackend>,
+            shard_b.clone() as Arc<dyn crate::discovery::PirBackend>,
+        ]);
+        let keywords = vec![
+            "the announced documentary".to_string(),
+            "announced".to_string(),
+            "documentary".to_string(),
+        ];
+        let content_id = publisher
+            .publish_descriptor(&secret, &descriptor, &keywords)
+            .expect("the announcement is accepted");
+        // The slot is in the index of every shard, and the two shards hold
+        // the same index: the directory wrote to them in one order.
+        assert_eq!(shard_a.slot_count(), 1);
+        assert_eq!(shard_b.slot_count(), 1);
+        assert_eq!(shard_a.slot_digest(), shard_b.slot_digest());
+        let slot = shard_a
+            .db()
+            .slot_of_content(&content_id)
+            .copied()
+            .expect("the index knows the announced content");
+        assert_eq!(slot.magnet, content_id);
+        assert_eq!(slot.size, descriptor.size);
+        assert_eq!(slot.flags, crate::discovery::SLOT_FLAG_ANNOUNCED);
+        // A client that never searched for the content resolves it by the
+        // content id of its magnet link.
+        let discovery = crate::discovery::DiscoveryClient::new(
+            crate::discovery::DiscoveryMode::SplitPir,
+            vec![
+                shard_a.clone() as Arc<dyn crate::discovery::PirBackend>,
+                shard_b.clone() as Arc<dyn crate::discovery::PirBackend>,
+            ],
+            [85u8; 32],
+        )
+        .expect("the client is built");
+        let found = discovery
+            .resolve_content(&content_id)
+            .expect("the lookup is answered")
+            .expect("the content is in the index");
+        assert_eq!(found.magnet, content_id);
+        // And a client that only knows a word of the title finds it with a
+        // blind search: the keywords of the announcement went into the
+        // keyword directory as well, which is the part that a slot alone
+        // never gave anybody.
+        let searched = discovery
+            .resolve_keyword("announced")
+            .expect("the keyword of the announcement is in the index");
+        assert_eq!(searched.magnet, content_id);
+        // The directory still holds the plan sealed: what it hands to the
+        // index is the slot and not the content.
+        let (blob, alias) = client
+            .fetch_descriptor(content_id)
+            .expect("the descriptor is announced");
+        assert!(alias.is_none());
+        assert_eq!(
+            crate::torrent::open_descriptor(&secret, &blob)
+                .expect("the plan opens with the secret of the magnet")
+                .info_hash,
+            descriptor.info_hash
+        );
+    }
+
+    #[test]
+    fn a_repeated_announcement_moves_no_slot_and_a_second_publisher_cannot_take_one() {
+        // The index is a log: a slot is appended and never moved, so a
+        // repeated announcement of the same content must not append a
+        // second copy and change the position that a client already saw.
+        let network = SimNetwork::new([86u8; 32]);
+        let (directory, publisher, _) = build_publishing_trio(&network);
+        let shard = Arc::new(crate::discovery::ShardHandler::new(Arc::new(
+            crate::discovery::ShardDb::default(),
+        )));
+        directory.set_index_shards(vec![
+            shard.clone() as Arc<dyn crate::discovery::PirBackend>
+        ]);
+        let (descriptor, secret) = a_descriptor_named(None, "the repeated documentary");
+        let keywords = vec!["repeated".to_string()];
+        let content_id = publisher
+            .publish_descriptor(&secret, &descriptor, &keywords)
+            .expect("the first announcement is accepted");
+        let first = shard.slot_digest();
+        publisher
+            .publish_descriptor(&secret, &descriptor, &keywords)
+            .expect("the second announcement is accepted as well");
+        assert_eq!(shard.slot_count(), 1, "the content is one slot");
+        assert_eq!(shard.slot_digest(), first, "the index did not move");
+        assert!(shard.db().slot_of_content(&content_id).is_some());
+    }
+
+    #[test]
     fn a_taken_public_alias_is_refused_and_the_first_content_keeps_its_id() {
+        // The keywords of an announcement: what a blind search finds the
+        // content by.  A test that announces without them is a content that
+        // is reachable by its content id only.
+        let keywords = vec!["a documentary".to_string()];
         // Item 2.2: two publishers that claim the same alias.  The second
         // one is refused with a reason, and the content id of the first one
         // does not change when the second one tries.
@@ -3077,7 +3331,7 @@ mod tests {
         let alias = [0x33u8; crate::torrent::ALIAS_LEN];
         let (descriptor, secret) = a_descriptor_of(Some(alias));
         let first_id = first
-            .publish_descriptor(&secret, &descriptor)
+            .publish_descriptor(&secret, &descriptor, &keywords)
             .expect("the first claim of the alias is accepted");
         let after_first = crate::guard::lock(&directory.directory_descriptors)
             .get(&first_id)
@@ -3101,7 +3355,7 @@ mod tests {
         // the two contents are different, only the alias is the same.
         assert!(other.claims_alias(&alias));
         let error = second
-            .publish_descriptor(&other_secret, &other)
+            .publish_descriptor(&other_secret, &other, &keywords)
             .expect_err("the alias is already claimed");
         assert!(
             error.to_string().contains("claimed by another publisher"),
@@ -3126,6 +3380,10 @@ mod tests {
 
     #[test]
     fn a_content_of_another_publisher_cannot_be_taken_over() {
+        // The keywords of an announcement: what a blind search finds the
+        // content by.  A test that announces without them is a content that
+        // is reachable by its content id only.
+        let keywords = vec!["a documentary".to_string()];
         // A directory that let a second publisher announce a content id
         // that is already taken would let anybody replace the plan of a
         // content with one of their own.
@@ -3133,7 +3391,7 @@ mod tests {
         let (directory, first, _) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_of(None);
         let content_id = first
-            .publish_descriptor(&secret, &descriptor)
+            .publish_descriptor(&secret, &descriptor, &keywords)
             .expect("the first announcement is accepted");
 
         // The thief does not go through the client helper: it builds the
@@ -3144,6 +3402,10 @@ mod tests {
             content_id,
             alias: None,
             blob: announcement_blob(&directory, &thief, &other_secret, &other),
+            size: other.size,
+            descriptor_id: crate::torrent::descriptor_id(&other),
+            provider_route: [0u8; 32],
+            keywords: keywords.clone(),
         };
         let error = directory
             .handle_request(&[0u8; 32], stolen)

@@ -86,7 +86,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,16 @@ pub const MAX_BUCKET_CAPACITY: usize = 4096;
 pub const MAX_BUCKETS: usize = 1 << 21;
 /// Largest number of keywords a keyword directory may hold.
 pub const MAX_KEYWORDS: usize = 1 << 20;
+/// Largest number of slots a shard may hold.
+///
+/// A slot is appended when a publisher announces a content, so the shard
+/// grows with the announcements that the directory hands to it.  The bound
+/// is the one of the query: a blind query carries one scalar per slot, and
+/// a shard that announced more slots than a query can address would answer
+/// a query that no client can send.  It is also the bound on the memory a
+/// shard keeps, and it survives the growth of the index: a directory that
+/// fills it refuses the announcement instead of losing the index.
+pub const MAX_SLOTS: usize = MAX_BLIND_SCALARS;
 /// Magic bytes of the shard wire protocol.
 ///
 /// The magic names the version of the protocol.  The second version is the
@@ -213,6 +223,34 @@ pub const OP_BLIND_KEYWORD_QUERY: u8 = 0x08;
 /// that the client did not bring.  It exists so that a link the overlay
 /// never searched for can still be resolved.
 pub const OP_CONTENT_LOOKUP: u8 = 0x09;
+/// The announcement of a slot to a shard.
+///
+/// The operation takes the slot and the keywords of the announcement that
+/// the content carries, and it appends them to the index of the shard.  It
+/// is the write side of [`OP_CONTENT_LOOKUP`], and its payload is the same
+/// that the directory checks before it hands an announcement out: a
+/// directory that took an announcement from a publisher hands exactly this
+/// to the shards, so the index of every shard follows the announcements of
+/// the directory.
+///
+/// The operation does not take a secret: a slot is public, and a content
+/// id is carried by the link of the content.  What it does take is the
+/// order of the announcement: the position of a slot is the PIR index of
+/// it, so two shards that took the same announcements in the same order
+/// hold the same index and commit to the same digest.
+pub const OP_ANNOUNCE_SLOT: u8 = 0x0a;
+/// The payload of [`OP_ANNOUNCE_SLOT`]: the slot and its keywords.
+///
+/// The layout is the slot, then the number of the keywords, then the
+/// length and the bytes of every keyword.  It is length prefixed, so a
+/// keyword that contains a separator cannot shift the fields after it.
+pub const ANNOUNCE_SLOT_HEADER_LEN: usize = SLOT_LEN + 2;
+/// Largest number of keywords that one announcement may carry.
+///
+/// The keywords come from the title and the file name of a content; the
+/// bound keeps a single announcement from filling the directory of a shard
+/// with words, and it is a bound on what a shard has to parse.
+pub const MAX_ANNOUNCED_KEYWORDS: usize = 256;
 
 /// Largest number of scalars that one blind query may carry.
 ///
@@ -268,6 +306,16 @@ pub struct IndexSlot {
     /// Bit flags (reserved for future use).
     pub flags: u32,
 }
+
+/// The flag of a slot that came from an announcement of a publisher.
+///
+/// The catalogue of the demonstration and the announcements of publishers
+/// share the index, and a client that finds both should be able to tell
+/// which is which: a content of the catalogue is served by the seeder of
+/// the demonstration, an announced one by the publisher that announced it.
+/// The flag is a hint and not a promise; the plan of the content is what
+/// the client acts on.
+pub const SLOT_FLAG_ANNOUNCED: u32 = 1 << 0;
 
 impl IndexSlot {
     /// Build a slot.
@@ -367,12 +415,47 @@ pub fn keyword_hash(keyword: &str) -> [u8; KEYWORD_HASH_LEN] {
 }
 
 /// The replicated index database of one shard.
-#[derive(Clone, Debug)]
+///
+/// A shard is not a fixed catalogue: a publisher announces the descriptor of
+/// a content to the directory, the directory hands the slot of it to the
+/// shards, and a shard that took the slot answers the lookup of the content
+/// id afterwards.  The database therefore has two parts.
+///
+/// The *entries* are the slots and the keyword directory, the thing that a
+/// shard grows and that [`ShardDb::publish_slot`] adds to.  They are kept
+/// apart from the layout - the buckets, the positions - because the layout
+/// is derived from them: it is rebuilt when a slot arrives, and every
+/// derived value is a function of the entries alone.  Two shards that took
+/// the same slots in the same order therefore hold the same commitments,
+/// and the client checks that before it asks for anything.
+#[derive(Clone, Debug, Default)]
 pub struct ShardDb {
+    /// The slots and the keyword directory, in the stable order that the
+    /// PIR index uses.
+    entries: ShardEntries,
+    /// The keyword directory cut into buckets, and the position of every
+    /// content id.  Every field of it is derived from `entries`.
+    view: ShardView,
+}
+
+/// The raw content of a shard: the slots and the keyword directory.
+///
+/// The slot vector is the PIR index, so the position of a slot is the
+/// position inside this vector and it never changes: a slot is appended,
+/// never removed and never moved.  The keyword directory is sorted by the
+/// hash of the keyword, which is what the commitment of the directory is
+/// taken over.
+#[derive(Clone, Debug, Default)]
+pub struct ShardEntries {
     /// Slots in a stable order (the position inside this vector is the PIR index).
     pub slots: Vec<IndexSlot>,
     /// Keyword directory, sorted by keyword hash.
     pub keywords: Vec<([u8; KEYWORD_HASH_LEN], u32)>,
+}
+
+/// The layout of a shard, derived from its entries.
+#[derive(Clone, Debug)]
+pub struct ShardView {
     /// The keyword directory cut into buckets.
     ///
     /// The buckets are the units of the blind keyword query.  The bucket of
@@ -398,11 +481,9 @@ pub struct ShardDb {
     content_index: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], u32>,
 }
 
-impl Default for ShardDb {
+impl Default for ShardView {
     fn default() -> Self {
-        ShardDb {
-            slots: Vec::new(),
-            keywords: Vec::new(),
+        ShardView {
             buckets: vec![Vec::new()],
             bucket_count: 1,
             bucket_capacity: BUCKET_CAPACITY,
@@ -411,43 +492,126 @@ impl Default for ShardDb {
     }
 }
 
-impl ShardDb {
-    /// Build a database from slots and a keyword -> slot mapping.
-    pub fn build(slots: Vec<IndexSlot>, keyword_map: &HashMap<String, u32>) -> Self {
-        let mut keywords: Vec<([u8; KEYWORD_HASH_LEN], u32)> = keyword_map
-            .iter()
-            // A keyword that points outside of the slot vector is broken and
-            // is dropped here, so that the database stays consistent.
-            .filter(|(_, slot)| (**slot as usize) < slots.len())
-            .map(|(word, slot)| (keyword_hash(word), *slot))
-            .collect();
-        keywords.sort_by_key(|(hash, _)| *hash);
-        // Two words that normalise to the same keyword have the same hash,
-        // and only one of them can be in the directory.
-        let mut unique: Vec<([u8; KEYWORD_HASH_LEN], u32)> = Vec::with_capacity(keywords.len());
-        for entry in keywords {
-            if unique.last().map(|last| last.0) != Some(entry.0) {
-                unique.push(entry);
-            }
-        }
-        let layout = layout(&unique);
+impl ShardEntries {
+    /// Sort and de-duplicate the keyword directory.
+    ///
+    /// Two words that normalise to the same keyword have the same hash, and
+    /// only one of them can be in the directory.  The order is the order of
+    /// the hashes, so that every shard that holds the same keywords holds
+    /// them in the same order.
+    fn tidy(&mut self) {
+        let limit = self.slots.len();
+        // A keyword that points outside of the slot vector is broken and is
+        // dropped here, so that the database stays consistent.
+        self.keywords.retain(|(_, slot)| (*slot as usize) < limit);
+        self.keywords.sort_by_key(|(hash, _)| *hash);
+        self.keywords.dedup_by_key(|(hash, _)| *hash);
+    }
+}
+
+impl ShardView {
+    /// Derive the layout of a shard from its entries.
+    ///
+    /// This is the only place that builds a layout, so a rebuilt shard and a
+    /// constructed one cannot disagree: the buckets, the capacity and the
+    /// positions are a function of the slots and the keyword directory.
+    fn derive(entries: &ShardEntries) -> ShardView {
+        let layout = layout(&entries.keywords);
         // The position of a content id is the first slot that names it.  A
         // content that is announced twice is still one content: the first
         // announcement wins, so that a lookup cannot be answered with the
         // second provider of a content that is already known.
         let mut content_index: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], u32> =
-            HashMap::with_capacity(slots.len());
-        for (position, slot) in slots.iter().enumerate() {
+            HashMap::with_capacity(entries.slots.len());
+        for (position, slot) in entries.slots.iter().enumerate() {
             content_index.entry(slot.magnet).or_insert(position as u32);
         }
-        ShardDb {
-            slots,
-            keywords: unique,
+        ShardView {
             buckets: layout.buckets,
             bucket_count: layout.bucket_count,
             bucket_capacity: layout.bucket_capacity,
             content_index,
         }
+    }
+}
+
+impl ShardDb {
+    /// Build a database from slots and a keyword -> slot mapping.
+    pub fn build(slots: Vec<IndexSlot>, keyword_map: &HashMap<String, u32>) -> Self {
+        let mut entries = ShardEntries {
+            keywords: keyword_map
+                .iter()
+                .map(|(word, slot)| (keyword_hash(word), *slot))
+                .collect(),
+            slots,
+        };
+        entries.tidy();
+        let view = ShardView::derive(&entries);
+        ShardDb { entries, view }
+    }
+
+    /// Build a database from entries that a caller assembled itself.
+    ///
+    /// The layout is derived from the entries, exactly as [`ShardDb::build`]
+    /// does: there is one place that lays an index out, so a database that
+    /// is assembled by hand cannot hold a layout that disagrees with its
+    /// slot vector.
+    pub fn from_entries(entries: ShardEntries) -> Self {
+        let view = ShardView::derive(&entries);
+        ShardDb { entries, view }
+    }
+
+    /// The slots of the shard.
+    pub fn slots(&self) -> &[IndexSlot] {
+        &self.entries.slots
+    }
+
+    /// The keyword directory of the shard.
+    pub fn keywords(&self) -> &[([u8; KEYWORD_HASH_LEN], u32)] {
+        &self.entries.keywords
+    }
+
+    /// Take the slot of an announced content into the index.
+    ///
+    /// The slot is appended: the position of a slot is the PIR index of it,
+    /// and moving one would invalidate the query of every client that is in
+    /// flight.  The keywords of the announcement point at the new position,
+    /// and the layout is derived again, so the two commitments of the shard
+    /// follow the announcement the same way on every shard.
+    ///
+    /// A content id that the shard already holds is **not** appended a
+    /// second time.  A content is one content: two providers of it are two
+    /// ways to reach the same plan, and the index names one of them.  The
+    /// first announcement wins, exactly as it does in the directory.
+    ///
+    /// Returns the position of the slot, or `None` when the shard already
+    /// held the content and nothing changed.
+    pub fn publish_slot(
+        &mut self,
+        slot: IndexSlot,
+        keywords: &[String],
+    ) -> Result<Option<u32>> {
+        if self.entries.slots.iter().any(|held| held.magnet == slot.magnet) {
+            return Ok(None);
+        }
+        if self.entries.slots.len() + 1 > MAX_SLOTS {
+            return Err(Error::Protocol(format!(
+                "the shard holds too many slots: the index is limited to {MAX_SLOTS}"
+            )));
+        }
+        let position = self.entries.slots.len() as u32;
+        self.entries.slots.push(slot);
+        for keyword in keywords {
+            let normalised = normalise_keyword(keyword);
+            // A keyword that normalises to nothing is not a keyword.
+            if normalised.is_empty() {
+                continue;
+            }
+            self.entries.keywords.push((keyword_hash(&normalised), position));
+        }
+        self.entries.tidy();
+        self.view = ShardView::derive(&self.entries);
+        Ok(Some(position))
     }
 
     /// The slot of a content id, if the index knows the content.
@@ -462,24 +626,25 @@ impl ShardDb {
         &self,
         content: &[u8; crate::torrent::CONTENT_ID_LEN],
     ) -> Option<&IndexSlot> {
-        self.content_index
+        self.view
+            .content_index
             .get(content)
-            .and_then(|position| self.slots.get(*position as usize))
+            .and_then(|position| self.entries.slots.get(*position as usize))
     }
 
     /// Number of contents that the index can resolve by their id.
     pub fn content_count(&self) -> usize {
-        self.content_index.len()
+        self.view.content_index.len()
     }
 
     /// Number of slots.
     pub fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.entries.slots.len()
     }
 
     /// Number of keywords in the directory.
     pub fn keyword_count(&self) -> usize {
-        self.keywords.len()
+        self.entries.keywords.len()
     }
 
     /// The number of buckets of the keyword directory.
@@ -487,7 +652,7 @@ impl ShardDb {
     /// The number is public: it is the length of the blind keyword query
     /// and it says nothing about the keywords themselves.
     pub fn bucket_count(&self) -> usize {
-        self.bucket_count
+        self.view.bucket_count
     }
 
     /// The number of keywords that fit into one bucket.
@@ -496,25 +661,37 @@ impl ShardDb {
     /// keyword query answers with, and it says nothing about the keywords
     /// themselves.
     pub fn bucket_capacity(&self) -> usize {
-        self.bucket_capacity
+        self.view.bucket_capacity
+    }
+
+    /// The block of one bucket of the keyword directory.
+    ///
+    /// A client that reads a shard directly needs the block to check that
+    /// the answer of a blind query is a mixture of the buckets and not the
+    /// block itself.
+    pub fn bucket_block_at(&self, bucket: usize) -> Option<Vec<u8>> {
+        self.view
+            .buckets
+            .get(bucket)
+            .map(|entries| bucket_block(entries, self.view.bucket_capacity))
     }
 
     /// The bucket of a keyword hash.
     pub fn bucket_of(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> usize {
-        bucket_of(hash, self.bucket_count)
+        bucket_of(hash, self.view.bucket_count)
     }
 
     /// Answer a PIR query (see the module documentation for the construction).
     pub fn answer(&self, scalars: &[u8]) -> Result<Vec<u8>> {
-        if scalars.len() != self.slots.len() {
+        if scalars.len() != self.entries.slots.len() {
             return Err(Error::InvalidArgument(format!(
                 "pir query length {} does not match index size {}",
                 scalars.len(),
-                self.slots.len()
+                self.entries.slots.len()
             )));
         }
         let mut accumulator = vec![0u8; SLOT_LEN];
-        for (slot, scalar) in self.slots.iter().zip(scalars.iter()) {
+        for (slot, scalar) in self.entries.slots.iter().zip(scalars.iter()) {
             if *scalar == 0 {
                 continue;
             }
@@ -531,19 +708,19 @@ impl ShardDb {
     /// The answer is the fixed size block of one bucket: the hashes of the
     /// keywords of the bucket and the positions of their slots.
     pub fn answer_buckets(&self, scalars: &[u8]) -> Result<Vec<u8>> {
-        if scalars.len() != self.buckets.len() {
+        if scalars.len() != self.view.buckets.len() {
             return Err(Error::InvalidArgument(format!(
                 "keyword query length {} does not match the number of buckets {}",
                 scalars.len(),
-                self.buckets.len()
+                self.view.buckets.len()
             )));
         }
-        let mut accumulator = vec![0u8; self.bucket_capacity * KEYWORD_ENTRY_LEN];
-        for (bucket, scalar) in self.buckets.iter().zip(scalars.iter()) {
+        let mut accumulator = vec![0u8; self.view.bucket_capacity * KEYWORD_ENTRY_LEN];
+        for (bucket, scalar) in self.view.buckets.iter().zip(scalars.iter()) {
             if *scalar == 0 {
                 continue;
             }
-            let scaled = gf256_mul_slice(*scalar, &bucket_block(bucket, self.bucket_capacity));
+            let scaled = gf256_mul_slice(*scalar, &bucket_block(bucket, self.view.bucket_capacity));
             for (acc, byte) in accumulator.iter_mut().zip(scaled.iter()) {
                 *acc ^= *byte;
             }
@@ -563,8 +740,8 @@ impl ShardDb {
     /// with a blind query.  It lets the client see that the shards hold
     /// the same index before it asks for anything.
     pub fn slot_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
-        let mut buffer = Vec::with_capacity(self.slots.len() * SLOT_LEN);
-        for slot in &self.slots {
+        let mut buffer = Vec::with_capacity(self.entries.slots.len() * SLOT_LEN);
+        for slot in &self.entries.slots {
             buffer.extend_from_slice(&slot.to_bytes());
         }
         let digest = sha3_512(&buffer);
@@ -581,8 +758,8 @@ impl ShardDb {
     /// that the shards hold the same directory before it asks for
     /// anything.
     pub fn directory_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
-        let mut buffer = Vec::with_capacity(self.keywords.len() * KEYWORD_ENTRY_LEN);
-        for (hash, slot) in &self.keywords {
+        let mut buffer = Vec::with_capacity(self.entries.keywords.len() * KEYWORD_ENTRY_LEN);
+        for (hash, slot) in &self.entries.keywords {
             buffer.extend_from_slice(hash);
             buffer.extend_from_slice(&slot.to_le_bytes());
         }
@@ -739,6 +916,21 @@ pub trait PirBackend: Send + Sync {
     /// the index does not know the content.
     fn content_lookup(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN])
         -> Result<Vec<u8>>;
+
+    /// Announce a slot to the shard; see [`OP_ANNOUNCE_SLOT`].
+    ///
+    /// `body` is the payload built by [`announce_slot_payload`] and
+    /// `keywords` travels in it.  The answer is the position of the slot,
+    /// or `None` when the shard already held the content.
+    ///
+    /// The default refuses: a backend that cannot write has to say so, and
+    /// a publisher learns it before a client looks for a content that was
+    /// never indexed.
+    fn announce_slot(&self, _body: &[u8]) -> Result<Option<u32>> {
+        Err(Error::Unsupported(
+            "this index shard cannot take an announcement".into(),
+        ))
+    }
 
     /// Whether the shard answers the lookup of a content id.
     ///
@@ -957,6 +1149,20 @@ impl PirBackend for InProcessShard {
         true
     }
 
+    fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        // A shard reads an index; only the handler of a live shard grows
+        // one.  An in-process handle is the read-only view of a database
+        // that a test built, and an announcement that it silently dropped
+        // would leave a publisher believing in an index that never took the
+        // content.  It is refused by name instead.
+        let _ = body;
+        Err(Error::Unsupported(
+            "the in-process shard is a read-only view of an index; a node that takes \
+             announcements serves them through its handler"
+                .into(),
+        ))
+    }
+
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
         Ok(self.db.slot_digest())
     }
@@ -1159,13 +1365,82 @@ impl PirBackend for TcpShard {
 /// index or with one of the public parameters of it.  An operation that
 /// the protocol does not know is refused with a reason.
 pub struct ShardHandler {
-    db: Arc<ShardDb>,
+    /// The index of the operator.  A read takes the read side of the lock,
+    /// an announcement takes the write side: a query is answered against
+    /// one index, never against an index that is being extended.
+    pub db: RwLock<ShardDb>,
 }
 
 impl ShardHandler {
-    /// Wrap a database.
+    /// Wrap a database that the caller shares with other shards.
+    ///
+    /// The database is cloned out of the handle: a shard owns the copy that
+    /// it serves, and it appends to it when a publisher announces a
+    /// content.  A shard that shared one catalogue with the next shard of
+    /// the same process would grow both of them, and the two operators of
+    /// the split PIR have to hold two indexes of their own.  The
+    /// announcement of the directory is what makes them agree again, not a
+    /// shared allocation.
     pub fn new(db: Arc<ShardDb>) -> Self {
-        ShardHandler { db }
+        ShardHandler::from_db((*db).clone())
+    }
+
+    /// Wrap a database that the caller hands over by value.
+    pub fn from_db(db: ShardDb) -> Self {
+        ShardHandler {
+            db: RwLock::new(db),
+        }
+    }
+
+
+    /// The database of this shard, for a caller that reads it directly.
+    pub fn db(&self) -> std::sync::RwLockReadGuard<'_, ShardDb> {
+        crate::guard::read(&self.db)
+    }
+
+    /// The commitment of the index of this shard.
+    pub fn slot_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
+        crate::guard::read(&self.db).slot_digest()
+    }
+
+    /// The number of slots of this shard.
+    pub fn slot_count(&self) -> usize {
+        crate::guard::read(&self.db).slot_count()
+    }
+
+    /// The number of buckets of the keyword directory of this shard.
+    pub fn bucket_count(&self) -> usize {
+        crate::guard::read(&self.db).bucket_count()
+    }
+
+    /// The number of keywords that fit into one bucket.
+    pub fn bucket_capacity(&self) -> usize {
+        crate::guard::read(&self.db).bucket_capacity()
+    }
+
+    /// The number of keywords of the directory of this shard.
+    pub fn keyword_count(&self) -> usize {
+        crate::guard::read(&self.db).keyword_count()
+    }
+
+    /// The commitment of the keyword directory of this shard.
+    pub fn directory_digest(&self) -> [u8; SLOT_DIGEST_LEN] {
+        crate::guard::read(&self.db).directory_digest()
+    }
+
+    /// Take the slot and the keywords of an announcement into the index.
+    pub fn announce(
+        &self,
+        slot: IndexSlot,
+        keywords: &[String],
+    ) -> Result<Option<u32>> {
+        crate::guard::write(&self.db).publish_slot(slot, keywords)
+    }
+
+    /// Decode and take the payload of [`OP_ANNOUNCE_SLOT`].
+    fn announce_payload(&self, payload: &[u8]) -> Result<Option<u32>> {
+        let (slot, keywords) = decode_announce_slot(payload)?;
+        self.announce(slot, &keywords)
     }
 
     /// Answer one operation of the protocol.
@@ -1177,16 +1452,17 @@ impl ShardHandler {
                         "the number of slots does not take a payload".into(),
                     ));
                 }
-                Ok((self.db.slot_count() as u32).to_le_bytes().to_vec())
+                Ok((crate::guard::read(&self.db).slot_count() as u32).to_le_bytes().to_vec())
             }
-            OP_BLIND_SLOT_QUERY => self.db.answer(scalars),
+            OP_BLIND_SLOT_QUERY => crate::guard::read(&self.db).answer(scalars),
             OP_SLOT_COMMITMENT => {
                 if !scalars.is_empty() {
                     return Err(Error::Protocol(
                         "the commitment of the slots does not take a payload".into(),
                     ));
                 }
-                Ok(self.db.slot_digest().to_vec())
+                let digest = crate::guard::read(&self.db).slot_digest();
+                Ok(digest.to_vec())
             }
             OP_INDEX_PARAMETERS => {
                 if !scalars.is_empty() {
@@ -1194,10 +1470,11 @@ impl ShardHandler {
                         "the parameters of the index do not take a payload".into(),
                     ));
                 }
+                let db = crate::guard::read(&self.db);
                 let mut body = Vec::with_capacity(12);
-                body.extend_from_slice(&(self.db.bucket_count() as u32).to_le_bytes());
-                body.extend_from_slice(&(self.db.bucket_capacity() as u32).to_le_bytes());
-                body.extend_from_slice(&(self.db.keyword_count() as u32).to_le_bytes());
+                body.extend_from_slice(&(db.bucket_count() as u32).to_le_bytes());
+                body.extend_from_slice(&(db.bucket_capacity() as u32).to_le_bytes());
+                body.extend_from_slice(&(db.keyword_count() as u32).to_le_bytes());
                 Ok(body)
             }
             OP_DIRECTORY_COMMITMENT => {
@@ -1206,9 +1483,10 @@ impl ShardHandler {
                         "the commitment of the directory does not take a payload".into(),
                     ));
                 }
-                Ok(self.db.directory_digest().to_vec())
+                let digest = crate::guard::read(&self.db).directory_digest();
+                Ok(digest.to_vec())
             }
-            OP_BLIND_KEYWORD_QUERY => self.db.answer_buckets(scalars),
+            OP_BLIND_KEYWORD_QUERY => crate::guard::read(&self.db).answer_buckets(scalars),
             OP_CONTENT_LOOKUP => {
                 if scalars.len() != crate::torrent::CONTENT_ID_LEN {
                     return Err(Error::Protocol(format!(
@@ -1219,7 +1497,7 @@ impl ShardHandler {
                 }
                 let mut content = [0u8; crate::torrent::CONTENT_ID_LEN];
                 content.copy_from_slice(scalars);
-                match self.db.slot_of_content(&content) {
+                match crate::guard::read(&self.db).slot_of_content(&content) {
                     Some(slot) => Ok(slot.to_bytes().to_vec()),
                     // A content that the index does not know is not an
                     // error of the protocol: the answer says that there is
@@ -1227,10 +1505,80 @@ impl ShardHandler {
                     None => Ok(Vec::new()),
                 }
             }
+            OP_ANNOUNCE_SLOT => {
+                // An announcement is the write side of a lookup: it is the
+                // order that a publisher announced in, and the answer says
+                // where the slot landed.
+                match self.announce_payload(scalars)? {
+                    Some(position) => Ok(position.to_le_bytes().to_vec()),
+                    // The shard already holds the content: the first
+                    // announcement won and nothing moved.
+                    None => Ok(Vec::new()),
+                }
+            }
             other => Err(Error::Unsupported(format!(
                 "the shard does not know the operation 0x{other:02x}"
             ))),
         }
+    }
+}
+
+impl PirBackend for ShardHandler {
+    fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        // The directory is a local writer of the shards that it runs or
+        // that it reaches over their routes, and it hands the slot over
+        // this call.  The payload is the one of `OP_ANNOUNCE_SLOT`, so the
+        // local path and the path over the wire cannot disagree.
+        self.announce_payload(body)
+    }
+
+    fn slot_count(&self) -> Result<usize> {
+        Ok(ShardHandler::slot_count(self))
+    }
+
+    fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        crate::guard::read(&self.db).answer(scalars)
+    }
+
+    fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        Ok(ShardHandler::slot_digest(self))
+    }
+
+    fn index_parameters(&self) -> Result<IndexParameters> {
+        let db = crate::guard::read(&self.db);
+        Ok(IndexParameters {
+            bucket_count: db.bucket_count(),
+            bucket_capacity: db.bucket_capacity(),
+            keyword_count: db.keyword_count(),
+        })
+    }
+
+    fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+        Ok(crate::guard::read(&self.db).directory_digest())
+    }
+
+    fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+        crate::guard::read(&self.db).answer_buckets(scalars)
+    }
+
+    fn content_lookup(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Vec<u8>> {
+        Ok(match crate::guard::read(&self.db).slot_of_content(content) {
+            Some(slot) => slot.to_bytes().to_vec(),
+            None => Vec::new(),
+        })
+    }
+
+    fn supports_content_lookup(&self) -> bool {
+        true
+    }
+
+    fn operator_identity(&self) -> Option<String> {
+        // The handler is the shard inside this process: its address is the
+        // identity of the operator, the way an in-process shard names it.
+        Some(format!("in-process:{:p}", self as *const ShardHandler))
     }
 }
 
@@ -1378,7 +1726,115 @@ impl OverlayShard {
     }
 }
 
+/// Build the payload of [`OP_ANNOUNCE_SLOT`].
+///
+/// The slot, then the number of the keywords, then a length and the bytes
+/// of every keyword.  The caller hands the keywords of the announcement
+/// over; the encoder refuses a payload that a shard would refuse, so that a
+/// publisher learns about it here and not from a shard.
+pub fn announce_slot_payload(slot: &IndexSlot, keywords: &[String]) -> Result<Vec<u8>> {
+    if keywords.len() > MAX_ANNOUNCED_KEYWORDS {
+        return Err(Error::InvalidArgument(format!(
+            "an announcement carries {} keywords, at most {MAX_ANNOUNCED_KEYWORDS} are allowed",
+            keywords.len()
+        )));
+    }
+    let slot_bytes = slot.to_bytes();
+    let mut body = Vec::with_capacity(ANNOUNCE_SLOT_HEADER_LEN + keywords.len() * 8);
+    body.extend_from_slice(&slot_bytes);
+    body.extend_from_slice(&(keywords.len() as u16).to_le_bytes());
+    for keyword in keywords {
+        if keyword.len() > u16::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "a keyword of an announcement is too long".into(),
+            ));
+        }
+        body.extend_from_slice(&(keyword.len() as u16).to_le_bytes());
+        body.extend_from_slice(keyword.as_bytes());
+    }
+    Ok(body)
+}
+
+/// Read the payload of [`OP_ANNOUNCE_SLOT`] back into a slot and its
+/// keywords.
+///
+/// A handler uses it to take an announcement; a client uses the encoder
+/// next to it.  The two are the two ends of one format, and the decoder
+/// refuses a payload that the encoder would not have written.
+pub fn decode_announce_slot(body: &[u8]) -> Result<(IndexSlot, Vec<String>)> {
+    if body.len() < ANNOUNCE_SLOT_HEADER_LEN {
+        return Err(Error::Protocol(format!(
+            "an announcement carries {} bytes, it has to carry at least {}",
+            body.len(),
+            ANNOUNCE_SLOT_HEADER_LEN
+        )));
+    }
+    let mut raw = [0u8; SLOT_LEN];
+    raw.copy_from_slice(&body[..SLOT_LEN]);
+    let slot = IndexSlot::from_bytes(&raw);
+    let count = u16::from_le_bytes([body[SLOT_LEN], body[SLOT_LEN + 1]]) as usize;
+    if count > MAX_ANNOUNCED_KEYWORDS {
+        return Err(Error::Protocol(format!(
+            "an announcement carries {count} keywords, the limit is {MAX_ANNOUNCED_KEYWORDS}"
+        )));
+    }
+    let mut keywords = Vec::with_capacity(count);
+    let mut at = ANNOUNCE_SLOT_HEADER_LEN;
+    for _ in 0..count {
+        if body.len() < at + 2 {
+            return Err(Error::Protocol(
+                "an announcement ends inside the length of a keyword".into(),
+            ));
+        }
+        let len = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
+        at += 2;
+        if body.len() < at + len {
+            return Err(Error::Protocol(
+                "an announcement ends inside a keyword".into(),
+            ));
+        }
+        let text = std::str::from_utf8(&body[at..at + len])
+            .map_err(|_| Error::Protocol("a keyword of an announcement is not text".into()))?;
+        keywords.push(text.to_string());
+        at += len;
+    }
+    if at != body.len() {
+        return Err(Error::Protocol(format!(
+            "an announcement carries {} bytes more than its keywords",
+            body.len() - at
+        )));
+    }
+    Ok((slot, keywords))
+}
+
+impl OverlayShard {
+    /// Announce a slot to the shard; `body` is built by
+    /// [`announce_slot_payload`].
+    ///
+    /// The answer is the position of the slot, or `None` when the shard
+    /// already held the content.  The query travels the way a blind query
+    /// travels: over the private route of the operator, so the operator
+    /// does not learn the address of the publisher from the immediate
+    /// source.  The reply path still discloses the sender (limitation 21).
+    pub fn announce(&self, body: &[u8]) -> Result<Option<u32>> {
+        let raw = self.query(OP_ANNOUNCE_SLOT, body)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() != 4 {
+            return Err(Error::Protocol(
+                "the shard returned a malformed announcement position".into(),
+            ));
+        }
+        Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
+    }
+}
+
 impl PirBackend for OverlayShard {
+    fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        self.announce(body)
+    }
+
     fn operator_identity(&self) -> Option<String> {
         // The node of the operator is the one the route ends at: two
         // shards with the same target are the same operator.  The node id
@@ -1792,6 +2248,81 @@ impl DiscoveryClient {
     /// not a protocol error.
     ///
     /// `Ok(None)` means that the index does not know the content.
+    /// The keywords that a publisher announces together with a slot.
+    ///
+    /// The title and the words of the title are what a blind search looks
+    /// for; the file name is the word a user who knows the file types.  The
+    /// list is the one that a shard indexes, so a publisher and the shard
+    /// agree on what the content is found by.
+    pub fn announce_keywords(title: &str, file_name: Option<&str>) -> Vec<String> {
+        let mut keywords: Vec<String> = Vec::new();
+        let mut push = |word: &str| {
+            let normalised = normalise_keyword(word);
+            if !normalised.is_empty() && !keywords.contains(&normalised) {
+                keywords.push(normalised);
+            }
+        };
+        push(title);
+        for token in title.split_whitespace() {
+            push(token);
+        }
+        if let Some(name) = file_name {
+            push(name);
+        }
+        keywords
+    }
+
+    /// Announce the slot of a content to every shard of the index.
+    ///
+    /// This is the write side of [`DiscoveryClient::resolve_content`]: the
+    /// publisher hands the slot and the keywords of its content to the
+    /// shards, and a client that holds the magnet link finds the content
+    /// afterwards, by its content id and by a blind search.
+    ///
+    /// Every shard is asked.  The index is replicated: a slot that only one
+    /// shard of a pair holds would be invisible to a client that picks the
+    /// other one, and the two halves of a blind query would come from two
+    /// different indexes.  A shard that refuses ends the announcement
+    /// instead of being skipped silently: a half-announced content is a
+    /// content that some clients find and others do not.
+    ///
+    /// Shards that already held the content are left alone, so a repeated
+    /// announcement does not move a slot.
+    pub fn announce_slot(&self, slot: &IndexSlot, keywords: &[String]) -> Result<()> {
+        if keywords.len() > MAX_ANNOUNCED_KEYWORDS {
+            return Err(Error::InvalidArgument(format!(
+                "an announcement carries {} keywords, at most {MAX_ANNOUNCED_KEYWORDS} are allowed",
+                keywords.len()
+            )));
+        }
+        for shard in &self.shards {
+            if !shard.supports_content_lookup() {
+                return Err(Error::Unsupported(
+                    "a shard of the index cannot take an announcement: the index of this \
+                     deployment can only be searched by keyword"
+                        .into(),
+                ));
+            }
+        }
+        // The shards of an index are the same index: the announcements are
+        // sent in the same order to every one of them, so that the position
+        // of the slot and the layout of the directory stay the same.
+        let body = announce_slot_payload(slot, keywords)?;
+        for (number, shard) in self.shards.iter().enumerate() {
+            let raw = shard.announce_slot(&body)?;
+            if let Some(position) = raw {
+                let expected = self.slot_count as u32;
+                if position != expected {
+                    return Err(Error::Protocol(format!(
+                        "the index shard {number} put the announcement at {position} and the \
+                         index has {expected} slots: the shards hold different indexes"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve_content(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<Option<IndexSlot>> {
         // One shard is enough: the answer is not blinded, so there is no
         // pair of halves to combine.  The shard is picked at random so
@@ -2118,7 +2649,8 @@ mod tests {
         let answer = db.answer_buckets(&scalars).unwrap();
         assert_ne!(
             answer,
-            bucket_block(&db.buckets[bucket], db.bucket_capacity())
+            db.bucket_block_at(bucket)
+                .expect("the bucket is inside the index")
         );
     }
 
@@ -2515,15 +3047,15 @@ mod tests {
         assert_eq!(db.content_count(), db.slot_count());
         // A content that is announced twice is answered with the first
         // announcement: a lookup must not flip between two providers.
-        let mut slots = db.slots.clone();
+        let mut slots = db.slots().to_vec();
         let mut second = slots[0].clone();
         second.descriptor_id = [0xAAu8; 16];
         slots.push(second);
         let twice = ShardDb::build(slots, &HashMap::new());
         let first = twice
-            .slot_of_content(&db.slots[0].magnet)
+            .slot_of_content(&db.slots()[0].magnet)
             .expect("the content is in the index");
-        assert_eq!(first.descriptor_id, db.slots[0].descriptor_id);
+        assert_eq!(first.descriptor_id, db.slots()[0].descriptor_id);
     }
 
     #[test]
@@ -2620,7 +3152,7 @@ mod tests {
                 &self,
                 _content: &[u8; crate::torrent::CONTENT_ID_LEN],
             ) -> Result<Vec<u8>> {
-                Ok(self.db.slots[0].to_bytes().to_vec())
+                Ok(self.db.slots()[0].to_bytes().to_vec())
             }
             fn supports_content_lookup(&self) -> bool {
                 true
@@ -2655,7 +3187,7 @@ mod tests {
         let db = demo_db();
         let mut keywords = HashMap::new();
         keywords.insert("file0".to_string(), 0u32);
-        let other = Arc::new(ShardDb::build(db.slots.clone(), &keywords));
+        let other = Arc::new(ShardDb::build(db.slots().to_vec(), &keywords));
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![
@@ -2739,7 +3271,7 @@ mod tests {
         }
         // The same keywords and the same number of slots, but one slot
         // holds another content.
-        let mut slots = db.slots.clone();
+        let mut slots = db.slots().to_vec();
         let mut other = slots[7].to_bytes();
         other[0] ^= 0xff;
         slots[7] = IndexSlot::from_bytes(&other);
@@ -2804,7 +3336,7 @@ mod tests {
         keyword_map.insert("fine".to_string(), 2);
         let db = Arc::new(ShardDb::build(slots.clone(), &keyword_map));
         // The broken keyword is dropped when the database is built.
-        assert_eq!(db.keywords.len(), 1);
+        assert_eq!(db.keywords().len(), 1);
         // The intact keyword still resolves. The two shards are two
         // operators that hold the same copy of the index.
         let shard_a = Arc::new(InProcessShard::new(db));
@@ -2824,22 +3356,18 @@ mod tests {
 
         // A database that is built by hand and points outside of the slot
         // vector is refused as well, it does not panic either.
-        let broken = ShardDb {
+        // The entries are what a shard holds, the view is derived from
+        // them: a keyword that points outside of the slot vector is the
+        // only way a database is broken by hand, and the derivation is the
+        // same for both copies.
+        let broken = ShardDb::from_entries(ShardEntries {
             slots: slots.clone(),
             keywords: vec![(keyword_hash("broken"), 99)],
-            buckets: vec![vec![(keyword_hash("broken"), 99)]],
-            bucket_count: 1,
-            bucket_capacity: BUCKET_CAPACITY,
-            content_index: HashMap::new(),
-        };
-        let broken_again = ShardDb {
+        });
+        let broken_again = ShardDb::from_entries(ShardEntries {
             slots,
             keywords: vec![(keyword_hash("broken"), 99)],
-            buckets: vec![vec![(keyword_hash("broken"), 99)]],
-            bucket_count: 1,
-            bucket_capacity: BUCKET_CAPACITY,
-            content_index: HashMap::new(),
-        };
+        });
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![
