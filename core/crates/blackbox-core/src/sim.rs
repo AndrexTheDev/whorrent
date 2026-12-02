@@ -469,11 +469,13 @@ pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
         passed,
         summary: if passed {
             format!(
-                "the descriptor was resolved over {successes} of {attempts} disjoint paths, at least one of them contained only honest nodes"
+                "without cover the three transfers need {without:?} frames; with a session of {session}, twice the cost of one chunk, the first two need {:?} - the same count - and the third one {}, which is the next session",
+                &covered[..2],
+                covered[2]
             )
         } else {
             format!(
-                "the descriptor could not be resolved over an honest path ({successes}/{attempts})"
+                "without cover: {without:?}; with a session of {session}: {covered:?}; the count follows the transfer: {follows}, one session for the two small transfers: {one_session}, every count on the grid: {on_the_grid}, the third transfer is wider: {wider}"
             )
         },
         metrics: serde_json::json!({
@@ -1327,28 +1329,59 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
 /// message.  Item 2.4 answers that with cover frames that fill a session up
 /// to a level of the operator.
 ///
-/// The scenario makes three transfers of a very different size and counts
-/// the frames that the client emitted.  Without cover traffic the count
-/// follows the transfer.  With a session of eight frames, the two transfers
-/// that fit into one session produce **the same count**, and the third one
-/// lands on the grid of the second session.
+/// The scenario makes three transfers of a different size and counts the
+/// frames that the client emitted.  Without cover traffic the count follows
+/// the transfer.  With cover the count lands on the grid of the session: the
+/// two transfers that fit into one session produce **the same count**, and
+/// the third one lands on the next session.
+///
+/// The level of the session is not a number of the scenario, it is twice the
+/// measured cost of one chunk.  A constant would encode what one chunk costs
+/// in the code of the scenario and would rot the moment a request grows a
+/// field; the measurement keeps the scenario about the mechanism.
 ///
 /// The scenario names what the mechanism buys and what it does not: the grid
 /// is a multiple, not a constant, so a transfer that outgrows a session is
 /// still wider than one that fits into it, and the count of the answers of
 /// the provider is not levelled by the client's session.
 pub fn scenario_packet_count() -> Result<ScenarioResult> {
-    let session = 8usize;
-    // One chunk, three chunks and every chunk of the content: the first two
-    // fit into one session of the client, the third one needs two.
-    let without: Vec<usize> = [1u64, 3, 4]
+    let bare = TestOverlay::build(
+        [73u8; 32],
+        8,
+        NodeConfig {
+            cover_frames: 0,
+            ..qa_config(true)
+        },
+    )?;
+    // One chunk and two chunks fit into one session of the calibrated level;
+    // the whole content is wider than one session whatever a chunk costs.
+    let without: Vec<usize> = [1u64, 2, 4]
         .into_iter()
-        .map(|chunks| frames_of_a_transfer(chunks, 0))
+        .map(|chunks| frames_of_a_transfer(&bare, chunks))
         .collect::<Result<Vec<_>>>()?;
-    let covered: Vec<usize> = [1u64, 3, 4]
+    bare.shutdown();
+    // The cost of one chunk is the measurement that the scenario already
+    // has: a session that holds two of them is a level, not a constant.
+    let unit = without[0];
+    if unit == 0 {
+        return Err(Error::InvalidArgument(
+            "the transfer of one chunk emitted no frame".into(),
+        ));
+    }
+    let session = unit * 2;
+    let covered_overlay = TestOverlay::build(
+        [73u8; 32],
+        8,
+        NodeConfig {
+            cover_frames: session,
+            ..qa_config(true)
+        },
+    )?;
+    let covered: Vec<usize> = [1u64, 2, 4]
         .into_iter()
-        .map(|chunks| frames_of_a_transfer(chunks, session))
+        .map(|chunks| frames_of_a_transfer(&covered_overlay, chunks))
         .collect::<Result<Vec<_>>>()?;
+    covered_overlay.shutdown();
 
     // Without cover every transfer has its own count, and the bigger the
     // transfer the more frames it needs.
@@ -1365,21 +1398,30 @@ pub fn scenario_packet_count() -> Result<ScenarioResult> {
         passed,
         summary: if passed {
             format!(
-                "without cover the three transfers need {:?} frames; with a session of {session} the first two need {:?} - the same count - and the third one {:?}, which is the next session",
-                without, &covered[..2], covered[2]
+                "without cover the three transfers need {without:?} frames; \
+                 with a session of {session} - twice the cost of one chunk - the \
+                 first two need {:?}, the same count, and the third one {}, which \
+                 is the next session",
+                &covered[..2],
+                covered[2]
             )
         } else {
             format!(
-                "without cover: {without:?}; with a session of {session}: {covered:?}; the count follows the transfer: {follows}, one session for the two small transfers: {one_session}, every count on the grid: {on_the_grid}, the third transfer is wider: {wider}"
+                "without cover: {without:?}; with a session of {session}: {covered:?}; \
+                 the count follows the transfer: {follows}, one session for the two \
+                 small transfers: {one_session}, every count on the grid: \
+                 {on_the_grid}, the third transfer is wider: {wider}"
             )
         },
         metrics: serde_json::json!({
             "session": session,
+            "chunk_cost": unit,
             "frames_without_cover": without,
             "frames_with_cover": covered,
             "count_follows_the_transfer_without_cover": follows,
             "two_transfers_share_one_count": one_session,
             "every_count_is_a_multiple_of_the_session": on_the_grid,
+            "the_third_transfer_is_wider": wider,
         }),
     })
 }
@@ -1392,22 +1434,20 @@ pub fn scenario_packet_count() -> Result<ScenarioResult> {
 /// session at the end.  The count is the one of the client: the answers of
 /// the provider are its own frames and would be counted by an observer of
 /// the wire as well, which is exactly the limit that the scenario names.
-fn frames_of_a_transfer(chunks: u64, cover: usize) -> Result<usize> {
-    let config = NodeConfig {
-        cover_frames: cover,
-        ..qa_config(true)
-    };
-    let overlay = TestOverlay::build([73u8; 32], 8, config)?;
+///
+/// The session of the overlay starts at the beginning of the call, so that
+/// the setup above and the transfer before it are not part of the count.
+fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
     let private = overlay.fetch_provider_route(&overlay.client)?;
     let compiled = overlay.client.build_compiled_route(&private);
     let hops = compiled.hops();
     let available = overlay.descriptor.chunk_count();
     if chunks > available {
-        overlay.shutdown();
         return Err(Error::InvalidArgument(format!(
             "the content has {available} chunks, the scenario asked for {chunks}"
         )));
     }
+    overlay.client.begin_session();
     let before = overlay.client.stats().emitted_frames;
     for index in 0..chunks {
         let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, index);
@@ -1423,7 +1463,7 @@ fn frames_of_a_transfer(chunks: u64, cover: usize) -> Result<usize> {
         match response {
             Message::Response {
                 payload: ResponsePayload::Chunk { .. } | ResponsePayload::Chunks { .. },
-                ..
+                ..,
             } => {}
             Message::Error { message, .. } => return Err(Error::Protocol(message)),
             _ => return Err(Error::Protocol("unexpected answer of the provider".into())),
@@ -1432,7 +1472,6 @@ fn frames_of_a_transfer(chunks: u64, cover: usize) -> Result<usize> {
     // The end of the session: the rest of it is cover traffic.
     overlay.client.close_session(&hops)?;
     let frames = overlay.client.stats().emitted_frames - before;
-    overlay.shutdown();
     Ok(frames as usize)
 }
 

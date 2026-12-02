@@ -855,7 +855,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 | `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
 | `reply_path_to_a_stranger` | a reply path names a host that is not a node of the network | the request is refused and counted, the provider sends no packet to the host of the attacker and keeps serving the overlay |
-| `packet_count` | three transfers of a very different size, with and without cover traffic | without cover the count of the frames follows the transfer; with a session of eight frames the two transfers that fit into one session produce the same count, and every count is a multiple of the session |
+| `packet_count` | three transfers of a very different size, with and without cover traffic | without cover the count of the frames follows the transfer; with cover the two transfers that fit into one session produce the same count, and every count is a multiple of the session, which the scenario measures as twice the cost of one chunk |
 
 ### The throughput regressions
 

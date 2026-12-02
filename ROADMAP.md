@@ -657,13 +657,16 @@ of the frames follows the transfer as before.  The engine does not ask for
 it yet.
 
 **The scenario of the self test.**  `sim::scenario_packet_count` makes three
-transfers of one, three and four chunks and counts the frames of the client,
-with and without a session of eight frames.  Without cover the three counts
-differ and follow the transfer; with cover the two transfers that fit into one
-session produce the *same* count and every count is a multiple of the session;
-the third transfer lands on the grid of the second session.  The scenario
-names its own limit in the summary: the answers of the provider are frames of
-their own and are not levelled by the session of the client.
+transfers of one, two and four chunks and counts the frames of the client, with
+and without cover.  The level of the session is not a constant of the scenario:
+it is twice the cost of one chunk, as the scenario measures it, so that a
+request that grows a field does not silently break the scenario.  Without cover
+the three counts differ and follow the transfer; with cover the two transfers
+that fit into one session produce the *same* count and every count is a
+multiple of the session; the whole content lands on the next session, whatever
+a chunk costs.  The scenario names its own limit in the summary: the answers of
+the provider are frames of their own and are not levelled by the session of the
+client.
 
 **What it still needs.**  The mechanism is not switched on by the engine, so
 the demonstration still shows a count that follows the transfer, and the cover
