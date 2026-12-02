@@ -191,7 +191,11 @@ assembly buffer is wiped.  The reassembly buffers of the transport are
 wiped as well: a fragmented message holds its plaintext while it is
 reassembled, and eviction, replacement by a reused message id, refusal of
 an over-scattered message and the drop of the receiver all wipe the pieces
-before they are released.  A completed message is handed over, not wiped. Serialized descriptor and journal entry buffers,
+before they are released.  A completed message is handed over, not wiped.
+On the inbound path of a node, the payload of the unwrapped onion layer,
+the payload of the decoded frame and the reassembled message hold the
+request or the answer of a peer in cleartext; all three are wiped as soon
+as their decoding is done, whatever the decoding decided. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its

@@ -870,6 +870,7 @@ The transport and the store have their own regressions, they are part of
 | `transport::tests::a_reused_message_id_wipes_the_previous_fragments` | a message id reused with another length wipes the fragments of the first message before the new message starts |
 | `transport::tests::an_evicted_message_wipes_its_fragments` | a peer that vanishes half way through a transfer leaves no plaintext behind: eviction wipes the pieces, and so does the drop of the receiver |
 | `transport::tests::a_message_spread_over_too_many_fragments_wipes_what_arrived` | the refusal of an over-scattered message wipes the pieces that arrived before the buffer is released |
+| `node::tests::an_inbound_request_leaves_no_cleartext_behind` | the payload of the unwrapped onion layer, the payload of the decoded frame and the reassembled message hold the request of the peer in cleartext: all three are wiped as soon as their decoding is done, and the node still answers |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |
