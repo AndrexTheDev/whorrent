@@ -1167,15 +1167,13 @@ impl Node {
                 ));
             }
         }
-        // The blob is sealed to the secret of the magnet.  The publisher
-        // half of the envelope lets the directory see that the announcement
+        // The blob is sealed to the secret of the magnet: it is the same
+        // blob that a client opens with `torrent::open_descriptor`, so the
+        // two ends agree on the key and on the associated data.  The
+        // envelope around it lets the directory see that the announcement
         // comes from the holder of a private key; the descriptor itself is
         // only readable with the secret.
-        let mut key = crate::torrent::descriptor_key_from_secret(secret);
-        let aead = Aead::new(key);
-        wipe_key_material(&mut key);
-        let plaintext = Zeroizing::new(serde_json::to_vec(descriptor)?);
-        let sealed = aead.seal(&plaintext, b"descriptor-announce")?;
+        let sealed = crate::torrent::seal_descriptor(secret, descriptor)?;
         // The envelope of an announcement is built the way the envelope of
         // a route is: the publisher key travels first, so that the
         // directory can derive the shared secret, and the rest is sealed
