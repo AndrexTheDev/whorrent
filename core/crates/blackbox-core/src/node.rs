@@ -296,6 +296,30 @@ fn wipe_chunk(data: &mut [u8]) {
     });
 }
 
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_INBOUND: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe an inbound plaintext buffer.
+///
+/// The payload of an unwrapped onion layer, the payload of a decoded frame
+/// and a reassembled message hold the request or the answer of a peer in
+/// cleartext.  They are wiped as soon as their decoding is done, whatever
+/// the decoding decided.  This covers owned transient buffers only; it
+/// cannot cover copies that the allocator, the serialization or the
+/// transport made.
+fn wipe_inbound_buffer(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_INBOUND.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
+
 // Wipe owned response chunks after serving, or if delivery to a waiting
 // requester fails. This does not wipe the source data or transport copies.
 struct WipeResponse(Message);
@@ -1279,6 +1303,22 @@ impl Node {
                     return Ok(());
                 }
             };
+        let _ = from;
+        self.handle_layer(next_node_id, inner, is_final)
+    }
+
+    /// Handle the payload of an onion layer that was meant for this node.
+    ///
+    /// The payload is the cleartext of the layer: for the destination it is
+    /// the frame of a request or an answer, for a relay the sealed layer of
+    /// the next hop.  It is wiped whatever happens with it.
+    fn handle_layer(&self, next_node_id: NodeId, mut inner: Vec<u8>, is_final: bool) -> Result<()> {
+        let result = self.handle_layer_inner(&next_node_id, &inner, is_final);
+        wipe_inbound_buffer(&mut inner);
+        result
+    }
+
+    fn handle_layer_inner(&self, next_node_id: &NodeId, inner: &[u8], is_final: bool) -> Result<()> {
         if !is_final {
             // Relaying other nodes' traffic exposes this node: the previous
             // and the next hop observe that it participates, and an observer
@@ -1307,7 +1347,7 @@ impl Node {
                 let routing = crate::guard::lock(&self.routing);
                 routing
                     .iter()
-                    .find(|info| info.node_id == next_node_id)
+                    .find(|info| info.node_id == *next_node_id)
                     .map(|info| info.addr.clone())
             };
             let table_addr = match known {
@@ -1330,17 +1370,20 @@ impl Node {
                 // measurement of the traffic of a transfer has to count it.
                 stats.bytes_sent += inner.len() as u64;
             }
-            self.net.send(&table_addr, &inner);
+            self.net.send(&table_addr, inner);
             return Ok(());
         }
-        // We are the destination: the payload is a frame.
-        let (frame, _consumed) = crate::transport::decode_frame(&inner)?;
+        // We are the destination: the payload is a frame.  The frame holds
+        // the same cleartext as the layer payload: it is wiped as soon as
+        // its message is decoded.
+        let (mut frame, _consumed) = crate::transport::decode_frame(inner)?;
         {
             let mut stats = crate::guard::lock(&self.stats);
             stats.packets_delivered += 1;
         }
-        let _ = from;
-        self.handle_frame(&frame)
+        let result = self.handle_frame(&frame);
+        wipe_inbound_buffer(&mut frame.payload);
+        result
     }
 
     fn handle_frame(&self, frame: &Frame) -> Result<()> {
@@ -1349,11 +1392,20 @@ impl Node {
             let mut mux = crate::guard::lock(&self.mux);
             mux.accept(frame)?
         };
-        let payload = match payload {
+        let mut payload = match payload {
             Some(payload) => payload,
             // The message is not complete yet, more fragments will follow.
             None => return Ok(()),
         };
+        // The message is the cleartext of the request or of the answer: it
+        // is wiped as soon as it is decoded, whatever the decoding decides.
+        let result = self.handle_message(&payload);
+        wipe_inbound_buffer(&mut payload);
+        result
+    }
+
+    /// Handle the reassembled message of a frame.
+    fn handle_message(&self, payload: &[u8]) -> Result<()> {
         if payload.len() > RESPONSE_HEADER_LEN && payload[0] == RESPONSE_TAG {
             // Responses are prefixed with the cleartext request id so that the
             // node can find the session key without decrypting first.
@@ -1384,7 +1436,7 @@ impl Node {
         // document of the first protocol version.  Both are accepted, so
         // that a client of the second generation and a peer of the first
         // one can talk to each other.
-        let message = wire::decode_request(&payload)?;
+        let message = wire::decode_request(payload)?;
         match message {
             Message::Request {
                 session_pub,
@@ -3124,6 +3176,49 @@ mod tests {
             stats.packets_dropped, dropped_before,
             "a policy refusal is not a malformed packet"
         );
+    }
+
+    #[test]
+    fn an_inbound_request_leaves_no_cleartext_behind() {
+        // The cleartext of an inbound request travels through three owned
+        // buffers: the payload of the unwrapped onion layer, the payload of
+        // the decoded frame and the reassembled message.  All three are
+        // wiped as soon as the decoding is done with them.  The observer
+        // sees the allocations after the wipe and before the free.
+        let network = SimNetwork::new([69u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        node.add_node(peer.identity.info.clone());
+        let frame = request_frame(&peer, reply_path_starting_at(&peer.identity.info, 2));
+        let encoded = crate::transport::encode_frame(&frame, None).expect("the frame is encoded");
+        let hop = RouteHop::from(&node.identity.info);
+        let layer = crate::transport::wrap_layer(
+            &hop,
+            &node.identity.info.addr,
+            node.identity.node_id,
+            &encoded,
+        )
+        .expect("the layer is built");
+
+        WIPED_INBOUND.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        node.net.send(&node.identity.info.addr, &layer);
+        for _ in 0..16 {
+            node.poll_once();
+        }
+        let wiped = WIPED_INBOUND.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(
+            wiped.len(),
+            3,
+            "the layer payload, the frame payload and the message are wiped"
+        );
+        assert!(
+            wiped.iter().flatten().all(|byte| *byte == 0),
+            "the wipe really zeroes the buffers"
+        );
+        // The wiping must not break the protocol: the node answered.
+        let stats = node.stats();
+        assert_eq!(stats.packets_delivered, 1);
+        assert!(stats.packets_sent > 0, "the node answered the request");
     }
 
     #[test]
