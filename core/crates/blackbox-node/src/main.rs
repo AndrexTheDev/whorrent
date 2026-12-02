@@ -3,7 +3,7 @@
 //! ```text
 //! blackbox-node demo                 run the full loopback demonstration
 //! blackbox-node bench                measure the throughput of a transfer
-//! blackbox-node selftest             run the ten adversarial QA scenarios
+//! blackbox-node selftest             run the adversarial QA scenarios
 //! blackbox-node search ...           query two TCP shards after explicit IP exposure consent
 //! blackbox-node index --port 9000    run an index shard
 //! blackbox-node wipe [directory]     remove the blinded store of a directory

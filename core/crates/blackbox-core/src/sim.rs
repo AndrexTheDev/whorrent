@@ -1320,7 +1320,123 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
 /// them and the number of them is read from the same list, so that a
 /// scenario that is added cannot drift away from the count that is
 /// published.
-const SCENARIOS: [fn() -> Result<ScenarioResult>; 10] = [
+/// Scenario 11: the count of the packets of a transfer.
+///
+/// The frames are padded and the packets of a tunnel have a fixed size, but
+/// the *number* of them still described a transfer: every chunk was one
+/// message.  Item 2.4 answers that with cover frames that fill a session up
+/// to a level of the operator.
+///
+/// The scenario makes three transfers of a very different size and counts
+/// the frames that the client emitted.  Without cover traffic the count
+/// follows the transfer.  With a session of eight frames, the two transfers
+/// that fit into one session produce **the same count**, and the third one
+/// lands on the grid of the second session.
+///
+/// The scenario names what the mechanism buys and what it does not: the grid
+/// is a multiple, not a constant, so a transfer that outgrows a session is
+/// still wider than one that fits into it, and the count of the answers of
+/// the provider is not levelled by the client's session.
+pub fn scenario_packet_count() -> Result<ScenarioResult> {
+    let session = 8usize;
+    // One chunk, three chunks and every chunk of the content: the first two
+    // fit into one session of the client, the third one needs two.
+    let without: Vec<usize> = [1u64, 3, 4]
+        .into_iter()
+        .map(|chunks| frames_of_a_transfer(chunks, 0))
+        .collect::<Result<Vec<_>>>()?;
+    let covered: Vec<usize> = [1u64, 3, 4]
+        .into_iter()
+        .map(|chunks| frames_of_a_transfer(chunks, session))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Without cover every transfer has its own count, and the bigger the
+    // transfer the more frames it needs.
+    let follows = without[0] < without[1] && without[1] < without[2];
+    // With cover the two transfers of the first session share their count,
+    // and the count of every one of them is a multiple of the session.
+    let one_session = covered[0] == covered[1];
+    let on_the_grid = covered.iter().all(|frames| frames % session == 0);
+    let wider = covered[2] > covered[1];
+    let passed = follows && one_session && on_the_grid && wider;
+    Ok(ScenarioResult {
+        id: "packet_count".into(),
+        title: "The count of the packets of a transfer".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "without cover the three transfers need {:?} frames; with a session of {session} the first two need {:?} - the same count - and the third one {:?}, which is the next session",
+                without, &covered[..2], covered[2]
+            )
+        } else {
+            format!(
+                "without cover: {without:?}; with a session of {session}: {covered:?}; the count follows the transfer: {follows}, one session for the two small transfers: {one_session}, every count on the grid: {on_the_grid}, the third transfer is wider: {wider}"
+            )
+        },
+        metrics: serde_json::json!({
+            "session": session,
+            "frames_without_cover": without,
+            "frames_with_cover": covered,
+            "count_follows_the_transfer_without_cover": follows,
+            "two_transfers_share_one_count": one_session,
+            "every_count_is_a_multiple_of_the_session": on_the_grid,
+        }),
+    })
+}
+
+/// The number of the frames that the client of an overlay emitted for one
+/// transfer of `chunks` chunks.
+///
+/// The transfer asks for one chunk after the other - the worst case for the
+/// count, because every chunk is a message of its own - and closes the
+/// session at the end.  The count is the one of the client: the answers of
+/// the provider are its own frames and would be counted by an observer of
+/// the wire as well, which is exactly the limit that the scenario names.
+fn frames_of_a_transfer(chunks: u64, cover: usize) -> Result<usize> {
+    let config = NodeConfig {
+        cover_frames: cover,
+        ..qa_config(true)
+    };
+    let overlay = TestOverlay::build([73u8; 32], 8, config)?;
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+    let available = overlay.descriptor.chunk_count();
+    if chunks > available {
+        overlay.shutdown();
+        return Err(Error::InvalidArgument(format!(
+            "the content has {available} chunks, the scenario asked for {chunks}"
+        )));
+    }
+    let before = overlay.client.stats().emitted_frames;
+    for index in 0..chunks {
+        let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, index);
+        let response = overlay.client.request(
+            &hops,
+            RequestPayload::Chunk {
+                index,
+                proof,
+                extra: Vec::new(),
+            },
+            Duration::from_secs(4),
+        )?;
+        match response {
+            Message::Response {
+                payload: ResponsePayload::Chunk { .. } | ResponsePayload::Chunks { .. },
+                ..
+            } => {}
+            Message::Error { message, .. } => return Err(Error::Protocol(message)),
+            _ => return Err(Error::Protocol("unexpected answer of the provider".into())),
+        }
+    }
+    // The end of the session: the rest of it is cover traffic.
+    overlay.client.close_session(&hops)?;
+    let frames = overlay.client.stats().emitted_frames - before;
+    overlay.shutdown();
+    Ok(frames as usize)
+}
+
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 11] = [
     scenario_sybil_eclipse,
     scenario_disk_forensics,
     scenario_liveness_leak,
@@ -1331,6 +1447,7 @@ const SCENARIOS: [fn() -> Result<ScenarioResult>; 10] = [
     scenario_reply_path_flood,
     scenario_relay_to_a_stranger,
     scenario_reply_path_to_a_stranger,
+    scenario_packet_count,
 ];
 
 /// Run every adversarial scenario.

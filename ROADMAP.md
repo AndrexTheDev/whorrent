@@ -656,13 +656,21 @@ traffic unless its operator asks for it, and without the setting the count
 of the frames follows the transfer as before.  The engine does not ask for
 it yet.
 
+**The scenario of the self test.**  `sim::scenario_packet_count` makes three
+transfers of one, three and four chunks and counts the frames of the client,
+with and without a session of eight frames.  Without cover the three counts
+differ and follow the transfer; with cover the two transfers that fit into one
+session produce the *same* count and every count is a multiple of the session;
+the third transfer lands on the grid of the second session.  The scenario
+names its own limit in the summary: the answers of the provider are frames of
+their own and are not levelled by the session of the client.
+
 **What it still needs.**  The mechanism is not switched on by the engine, so
-the demonstration still shows a count that follows the transfer.  The
-scenario of the self test that compares two transfers of a different size is
-not written; the unit test above is the proof that exists.  Cover traffic
-also does not hide the number of the sessions of a client, the timing of the
-frames inside a session, or the fact that a client is downloading at all: it
-levels the count per session, it does not make a transfer invisible.
+the demonstration still shows a count that follows the transfer, and the cover
+frames of a session are counted by the operator of the tunnel only.  Cover
+traffic does not hide the number of the sessions of a client, the timing of
+the frames inside a session, or the fact that a client is downloading at all:
+it levels the count per session, it does not make a transfer invisible.
 
 ---
 

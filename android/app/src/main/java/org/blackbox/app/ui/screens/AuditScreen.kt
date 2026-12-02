@@ -28,7 +28,7 @@ import org.blackbox.app.ui.BlackBoxViewModel
 /**
  * The adversarial audit screen.
  *
- * The ten scenarios are executed inside the deterministic simulator: they do
+ * The scenarios are executed inside the deterministic simulator: they do
  * not touch the real network and always produce the same result.
  */
 @Composable
