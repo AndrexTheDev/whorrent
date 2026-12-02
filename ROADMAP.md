@@ -279,10 +279,17 @@ number of the shard that was chosen.
 **How it is proved.**  The algebra of the new scheme is proved over
 `GF(2^8)` like the split scheme, and the configuration keeps refusing a
 single shard until the new scheme is in place.  It also refuses shards
-that provably reach the same operator (the same backend twice, the same
-direct address, the same overlay node or the same in-process database)
-before anything is contacted; two distinct operators that secretly collude
-cannot be detected this way and remain a property of the deployment.
+that provably reach the same operator before anything is contacted: the
+same backend twice, the same overlay node and the same in-process
+database.  For a direct endpoint the comparison is made on a canonical
+identity rather than on the text of an address, so the spellings of one
+endpoint are one operator as well: the IPv4 address and its
+IPv4-mapped IPv6 form, the compressed and the expanded IPv6 form, and a
+loopback name that is known to stand for the loopback of either family.
+A name that stands for nothing provable yields no identity, and then
+nothing is deduced from it.  Two distinct operators that secretly
+collude cannot be detected this way and remain a property of the
+deployment.
 
 ### 1.7 Nobody outside the project has read the protocol
 

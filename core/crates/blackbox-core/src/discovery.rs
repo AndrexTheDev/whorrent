@@ -682,20 +682,170 @@ pub trait PirBackend: Send + Sync {
     /// The answer is the fixed size block of one bucket of the keyword
     /// directory of the shard.
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
-    /// A label that identifies the operator the backend reaches, when the
-    /// backend knows it.
+    /// The identity of the operator the backend reaches, when the backend
+    /// can prove it.
     ///
     /// The split PIR protects a query only if its two halves go to two
     /// independent operators.  A backend that knows which operator it
-    /// reaches (a direct shard knows its address, an overlay shard knows
-    /// the node of the operator) names it here, so that the client can
-    /// refuse a configuration whose two halves provably reach the same
-    /// operator.  The default is `None`: the operator is unknown, and
-    /// nothing is deduced.  The label is only ever compared for equality;
-    /// it is not parsed, and it is never sent anywhere.
-    fn operator_label(&self) -> Option<String> {
+    /// reaches names it here, so that the client can refuse a
+    /// configuration whose two halves provably reach the same operator.
+    ///
+    /// The identity is only ever compared for equality; it is not parsed,
+    /// and it is never sent anywhere.  It is **canonical**: two backends
+    /// that reach the same operator have to return the same value, and
+    /// nothing else is deduced.  An implementation that cannot produce a
+    /// canonical identity must return `None` rather than a value that
+    /// merely looks distinct, because two different values are treated as
+    /// two operators.  The helpers [`operator_address`],
+    /// [`operator_host`] and [`operator_host_candidates`] exist so that
+    /// the implementations agree on the same spelling.
+    fn operator_identity(&self) -> Option<String> {
         None
     }
+
+    /// The literal endpoints that the backend is known to stand for.
+    ///
+    /// This is the fallback for a backend whose identity is unknown: a
+    /// direct shard that connects to a name does not know the canonical
+    /// identity of the name, but it may know which literal endpoints the
+    /// name is known to be.  The default is empty: nothing is known, and
+    /// nothing is deduced.
+    fn operator_candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The canonical identity of a direct endpoint.
+///
+/// A direct shard knows the address it connects to.  The spelling of an
+/// address is not canonical on its own: a name and the address it
+/// resolves to, an IPv4 address and its IPv4-mapped IPv6 form, and a port
+/// that is written with different case all describe one endpoint.  The
+/// identity is therefore taken from the parsed address and its port.
+///
+/// `None` means that the identity is not known: a port is missing, or the
+/// host is a name that only the system resolver can turn into an address.
+/// A caller that gets `None` has to use [`operator_host_candidates`].
+pub fn operator_address(address: &str) -> Option<String> {
+    let socket = address.parse::<std::net::SocketAddr>().ok();
+    let (ip, port) = match socket {
+        Some(socket) => (socket.ip(), socket.port()),
+        None => {
+            let (host, port) = split_host_port(address)?;
+            if host.is_empty() {
+                return None;
+            }
+            (host.parse::<std::net::IpAddr>().ok()?, port)
+        }
+    };
+    Some(operator_address_of(&ip, port))
+}
+
+
+/// A literal spelling that two backends are both known to stand for.
+///
+/// This is the fallback for a backend whose operator identity is not
+/// known, because its address is a name: the candidates of both sides are
+/// compared, and an overlap is an endpoint that both of them provably
+/// reach.  An overlap is only ever produced by a literal address, so a
+/// wrong verdict needs two names that stand for the same endpoint.
+fn shared_operator_candidate(
+    one: &dyn PirBackend,
+    another: &dyn PirBackend,
+) -> Option<String> {
+    let mut left = one.operator_candidates();
+    left.sort();
+    let mut right = another.operator_candidates();
+    right.sort();
+    left.into_iter().find(|candidate| right.contains(candidate))
+}
+
+/// Split `host:port` without resolving anything.
+///
+/// A bracketed IPv6 address keeps its brackets off, and a port that is
+/// missing or malformed means that the endpoint is not known.
+fn split_host_port(address: &str) -> Option<(String, u16)> {
+    let address = address.trim();
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        // [::1]:80
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let port = rest[end + 1..].strip_prefix(':')?;
+        (host.to_string(), port)
+    } else {
+        let colon = address.rfind(':')?;
+        (address[..colon].to_string(), &address[colon + 1..])
+    };
+    let port = port.parse::<u16>().ok()?;
+    Some((host, port))
+}
+
+/// The canonical identity of a parsed address and port.
+///
+/// An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) names the same
+/// endpoint as the IPv4 address itself, and IPv6 has more than one
+/// spelling of the same address: both are folded into one text.
+fn operator_address_of(ip: &std::net::IpAddr, port: u16) -> String {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(*v6),
+        },
+        other => *other,
+    };
+    // The parsed form is the canonical text of an address: the parser
+    // rejects the alternative spellings of an IPv6 address, and the
+    // display form of the value that comes back is unique.  An IPv6
+    // address is written in brackets, so that an address that ends in a
+    // word that looks like a port cannot be confused with one.
+    let socket = std::net::SocketAddr::new(ip, port);
+    format!("direct://{socket}")
+}
+
+/// The identity of a direct endpoint whose host is a name.
+///
+/// A name is not an identity: `localhost:80` and `127.0.0.1:80` reach the
+/// same operator.  The candidates are the literal spellings that the name
+/// is known to stand for, without asking a resolver - the loopback names,
+/// the wildcard and the mapped forms of an address.  Two backends share a
+/// candidate exactly when they can be proved to reach the same endpoint.
+/// A name that stands for nothing provable yields an empty list, and then
+/// nothing is deduced.
+pub fn operator_host_candidates(address: &str) -> Vec<String> {
+    let (host, port) = match split_host_port(address) {
+        Some(parts) => parts,
+        None => return Vec::new(),
+    };
+    let folded = host.trim().to_ascii_lowercase();
+    let folded = folded.trim_end_matches('.').to_string();
+    let mut spells: Vec<String> = Vec::new();
+    let loopback = [
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+    ]
+    .contains(&folded.as_str());
+    if loopback {
+        spells.push("127.0.0.1".to_string());
+        spells.push("::1".to_string());
+    }
+    if folded.is_empty() {
+        // An empty host is the wildcard of either family: it does not
+        // name one endpoint, so nothing is deduced from it.
+        return Vec::new();
+    }
+    if let Ok(ip) = folded.parse::<std::net::IpAddr>() {
+        spells.push(ip.to_string());
+    }
+    let mut identities: Vec<String> = spells
+        .into_iter()
+        .filter_map(|spell| spell.parse::<std::net::IpAddr>().ok())
+        .map(|ip| operator_address_of(&ip, port))
+        .collect();
+    identities.sort();
+    identities.dedup();
+    identities
 }
 
 /// An in-process shard, used by the loopback overlay and by the tests.
@@ -711,10 +861,10 @@ impl InProcessShard {
 }
 
 impl PirBackend for InProcessShard {
-    fn operator_label(&self) -> Option<String> {
+    fn operator_identity(&self) -> Option<String> {
         // Two handles of the same database are the same operator.  The
         // address of the allocation identifies it inside this process; the
-        // label is never sent anywhere.
+        // identity is never sent anywhere.
         Some(format!("in-process:{:p}", Arc::as_ptr(&self.db)))
     }
 
@@ -837,10 +987,21 @@ impl TcpShard {
 }
 
 impl PirBackend for TcpShard {
-    fn operator_label(&self) -> Option<String> {
-        // The address is what the shard connects to: two shards with the
-        // same address reach the same endpoint.
-        Some(format!("tcp:{}", self.address))
+    fn operator_identity(&self) -> Option<String> {
+        // The address is what the shard connects to.  Only a parsed
+        // address is a canonical identity: `127.0.0.1:80` and
+        // `[::ffff:127.0.0.1]:80` reach the same endpoint, and so does a
+        // loopback name.  A name that is not a literal yields no identity
+        // here; the collision check falls back to the candidates of the
+        // name.
+        operator_address(&self.address)
+    }
+
+    fn operator_candidates(&self) -> Vec<String> {
+        // The same spelling rules as the identity: for a literal address
+        // this is the identity itself, for a name it is the literal
+        // endpoints the name is known to stand for.
+        operator_host_candidates(&self.address)
     }
 
     fn slot_count(&self) -> Result<usize> {
@@ -1108,9 +1269,10 @@ impl OverlayShard {
 }
 
 impl PirBackend for OverlayShard {
-    fn operator_label(&self) -> Option<String> {
+    fn operator_identity(&self) -> Option<String> {
         // The node of the operator is the one the route ends at: two
-        // shards with the same target are the same operator.
+        // shards with the same target are the same operator.  The node id
+        // is a digest, so its text is canonical.
         Some(format!("overlay:{}", self.target.node_id))
     }
 
@@ -1249,15 +1411,23 @@ impl DiscoveryClient {
                          configured twice: the split PIR needs two independent operators"
                     )));
                 }
-                if let (Some(one), Some(another)) =
-                    (shard.operator_label(), other.operator_label())
-                {
-                    if one == another {
-                        return Err(Error::InvalidArgument(format!(
-                            "index shard {first} and index shard {second} reach the same \
-                             operator ({one}): the split PIR needs two independent operators"
-                        )));
-                    }
+                // The two halves must not reach the same operator.  An
+                // identity is canonical, so two equal identities are the
+                // same operator; a backend whose identity is unknown names
+                // the literal spellings it is known to stand for, and a
+                // shared candidate is a shared endpoint.  Nothing is
+                // deduced from a value that is merely different.
+                let one = shard.operator_identity();
+                let another = other.operator_identity();
+                let shared = match (&one, &another) {
+                    (Some(one), Some(another)) => (one == another).then(|| one.clone()),
+                    _ => shared_operator_candidate(shard.as_ref(), other.as_ref()),
+                };
+                if let Some(identity) = shared {
+                    return Err(Error::InvalidArgument(format!(
+                        "index shard {first} and index shard {second} reach the same \
+                         operator ({identity}): the split PIR needs two independent operators"
+                    )));
                 }
             }
         }
@@ -1924,6 +2094,119 @@ mod tests {
             error.to_string().contains("same operator"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn the_identity_of_an_endpoint_is_its_parsed_form() {
+        // A canonical identity has to fold the spellings of one endpoint:
+        // an IPv4 address and its IPv4-mapped IPv6 form, the compressed
+        // and the expanded IPv6 form, and the case of a name.
+        assert_eq!(
+            operator_address("127.0.0.1:80").as_deref(),
+            Some("direct://127.0.0.1:80")
+        );
+        assert_eq!(
+            operator_address("[::ffff:127.0.0.1]:80").as_deref(),
+            Some("direct://127.0.0.1:80"),
+            "a mapped address names the IPv4 endpoint"
+        );
+        assert_eq!(
+            operator_address("[0:0:0:0:0:0:0:1]:80").as_deref(),
+            Some("direct://[::1]:80"),
+            "the expanded IPv6 form is the same address"
+        );
+        assert_eq!(
+            operator_address("[::1]:80"),
+            operator_address("[0:0:0:0:0:0:0:1]:80")
+        );
+        // A name has no canonical identity that can be computed here: it
+        // would be wrong to treat its spelling as one.
+        assert_eq!(operator_address("localhost:80"), None);
+        assert_eq!(operator_address("example.invalid:80"), None);
+        // Neither has an endpoint without a port, or with a broken one.
+        assert_eq!(operator_address("127.0.0.1"), None);
+        assert_eq!(operator_address("127.0.0.1:http"), None);
+        assert_eq!(operator_address("127.0.0.1:99999"), None);
+    }
+
+    #[test]
+    fn a_name_and_its_literal_endpoint_are_the_same_operator() {
+        // `localhost` stands for the loopback of either family; a direct
+        // shard that connects to the name and one that connects to the
+        // address reach the same endpoint, and the check has to see it.
+        let loopback = operator_host_candidates("localhost:9");
+        assert!(loopback.contains(&operator_address("127.0.0.1:9").unwrap()));
+        assert!(loopback.contains(&operator_address("[::1]:9").unwrap()));
+        let direct = operator_host_candidates("127.0.0.1:9");
+        assert_eq!(
+            direct,
+            vec![operator_address("127.0.0.1:9").unwrap()],
+            "a literal address has exactly one candidate"
+        );
+        // A name that stands for nothing provable yields no candidate, and
+        // then nothing is deduced.
+        assert!(operator_host_candidates("example.invalid:9").is_empty());
+        let shards: Vec<Arc<dyn PirBackend>> = vec![
+            Arc::new(TcpShard::new("localhost:9")),
+            Arc::new(TcpShard::new("example.invalid:9")),
+        ];
+        let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [15u8; 32]) {
+            Ok(_) => panic!("a denied direct shard cannot answer"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("new_allowing_direct_ip_exposure"),
+            "a name without a candidate is not a collision, the denied connection is: {error}"
+        );
+    }
+
+    #[test]
+    fn a_name_and_the_address_it_stands_for_are_refused() {
+        // The duplicate is proved by the candidates of the name, before
+        // anything is contacted: both shards deny direct TCP, and the
+        // refusal names the shared endpoint instead of the denied
+        // connection.
+        let shards: Vec<Arc<dyn PirBackend>> = vec![
+            Arc::new(TcpShard::new("localhost:9")),
+            Arc::new(TcpShard::new("[::1]:9")),
+        ];
+        let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [16u8; 32]) {
+            Ok(_) => panic!("the same operator twice is not a split"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("same operator"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_spellings_of_one_address_are_refused() {
+        // The mapped form of an address and the address itself are one
+        // endpoint, and so are the compressed and the expanded IPv6 form.
+        let spellings = [
+            ("[::ffff:127.0.0.1]:9", "[::ffff:7f00:1]:9"),
+            ("[::1]:9", "[0:0:0:0:0:0:0:1]:9"),
+            ("[::ffff:127.0.0.1]:9", "127.0.0.1:9"),
+        ];
+        for (first, second) in spellings {
+            assert_eq!(
+                operator_address(first),
+                operator_address(second),
+                "{first} and {second} are one endpoint"
+            );
+            let shards: Vec<Arc<dyn PirBackend>> = vec![
+                Arc::new(TcpShard::new(first)),
+                Arc::new(TcpShard::new(second)),
+            ];
+            match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [17u8; 32]) {
+                Ok(_) => panic!("{first} and {second} are one endpoint"),
+                Err(error) => assert!(
+                    error.to_string().contains("same operator"),
+                    "{first} and {second}: unexpected error: {error}"
+                ),
+            }
+        }
     }
 
     #[test]
