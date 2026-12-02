@@ -363,6 +363,9 @@ fn qa_config(padded: bool) -> NodeConfig {
         allow_sender_disclosure: true, // QA uses a simulated network
         allow_relaying: true,          // QA uses a simulated network
         allow_answering: true,         // QA uses a simulated network
+        // The count of the frames of a session is the invariant of the
+        // scenario of the padding, so the sessions are not filled up.
+        cover_frames: 0,
     }
 }
 

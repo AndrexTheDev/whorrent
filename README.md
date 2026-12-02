@@ -440,7 +440,16 @@ Keep a backup before migrating.
 Tunnel frames are padded to a fixed size (10 KiB by default), so the packet
 sizes on the wire do not depend on the payload.  On top of that the sender
 paces its packets and adds jitter, so the *timing* of a transfer does not leak
-the size of the content either.
+the size of the content either.  The **number** of the frames does: every
+chunk of a transfer is an answer, and a session that is counted by its frames
+describes the transfer inside it.  The core has the mechanism against that —
+a node can fill its sessions up to a level of its own with *cover frames*,
+which are as long and as random as a padded frame, are dropped by the
+receiver before any buffer is allocated and never complete a message — but
+the default is zero and the engine does not switch it on yet, so a count of
+the frames of the demonstration still follows the transfer.  The invariant
+is checked by the regression
+`node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`.
 
 The configuration of the engine is checked before anything is allocated: the
 frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
@@ -869,6 +878,9 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::the_two_generations_of_the_protocol_talk_to_each_other` | both generations of the protocol receive the chunk itself, the old one as a JSON document and the new one in the compact format |
 | `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
 | `node::tests::a_batch_of_chunks_is_answered_in_one_message` | the chunks of a batch travel in a single answer |
+| `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer` | with cover traffic a transfer of one batch and a transfer of five batches send the same number of frames, and the difference is carried by cover frames; without the setting the count follows the transfer |
+| `node::tests::a_cover_frame_is_dropped_by_the_peer_and_opens_no_session` | a cover frame is counted and dropped by the peer, is not answered and leaves no reassembly buffer |
+| `transport::tests::a_cover_frame_never_completes_a_message` | a cover frame is dropped before any buffer is allocated and survives the encoding round trip, and a message of the same channel still arrives |
 | `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
 | `node::tests::a_batch_that_is_too_large_is_refused` | the batch is bounded, a request cannot make a provider build an endless answer |
 | `node::tests::the_registry_of_the_directory_is_bounded` | the registry of the directory stays inside its bounds and the answer of a node list is capped |
