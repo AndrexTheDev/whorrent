@@ -25,7 +25,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::crypto::{derive_key, fill_random, sha3_512, Aead, KeyPair};
+use crate::crypto::{derive_key, fill_random, sha3_512, wipe_key_material, Aead, KeyPair};
 use crate::error::{Error, Result};
 
 // Tests may inspect the live allocations after wiping, before they are freed.
@@ -427,11 +427,16 @@ pub fn wrap_layer(
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     let ephemeral = KeyPair::generate()?;
-    let shared = ephemeral.diffie_hellman(&hop.public_key)?;
+    let mut shared = ephemeral.diffie_hellman(&hop.public_key)?;
     let mut label = b"blackbox-onion-v1".to_vec();
     label.extend_from_slice(hop.node_id.as_bytes());
-    let key = derive_key(&shared, &label);
+    let mut key = derive_key(&shared, &label);
+    // The shared secret and the derived key have done their work once the
+    // cipher exists: they are wiped, and the cipher wipes its own copy
+    // when it is dropped.
+    wipe_key_material(&mut shared);
     let aead = Aead::new(key);
+    wipe_key_material(&mut key);
 
     // The address of the next hop travels inside the header of the
     // onion, and the header has a constant size.  An address that does
@@ -488,11 +493,16 @@ pub fn unwrap_onion(
     }
     let ciphertext = &rest[4..4 + cipher_len];
     let peer = KeyPair::from_secret(*secret);
-    let shared = peer.diffie_hellman(&header.ephemeral_public)?;
+    let mut shared = peer.diffie_hellman(&header.ephemeral_public)?;
     let mut label = b"blackbox-onion-v1".to_vec();
     label.extend_from_slice(node_id.as_bytes());
-    let key = derive_key(&shared, &label);
+    let mut key = derive_key(&shared, &label);
+    // The shared secret and the derived key have done their work once the
+    // cipher exists: they are wiped, and the cipher wipes its own copy
+    // when it is dropped.
+    wipe_key_material(&mut shared);
     let aead = Aead::new(key);
+    wipe_key_material(&mut key);
     let plaintext = aead.open(ciphertext, &header.to_bytes())?;
     Ok((header.next_addr, header.next_node_id, plaintext))
 }
@@ -1424,6 +1434,36 @@ mod tests {
             "one superseded layer per hop: the plaintext copy and two sealed layers"
         );
         assert_eq!(wiped[0].len(), payload.len(), "the first superseded layer is the plaintext");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn onion_layers_leave_no_key_material_behind() {
+        // Every hop of an onion derives a shared secret and a layer key,
+        // and the cipher of the layer holds a copy of the key.  The
+        // derived values are wiped as soon as the cipher exists, the
+        // cipher and the ephemeral pair when the layer is built.
+        let hops: Vec<(RouteHop, [u8; 32])> = (0..3u8).map(|seed| hop([seed + 60; 32])).collect();
+        let route: Vec<RouteHop> = hops.iter().map(|(hop, _)| hop.clone()).collect();
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let onion = wrap_onion(&route, b"payload").expect("the onion is built");
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        // Per hop: the seed of the ephemeral pair, the shared secret, the
+        // layer key, the copy inside the cipher and the secret of the
+        // pair.
+        assert_eq!(wiped.len(), 3 * 5);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+
+        // Unwrapping the outer layer wipes its own key material: the
+        // shared secret, the layer key, the copy inside the cipher and
+        // the pair that was built from the local secret.
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let (next_addr, next_id, _inner) =
+            unwrap_onion(&hops[0].1, hops[0].0.node_id, &onion).expect("the layer opens");
+        assert_eq!(next_addr, route[1].addr);
+        assert_eq!(next_id, route[1].node_id);
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 4);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
