@@ -866,6 +866,10 @@ The transport and the store have their own regressions, they are part of
 | `engine::tests::unexpected_chunks_in_shard_responses_are_wiped` | unexpected chunk answers to a shard query are wiped by sender and receiver |
 | `discovery::tests::the_blind_queries_wipe_their_vectors_answers_and_plaintext` | the scalar vectors (which name the bucket or the slot when combined), the answers of the shards, the reconstructed block and the raw slot are zeroed before release; the returned slot stays intact |
 | `discovery::tests::a_failed_blind_query_wipes_its_vectors` | a shard that fails leaves no query behind: both scalar vectors, and a first answer that already arrived, are wiped |
+| `transport::tests::a_dropped_reassembly_wipes_its_fragments` | the pieces of a fragmented message hold its plaintext: a dropped reassembly buffer zeroes them before release |
+| `transport::tests::a_reused_message_id_wipes_the_previous_fragments` | a message id reused with another length wipes the fragments of the first message before the new message starts |
+| `transport::tests::an_evicted_message_wipes_its_fragments` | a peer that vanishes half way through a transfer leaves no plaintext behind: eviction wipes the pieces, and so does the drop of the receiver |
+| `transport::tests::a_message_spread_over_too_many_fragments_wipes_what_arrived` | the refusal of an over-scattered message wipes the pieces that arrived before the buffer is released |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |
