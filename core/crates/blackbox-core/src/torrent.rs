@@ -90,6 +90,22 @@ pub struct Magnet {
     pub descriptor_secret: [u8; SECRET_LEN],
 }
 
+/// The secret that a content is announced to the directory under.
+///
+/// The secret is a function of the content id alone, so every magnet link of
+/// the same content names the same announcement without carrying a second
+/// secret, and a provider that announces a content and a client that looks it
+/// up agree without any further negotiation.  The secret is not a secret of
+/// the content: the announcement is sealed to it and the content id is part
+/// of the sealed document, so a directory that hands the wrong blob out is
+/// caught by the client that opens it.
+pub fn announcement_secret(info_hash: &[u8; CONTENT_ID_LEN]) -> [u8; SECRET_LEN] {
+    let digest = sha3_512(&[b"blackbox-announcement-v1".as_slice(), info_hash].concat());
+    let mut secret = [0u8; SECRET_LEN];
+    secret.copy_from_slice(&digest[..SECRET_LEN]);
+    secret
+}
+
 impl Magnet {
     /// Build a magnet link for a content id and secret.
     pub fn new(
@@ -109,23 +125,7 @@ impl Magnet {
         }
     }
 
-    /// The secret that a content is announced to the directory under.
-///
-/// The secret is a function of the content id alone, so every magnet link of
-/// the same content names the same announcement without carrying a second
-/// secret, and a provider that announces a content and a client that looks it
-/// up agree without any further negotiation.  The secret is not a secret of
-/// the content: the announcement is sealed to it and the content id is part
-/// of the sealed document, so a directory that hands the wrong blob out is
-/// caught by the client that opens it.
-pub fn announcement_secret(info_hash: &[u8; CONTENT_ID_LEN]) -> [u8; SECRET_LEN] {
-    let digest = sha3_512(&[b"blackbox-announcement-v1".as_slice(), info_hash].concat());
-    let mut secret = [0u8; SECRET_LEN];
-    secret.copy_from_slice(&digest[..SECRET_LEN]);
-    secret
-}
-
-/// Derive the descriptor key from the magnet secret.
+    /// Derive the descriptor key from the magnet secret.
     ///
     /// Only a holder of the magnet link can decrypt the descriptor, so the
     /// title and the file list stay private.
