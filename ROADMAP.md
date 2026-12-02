@@ -208,7 +208,11 @@ messages themselves are wiped as well: the scalars of a blind query on
 both sides of the overlay (the envelope clone and the handed-over payload
 of the sender, the parsed copy of the shard, also when the query is
 refused), the answer of a shard and the secret of a descriptor when a
-response cannot be delivered or was served. Serialized descriptor and journal entry buffers,
+response cannot be delivered or was served.  The reply path of a request -
+the list of relays that ends at the node that asked - is wiped as soon as
+the answer is on its way or the request is refused, together with the
+route hops that were built from it, so that a node does not keep the
+description of the peer that asked. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its
