@@ -3243,6 +3243,7 @@ mod tests {
                 allow_sender_disclosure: true, // capturing test transport
                 allow_relaying: true,          // capturing test transport
                 allow_answering: true,         // capturing test transport
+                cover_frames: 0,               // a capture counts what it sends
             },
             node_seed,
         )
