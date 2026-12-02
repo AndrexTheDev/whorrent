@@ -906,16 +906,17 @@ mod tests {
         crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
         let blob = seal_descriptor(&secret, &descriptor).expect("the descriptor is sealed");
         let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
-        // Exactly the derived key: the cipher keeps its own copy and wipes
-        // that one on drop, the local copy is wiped here.
-        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped");
-        assert_eq!(wiped[0].len(), 32, "the wiped copy is a derived key");
+        // The derived key exists twice: the local copy is wiped as soon as
+        // the cipher holds it, and the cipher wipes its own copy when it is
+        // dropped at the end of the helper.
+        assert_eq!(wiped.len(), 2, "the local copy and the copy of the cipher are wiped");
+        assert!(wiped.iter().all(|key| key.len() == 32), "every wiped copy is a derived key");
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
 
         crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
         let opened = open_descriptor(&secret, &blob).expect("the descriptor opens");
         let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
-        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped");
+        assert_eq!(wiped.len(), 2, "the local copy and the copy of the cipher are wiped");
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
         assert_eq!(opened.name, descriptor.name);
         assert_eq!(opened.chunks.len(), descriptor.chunks.len());
@@ -932,8 +933,10 @@ mod tests {
         crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
         open_descriptor(&[2u8; SECRET_LEN], &blob).expect_err("the wrong secret cannot open the blob");
         let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
-        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped before the failure");
-        assert_eq!(wiped[0].len(), 32);
+        // The local copy is wiped before the blob is opened, and the
+        // cipher wipes its own copy when it is dropped on the refusal.
+        assert_eq!(wiped.len(), 2, "both copies of the key are wiped before the failure");
+        assert!(wiped.iter().all(|key| key.len() == 32));
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 }
