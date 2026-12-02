@@ -16,7 +16,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::Aead;
 use crate::discovery::{
     DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, PirBackend, SearchHit, ShardDb,
     ShardHandler,
@@ -1290,9 +1289,10 @@ impl Engine {
                 ))
             }
         };
-        let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
-        let plaintext = aead.open(&blob, b"descriptor")?;
-        let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+        // The helper wipes the local copy of the derived key and the
+        // buffer of the cleartext once the descriptor has been parsed out
+        // of it.
+        let descriptor: TorrentDescriptor = crate::torrent::open_descriptor(&secret, &blob)?;
         if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
             return Err(Error::Protocol(format!(
                 "the descriptor has version {}, this client speaks version {}",
@@ -1902,9 +1902,13 @@ impl RequestHandler for SeederHandler {
                 if expected != *descriptor_id {
                     return Err(Error::NotFound("unknown descriptor".into()));
                 }
-                let aead = Aead::new(content.magnet.descriptor_key());
-                let plaintext = serde_json::to_vec(&content.descriptor)?;
-                let blob = aead.seal(&plaintext, b"descriptor")?;
+                // The descriptor is the cleartext of the answer: the
+                // helper wipes its serialized copy and the local copy of
+                // the derived key as soon as the cipher has sealed it.
+                let blob = crate::torrent::seal_descriptor(
+                    &content.magnet.secret,
+                    &content.descriptor,
+                )?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
                     // A content that is not discoverable never hands out its
@@ -1970,9 +1974,13 @@ impl RequestHandler for EngineHandler {
                 if expected != *descriptor_id {
                     return Err(Error::NotFound("unknown descriptor".into()));
                 }
-                let aead = Aead::new(content.magnet.descriptor_key());
-                let plaintext = serde_json::to_vec(&content.descriptor)?;
-                let blob = aead.seal(&plaintext, b"descriptor")?;
+                // The descriptor is the cleartext of the answer: the
+                // helper wipes its serialized copy and the local copy of
+                // the derived key as soon as the cipher has sealed it.
+                let blob = crate::torrent::seal_descriptor(
+                    &content.magnet.secret,
+                    &content.descriptor,
+                )?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
                     // A content that is not discoverable never hands out its

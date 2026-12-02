@@ -883,6 +883,8 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::an_answered_request_forgets_who_asked` | the reply path of a request ends at the sender: the envelope clone of the requester, the parsed path of the answering node and the route hops built from it are wiped, and the answer still arrives |
 | `node::tests::a_refused_request_forgets_who_asked` | a node that refuses to answer wipes the reply path of every attempt as well |
 | `node::tests::an_unresolvable_reply_path_is_wiped_before_the_refusal` | a reply path whose first hop is not in the routing table is wiped before the refusal is returned |
+| `torrent::tests::sealing_and_opening_a_descriptor_leaves_no_key_material_behind` | the descriptor is the cleartext of a provider answer: sealing and opening wipe the local copy of the derived key, and the descriptor survives both ways |
+| `torrent::tests::a_descriptor_that_does_not_open_wipes_its_key` | a wrong secret produces a key that is wiped as well, so the refusal leaves no key material behind |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |
