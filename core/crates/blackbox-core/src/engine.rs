@@ -910,6 +910,24 @@ impl Engine {
         cache.insert(slot.magnet, slot);
     }
 
+    /// Look a content id up in the discovery plane.
+    ///
+    /// A deployment that cannot answer the lookup is not an error here:
+    /// the transfer fails later with the reason that the magnet carries no
+    /// provider, which names the actual state of the link.  Only a shard
+    /// that is configured and broken is reported, and it is reported as a
+    /// missing provider as well, so that one unusable shard does not turn
+    /// a valid link into a hard error.
+    fn resolve_content_slot(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<crate::discovery::IndexSlot> {
+        match self.discovery.resolve_content(content) {
+            Ok(slot) => slot,
+            Err(_) => None,
+        }
+    }
+
     /// Add a torrent by magnet link and start the transfer.
     pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
         let magnet = Magnet::parse(magnet_uri)?;
@@ -917,20 +935,36 @@ impl Engine {
         // is not known before the descriptor arrives.
         let id = hex::encode(&magnet.info_hash[..8]);
 
-        // Provider information: either carried by the magnet or looked up in
-        // the cache of the last search.
+        // Provider information: either carried by the magnet, found in the
+        // cache of the last search, or looked up in the discovery plane.
+        //
+        // The lookup is the way a link that the client never searched for
+        // is resolved: the content id travels in the link, so asking the
+        // index for it reveals nothing that the client did not bring.  A
+        // deployment whose shards do not answer the lookup falls back to
+        // the cache and fails later with a reason the user can see.
         let (provider_node, provider_route, descriptor_id) = match magnet_provider(&magnet) {
             Some(info) => info,
             None => {
-                let slot = crate::guard::lock(&self.search_cache)
+                let cached = crate::guard::lock(&self.search_cache)
                     .get(&magnet.info_hash)
                     .copied();
+                let slot = match cached {
+                    Some(slot) => Some(slot),
+                    None => self.resolve_content_slot(&magnet.info_hash),
+                };
                 match slot {
-                    Some(slot) => (
-                        Some(slot.provider_node),
-                        Some(slot.provider_route),
-                        Some(slot.descriptor_id),
-                    ),
+                    Some(slot) => {
+                        // A content that the index knows is worth
+                        // remembering: the next attempt of the same link
+                        // does not have to ask again.
+                        self.remember_slot(slot);
+                        (
+                            Some(slot.provider_node),
+                            Some(slot.provider_route),
+                            Some(slot.descriptor_id),
+                        )
+                    }
                     None => (None, None, None),
                 }
             }
@@ -2486,6 +2520,42 @@ mod tests {
         let buffers: Vec<_> = wiped.iter().filter(|buffer| buffer.len() == 173).collect();
         assert!(buffers.len() >= 2, "both the sender and receiver must wipe their copies");
         assert!(buffers.iter().all(|buffer| buffer.iter().all(|byte| *byte == 0)));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_link_that_was_never_searched_for_is_resolved_by_its_content_id() {
+        // Roadmap 2.1: a user pastes a link that the overlay never searched
+        // for.  The content id is carried by the link, so the lookup reveals
+        // nothing that the client does not bring.
+        let engine = Engine::new(temp_config("lookup-known")).unwrap();
+        // The magnet of a content of the demonstration, with its secret but
+        // without the provider fields that a search fills in.
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demonstration is searchable");
+        let found = crate::torrent::Magnet::parse(&hits[0].magnet_uri).unwrap();
+        let bare = crate::torrent::Magnet::new(found.info_hash, found.secret, None);
+        // The cache of the last search is empty: the link has to be
+        // resolved by its content id alone.
+        crate::guard::lock(&engine.search_cache).clear();
+        assert_eq!(crate::guard::lock(&engine.search_cache).len(), 0);
+        let status = engine
+            .add_torrent(&bare.to_uri())
+            .expect("the index resolves the content id of the link");
+        assert!(status.chunk_count > 0, "the descriptor described chunks");
+        assert_eq!(
+            crate::guard::lock(&engine.search_cache).len(),
+            1,
+            "the resolved slot is remembered like one of a search"
+        );
+        // A content id that the index does not know reports the missing
+        // provider instead of a protocol error.
+        let unknown = crate::torrent::Magnet::new([0xEEu8; crate::torrent::CONTENT_ID_LEN], [1u8; 20], None);
+        let error = engine.add_torrent(&unknown.to_uri()).unwrap_err();
+        assert!(
+            error.to_string().contains("provider"),
+            "an unknown content names the missing provider: {error}"
+        );
         engine.shutdown();
     }
 

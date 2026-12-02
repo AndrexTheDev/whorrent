@@ -205,6 +205,14 @@ pub const OP_DIRECTORY_COMMITMENT: u8 = 0x07;
 /// The operation answers with the block of one bucket of the shard,
 /// masked with the scalars of the query.  It takes one scalar per bucket.
 pub const OP_BLIND_KEYWORD_QUERY: u8 = 0x08;
+/// The lookup of a content id.
+///
+/// The operation answers with the slot of the content, and it takes the
+/// content id as its payload.  It is **not** blind: a content id is
+/// carried by the link that a client pasted, so the shard learns nothing
+/// that the client did not bring.  It exists so that a link the overlay
+/// never searched for can still be resolved.
+pub const OP_CONTENT_LOOKUP: u8 = 0x09;
 
 /// Largest number of scalars that one blind query may carry.
 ///
@@ -380,6 +388,14 @@ pub struct ShardDb {
     /// is a property of the directory, and the directory is the same for
     /// every shard.
     bucket_capacity: usize,
+    /// Position of every content id in the slot vector.
+    ///
+    /// A content id is not a secret: it is carried by the link that a user
+    /// pastes, and the client that asks for it already knows it.  The
+    /// lookup therefore does not have to be blind: the shard is asked for
+    /// the slot of a content id and answers with the slot itself.  The
+    /// lookup reveals nothing that the client did not bring.
+    content_index: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], u32>,
 }
 
 impl Default for ShardDb {
@@ -390,6 +406,7 @@ impl Default for ShardDb {
             buckets: vec![Vec::new()],
             bucket_count: 1,
             bucket_capacity: BUCKET_CAPACITY,
+            content_index: HashMap::new(),
         }
     }
 }
@@ -414,13 +431,45 @@ impl ShardDb {
             }
         }
         let layout = layout(&unique);
+        // The position of a content id is the first slot that names it.  A
+        // content that is announced twice is still one content: the first
+        // announcement wins, so that a lookup cannot be answered with the
+        // second provider of a content that is already known.
+        let mut content_index: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], u32> =
+            HashMap::with_capacity(slots.len());
+        for (position, slot) in slots.iter().enumerate() {
+            content_index.entry(slot.magnet).or_insert(position as u32);
+        }
         ShardDb {
             slots,
             keywords: unique,
             buckets: layout.buckets,
             bucket_count: layout.bucket_count,
             bucket_capacity: layout.bucket_capacity,
+            content_index,
         }
+    }
+
+    /// The slot of a content id, if the index knows the content.
+    ///
+    /// The lookup is not blind on purpose: the content id comes from the
+    /// link that the client pasted, so the shard learns nothing that the
+    /// client did not already carry.  What the lookup does not do is
+    /// reveal *which* content a client is interested in beyond the ids it
+    /// asks for one by one - and a client that asks for a keyword still
+    /// does so blindly.
+    pub fn slot_of_content(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<&IndexSlot> {
+        self.content_index
+            .get(content)
+            .and_then(|position| self.slots.get(*position as usize))
+    }
+
+    /// Number of contents that the index can resolve by their id.
+    pub fn content_count(&self) -> usize {
+        self.content_index.len()
     }
 
     /// Number of slots.
@@ -682,6 +731,24 @@ pub trait PirBackend: Send + Sync {
     /// The answer is the fixed size block of one bucket of the keyword
     /// directory of the shard.
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
+    /// Look a content id up and return its slot.
+    ///
+    /// The lookup is not blind, and it does not have to be: a content id
+    /// is carried by the link that a client pasted, so the shard learns
+    /// nothing that the client did not bring.  An empty answer means that
+    /// the index does not know the content.
+    fn content_lookup(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN])
+        -> Result<Vec<u8>>;
+
+    /// Whether the shard answers the lookup of a content id.
+    ///
+    /// A backend of the first protocol version does not know the
+    /// operation, and a client that asks it anyway would turn a missing
+    /// feature into a protocol error.  The default is `false`: a backend
+    /// has to say that it can answer.
+    fn supports_content_lookup(&self) -> bool {
+        false
+    }
     /// The identity of the operator the backend reaches, when the backend
     /// can prove it.
     ///
@@ -876,6 +943,20 @@ impl PirBackend for InProcessShard {
         self.db.answer(scalars)
     }
 
+    fn content_lookup(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Vec<u8>> {
+        Ok(match self.db.slot_of_content(content) {
+            Some(slot) => slot.to_bytes().to_vec(),
+            None => Vec::new(),
+        })
+    }
+
+    fn supports_content_lookup(&self) -> bool {
+        true
+    }
+
     fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
         Ok(self.db.slot_digest())
     }
@@ -1057,6 +1138,17 @@ impl PirBackend for TcpShard {
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
         self.request(OP_BLIND_KEYWORD_QUERY, scalars)
     }
+
+    fn content_lookup(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Vec<u8>> {
+        self.request(OP_CONTENT_LOOKUP, content)
+    }
+
+    fn supports_content_lookup(&self) -> bool {
+        true
+    }
 }
 
 /// The handler of a shard that is reached through the overlay.
@@ -1117,6 +1209,24 @@ impl ShardHandler {
                 Ok(self.db.directory_digest().to_vec())
             }
             OP_BLIND_KEYWORD_QUERY => self.db.answer_buckets(scalars),
+            OP_CONTENT_LOOKUP => {
+                if scalars.len() != crate::torrent::CONTENT_ID_LEN {
+                    return Err(Error::Protocol(format!(
+                        "a content lookup carries {} bytes, it has to carry {}",
+                        scalars.len(),
+                        crate::torrent::CONTENT_ID_LEN
+                    )));
+                }
+                let mut content = [0u8; crate::torrent::CONTENT_ID_LEN];
+                content.copy_from_slice(scalars);
+                match self.db.slot_of_content(&content) {
+                    Some(slot) => Ok(slot.to_bytes().to_vec()),
+                    // A content that the index does not know is not an
+                    // error of the protocol: the answer says that there is
+                    // nothing to resolve.
+                    None => Ok(Vec::new()),
+                }
+            }
             other => Err(Error::Unsupported(format!(
                 "the shard does not know the operation 0x{other:02x}"
             ))),
@@ -1330,6 +1440,17 @@ impl PirBackend for OverlayShard {
 
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
         self.query(OP_BLIND_KEYWORD_QUERY, scalars)
+    }
+
+    fn content_lookup(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Vec<u8>> {
+        self.query(OP_CONTENT_LOOKUP, content)
+    }
+
+    fn supports_content_lookup(&self) -> bool {
+        true
     }
 }
 
@@ -1659,6 +1780,66 @@ impl DiscoveryClient {
         Ok(found)
     }
 
+    /// Look a content id up without a prior search.
+    ///
+    /// A magnet link of the public network is mapped onto a content id of
+    /// the overlay, and the user of the link has never searched for it.
+    /// The lookup asks one of the shards for the slot of the content id,
+    /// and the content id is not a secret: it is carried by the link that
+    /// the user pasted, so the shard learns nothing that the client did
+    /// not bring.  A shard that does not answer the lookup is not asked:
+    /// the mode is a property of the deployment, and a missing feature is
+    /// not a protocol error.
+    ///
+    /// `Ok(None)` means that the index does not know the content.
+    pub fn resolve_content(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<Option<IndexSlot>> {
+        // One shard is enough: the answer is not blinded, so there is no
+        // pair of halves to combine.  The shard is picked at random so
+        // that the load is spread and no operator is the only one that
+        // sees the lookups of a client.
+        let usable: Vec<&Arc<dyn PirBackend>> = self
+            .shards
+            .iter()
+            .filter(|shard| shard.supports_content_lookup())
+            .collect();
+        let chosen = match usable.len() {
+            0 => {
+                return Err(Error::Unsupported(
+                    "no index shard answers the lookup of a content id: the index of this \
+                     deployment can only be searched by keyword"
+                        .into(),
+                ))
+            }
+            1 => usable[0],
+            count => {
+                let number = crate::guard::lock(&self.rng).below(count);
+                usable[number]
+            }
+        };
+        let raw = chosen.content_lookup(content)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() != SLOT_LEN {
+            return Err(Error::Protocol(format!(
+                "the content lookup answered with {} bytes, a slot has {SLOT_LEN}",
+                raw.len()
+            )));
+        }
+        let mut slot_bytes = [0u8; SLOT_LEN];
+        slot_bytes.copy_from_slice(&raw);
+        let slot = IndexSlot::from_bytes(&slot_bytes);
+        // The shard has to answer with the content that was asked for: a
+        // shard that answers with another slot would send the client to
+        // another content.
+        if slot.magnet != *content {
+            return Err(Error::Protocol(
+                "the content lookup answered with another content".into(),
+            ));
+        }
+        Ok(Some(slot))
+    }
+
     /// Resolve a slot position without revealing it.
     pub fn resolve_slot(&self, slot_index: u32) -> Result<IndexSlot> {
         // The number of slots was read and checked when the client was
@@ -1969,6 +2150,18 @@ mod tests {
         fn blind_keyword_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
             Err(Error::Protocol("the shard is unreachable".into()))
         }
+        fn content_lookup(
+            &self,
+            content: &[u8; crate::torrent::CONTENT_ID_LEN],
+        ) -> Result<Vec<u8>> {
+            Ok(match self.db.slot_of_content(content) {
+                Some(slot) => slot.to_bytes().to_vec(),
+                None => Vec::new(),
+            })
+        }
+        fn supports_content_lookup(&self) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -2263,6 +2456,190 @@ mod tests {
         fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
             self.db.answer_buckets(scalars)
         }
+        fn content_lookup(
+            &self,
+            content: &[u8; crate::torrent::CONTENT_ID_LEN],
+        ) -> Result<Vec<u8>> {
+            Ok(match self.db.slot_of_content(content) {
+                Some(slot) => slot.to_bytes().to_vec(),
+                None => Vec::new(),
+            })
+        }
+        fn supports_content_lookup(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_content_id_is_resolved_without_a_prior_search() {
+        // A magnet link of the public network is mapped onto a content id
+        // that the client never searched for.  The lookup asks the shard
+        // for the slot of that id, and the id is not a secret: it is in
+        // the link that the user pasted.
+        let db = demo_db();
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(InProcessShard::new(db.clone())),
+                Arc::new(InProcessShard::new(db.clone())),
+            ],
+            [21u8; 32],
+        )
+        .expect("the client is built");
+        // The slot of the third content, by its id alone.
+        let content = [3u8; crate::torrent::CONTENT_ID_LEN];
+        let slot = client
+            .resolve_content(&content)
+            .expect("the lookup answers")
+            .expect("the content is known");
+        assert_eq!(slot.magnet, content);
+        assert_eq!(slot.descriptor_id, [3u8; 16]);
+        // A content that the index does not know is not an error.
+        assert!(client
+            .resolve_content(&[0xEEu8; crate::torrent::CONTENT_ID_LEN])
+            .expect("the lookup answers")
+            .is_none());
+    }
+
+    #[test]
+    fn a_content_lookup_answers_with_the_slot_of_the_content() {
+        let db = demo_db();
+        let slot = db
+            .slot_of_content(&[5u8; crate::torrent::CONTENT_ID_LEN])
+            .expect("the content is in the index");
+        assert_eq!(slot.magnet, [5u8; crate::torrent::CONTENT_ID_LEN]);
+        // The index counts one entry per content, not one per slot.
+        assert_eq!(db.content_count(), db.slot_count());
+        // A content that is announced twice is answered with the first
+        // announcement: a lookup must not flip between two providers.
+        let mut slots = db.slots.clone();
+        let mut second = slots[0].clone();
+        second.descriptor_id = [0xAAu8; 16];
+        slots.push(second);
+        let twice = ShardDb::build(slots, &HashMap::new());
+        let first = twice
+            .slot_of_content(&db.slots[0].magnet)
+            .expect("the content is in the index");
+        assert_eq!(first.descriptor_id, db.slots[0].descriptor_id);
+    }
+
+    #[test]
+    fn a_deployment_without_the_lookup_says_so() {
+        // A shard of the first protocol version does not know the
+        // operation: the client names the missing feature instead of
+        // turning it into a protocol error.
+        struct OldShard {
+            db: Arc<ShardDb>,
+        }
+        impl PirBackend for OldShard {
+            fn slot_count(&self) -> Result<usize> {
+                Ok(self.db.slot_count())
+            }
+            fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer(scalars)
+            }
+            fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.slot_digest())
+            }
+            fn index_parameters(&self) -> Result<IndexParameters> {
+                Ok(IndexParameters {
+                    bucket_count: self.db.bucket_count(),
+                    bucket_capacity: self.db.bucket_capacity(),
+                    keyword_count: self.db.keyword_count(),
+                })
+            }
+            fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.directory_digest())
+            }
+            fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer_buckets(scalars)
+            }
+            fn content_lookup(
+                &self,
+                _content: &[u8; crate::torrent::CONTENT_ID_LEN],
+            ) -> Result<Vec<u8>> {
+                Err(Error::Unsupported(
+                    "the shard does not know the lookup of a content id".into(),
+                ))
+            }
+        }
+        let db = demo_db();
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(OldShard { db: db.clone() }),
+                Arc::new(OldShard { db }),
+            ],
+            [22u8; 32],
+        )
+        .expect("the client is built");
+        let error = client
+            .resolve_content(&[3u8; crate::torrent::CONTENT_ID_LEN])
+            .expect_err("the deployment cannot resolve a content id");
+        assert!(
+            error.to_string().contains("only be searched by keyword"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_answers_with_another_content_is_refused() {
+        // A shard that answers a lookup with the slot of another content
+        // would send the client to another content: the answer is bound to
+        // the id that was asked for.
+        struct WrongShard {
+            db: Arc<ShardDb>,
+        }
+        impl PirBackend for WrongShard {
+            fn slot_count(&self) -> Result<usize> {
+                Ok(self.db.slot_count())
+            }
+            fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer(scalars)
+            }
+            fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.slot_digest())
+            }
+            fn index_parameters(&self) -> Result<IndexParameters> {
+                Ok(IndexParameters {
+                    bucket_count: self.db.bucket_count(),
+                    bucket_capacity: self.db.bucket_capacity(),
+                    keyword_count: self.db.keyword_count(),
+                })
+            }
+            fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+                Ok(self.db.directory_digest())
+            }
+            fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+                self.db.answer_buckets(scalars)
+            }
+            fn content_lookup(
+                &self,
+                _content: &[u8; crate::torrent::CONTENT_ID_LEN],
+            ) -> Result<Vec<u8>> {
+                Ok(self.db.slots[0].to_bytes().to_vec())
+            }
+            fn supports_content_lookup(&self) -> bool {
+                true
+            }
+        }
+        let db = demo_db();
+        let client = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(WrongShard { db: db.clone() }),
+                Arc::new(WrongShard { db }),
+            ],
+            [23u8; 32],
+        )
+        .expect("the client is built");
+        let error = client
+            .resolve_content(&[7u8; crate::torrent::CONTENT_ID_LEN])
+            .expect_err("the answer names another content");
+        assert!(
+            error.to_string().contains("another content"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -2503,6 +2880,15 @@ mod tests {
             fn blind_keyword_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
                 Ok(vec![0u8; BUCKET_CAPACITY * KEYWORD_ENTRY_LEN])
             }
+            fn content_lookup(
+                &self,
+                _content: &[u8; crate::torrent::CONTENT_ID_LEN],
+            ) -> Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+            fn supports_content_lookup(&self) -> bool {
+                true
+            }
         }
         let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
@@ -2548,6 +2934,18 @@ mod tests {
             }
             fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
                 self.db.answer_buckets(scalars)
+            }
+            fn content_lookup(
+                &self,
+                content: &[u8; crate::torrent::CONTENT_ID_LEN],
+            ) -> Result<Vec<u8>> {
+                Ok(match self.db.slot_of_content(content) {
+                    Some(slot) => slot.to_bytes().to_vec(),
+                    None => Vec::new(),
+                })
+            }
+            fn supports_content_lookup(&self) -> bool {
+                true
             }
         }
         let db = demo_db();
@@ -2603,6 +3001,20 @@ mod tests {
             largest_read: 0,
         };
         let outcome = read_framed_body(&mut reader, 16 * 1024 * 1024);
+
+        fn content_lookup(
+            &self,
+            content: &[u8; crate::torrent::CONTENT_ID_LEN],
+        ) -> Result<Vec<u8>> {
+            Ok(match self.db.slot_of_content(content) {
+                Some(slot) => slot.to_bytes().to_vec(),
+                None => Vec::new(),
+            })
+        }
+
+        fn supports_content_lookup(&self) -> bool {
+            true
+        }
         assert!(
             outcome.is_err(),
             "a body that does not arrive is an error"
