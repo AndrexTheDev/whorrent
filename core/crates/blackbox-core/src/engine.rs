@@ -804,7 +804,7 @@ impl Engine {
         // operator; the list of the directory is the same either way.
         let shard_backends: Vec<Arc<dyn crate::discovery::PirBackend>> = shard_handlers
             .iter()
-            .map(|handler| Arc::new(handler.clone()) as Arc<dyn crate::discovery::PirBackend>)
+            .map(|handler| handler.clone() as Arc<dyn crate::discovery::PirBackend>)
             .collect();
         directory.set_index_shards(shard_backends);
 

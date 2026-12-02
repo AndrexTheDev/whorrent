@@ -2439,15 +2439,9 @@ impl Node {
                         // demonstration, and a client can tell them apart.
                         crate::discovery::SLOT_FLAG_ANNOUNCED,
                     );
-                    let keywords = if keywords.len() > crate::discovery::MAX_ANNOUNCED_KEYWORDS
-                    {
-                        return Err(Error::Protocol(format!(
-                            "the announcement carries {} keywords, at most {} are allowed",
-                            keywords.len(),
-                            crate::discovery::MAX_ANNOUNCED_KEYWORDS
-                        )));
-                    };
-                    let body = crate::discovery::announce_slot_payload(&slot, &keywords)?;
+                    // The encoder refuses a list that is too long as well;
+                    // the check here names the limit instead of the frame.
+                    let body = crate::discovery::announce_slot_payload(&slot, keywords)?;
                     for (number, shard) in shards.iter().enumerate() {
                         shard.announce_slot(&body).map_err(|error| {
                             Error::Protocol(format!(

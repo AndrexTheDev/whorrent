@@ -664,6 +664,18 @@ impl ShardDb {
         self.view.bucket_capacity
     }
 
+    /// The block of one bucket of the keyword directory.
+    ///
+    /// A client that reads a shard directly needs the block to check that
+    /// the answer of a blind query is a mixture of the buckets and not the
+    /// block itself.
+    pub fn bucket_block_at(&self, bucket: usize) -> Option<Vec<u8>> {
+        self.view
+            .buckets
+            .get(bucket)
+            .map(|entries| bucket_block(entries, self.view.bucket_capacity))
+    }
+
     /// The bucket of a keyword hash.
     pub fn bucket_of(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> usize {
         bucket_of(hash, self.view.bucket_count)
@@ -1360,15 +1372,17 @@ pub struct ShardHandler {
 }
 
 impl ShardHandler {
-    /// Wrap a database.
+    /// Wrap a database that the caller shares with other shards.
+    ///
+    /// The database is cloned out of the handle: a shard owns the copy that
+    /// it serves, and it appends to it when a publisher announces a
+    /// content.  A shard that shared one catalogue with the next shard of
+    /// the same process would grow both of them, and the two operators of
+    /// the split PIR have to hold two indexes of their own.  The
+    /// announcement of the directory is what makes them agree again, not a
+    /// shared allocation.
     pub fn new(db: Arc<ShardDb>) -> Self {
-        // The database is cloned out of the handle: a shard owns the copy
-        // that it serves, and it appends to it when a publisher announces a
-        // content.  A shard that shared the catalogue of the demonstration
-        // with another node of the same process would grow both of them.
-        ShardHandler {
-            db: RwLock::new((*db).clone()),
-        }
+        ShardHandler::from_db((*db).clone())
     }
 
     /// Wrap a database that the caller hands over by value.
@@ -1377,6 +1391,7 @@ impl ShardHandler {
             db: RwLock::new(db),
         }
     }
+
 
     /// The database of this shard, for a caller that reads it directly.
     pub fn db(&self) -> std::sync::RwLockReadGuard<'_, ShardDb> {
@@ -1437,9 +1452,9 @@ impl ShardHandler {
                         "the number of slots does not take a payload".into(),
                     ));
                 }
-                Ok((self.db.slot_count() as u32).to_le_bytes().to_vec())
+                Ok((crate::guard::read(&self.db).slot_count() as u32).to_le_bytes().to_vec())
             }
-            OP_BLIND_SLOT_QUERY => self.db.answer(scalars),
+            OP_BLIND_SLOT_QUERY => crate::guard::read(&self.db).answer(scalars),
             OP_SLOT_COMMITMENT => {
                 if !scalars.is_empty() {
                     return Err(Error::Protocol(
@@ -2634,7 +2649,8 @@ mod tests {
         let answer = db.answer_buckets(&scalars).unwrap();
         assert_ne!(
             answer,
-            bucket_block(&db.buckets[bucket], db.bucket_capacity())
+            db.bucket_block_at(bucket)
+                .expect("the bucket is inside the index")
         );
     }
 
@@ -3031,15 +3047,15 @@ mod tests {
         assert_eq!(db.content_count(), db.slot_count());
         // A content that is announced twice is answered with the first
         // announcement: a lookup must not flip between two providers.
-        let mut slots = db.slots.clone();
+        let mut slots = db.slots().to_vec();
         let mut second = slots[0].clone();
         second.descriptor_id = [0xAAu8; 16];
         slots.push(second);
         let twice = ShardDb::build(slots, &HashMap::new());
         let first = twice
-            .slot_of_content(&db.slots[0].magnet)
+            .slot_of_content(&db.slots()[0].magnet)
             .expect("the content is in the index");
-        assert_eq!(first.descriptor_id, db.slots[0].descriptor_id);
+        assert_eq!(first.descriptor_id, db.slots()[0].descriptor_id);
     }
 
     #[test]
@@ -3136,7 +3152,7 @@ mod tests {
                 &self,
                 _content: &[u8; crate::torrent::CONTENT_ID_LEN],
             ) -> Result<Vec<u8>> {
-                Ok(self.db.slots[0].to_bytes().to_vec())
+                Ok(self.db.slots()[0].to_bytes().to_vec())
             }
             fn supports_content_lookup(&self) -> bool {
                 true
@@ -3171,7 +3187,7 @@ mod tests {
         let db = demo_db();
         let mut keywords = HashMap::new();
         keywords.insert("file0".to_string(), 0u32);
-        let other = Arc::new(ShardDb::build(db.slots.clone(), &keywords));
+        let other = Arc::new(ShardDb::build(db.slots().to_vec(), &keywords));
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![
@@ -3255,7 +3271,7 @@ mod tests {
         }
         // The same keywords and the same number of slots, but one slot
         // holds another content.
-        let mut slots = db.slots.clone();
+        let mut slots = db.slots().to_vec();
         let mut other = slots[7].to_bytes();
         other[0] ^= 0xff;
         slots[7] = IndexSlot::from_bytes(&other);
@@ -3320,7 +3336,7 @@ mod tests {
         keyword_map.insert("fine".to_string(), 2);
         let db = Arc::new(ShardDb::build(slots.clone(), &keyword_map));
         // The broken keyword is dropped when the database is built.
-        assert_eq!(db.keywords.len(), 1);
+        assert_eq!(db.keywords().len(), 1);
         // The intact keyword still resolves. The two shards are two
         // operators that hold the same copy of the index.
         let shard_a = Arc::new(InProcessShard::new(db));
