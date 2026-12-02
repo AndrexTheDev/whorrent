@@ -2827,6 +2827,7 @@ mod tests {
             buckets: vec![vec![(keyword_hash("broken"), 99)]],
             bucket_count: 1,
             bucket_capacity: BUCKET_CAPACITY,
+            content_index: HashMap::new(),
         };
         let broken_again = ShardDb {
             slots,
@@ -2834,6 +2835,7 @@ mod tests {
             buckets: vec![vec![(keyword_hash("broken"), 99)]],
             bucket_count: 1,
             bucket_capacity: BUCKET_CAPACITY,
+            content_index: HashMap::new(),
         };
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
@@ -3002,19 +3004,6 @@ mod tests {
         };
         let outcome = read_framed_body(&mut reader, 16 * 1024 * 1024);
 
-        fn content_lookup(
-            &self,
-            content: &[u8; crate::torrent::CONTENT_ID_LEN],
-        ) -> Result<Vec<u8>> {
-            Ok(match self.db.slot_of_content(content) {
-                Some(slot) => slot.to_bytes().to_vec(),
-                None => Vec::new(),
-            })
-        }
-
-        fn supports_content_lookup(&self) -> bool {
-            true
-        }
         assert!(
             outcome.is_err(),
             "a body that does not arrive is an error"
