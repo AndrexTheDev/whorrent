@@ -1,9 +1,16 @@
 # BlackBox - anonymous torrents
 
-BlackBox - anonymous torrents is an experimental **private content client**
-for Android.  It is built around one idea: the metadata lookup and the data
-transfer must not reveal who is talking to whom — not to the index, not to
-the peers and not to the relays.  The exceptions are named in the
+BlackBox - anonymous torrents is an experimental **torrent client for
+Android**: it searches for content by keyword or by magnet link, downloads
+the content in chunks, keeps it and seeds it again.  What makes it
+different is the network it speaks.  It is a torrent client of **one**
+network and of no other: the private overlay of this project.  It never
+talks to the public network of BitTorrent — no tracker, no distributed
+hash table, no peer of a public swarm.
+
+It is built around one idea: the metadata lookup and the data transfer
+must not reveal who is talking to whom — not to the index, not to the
+peers and not to the relays.  The exceptions are named in the
 [honest limitations](#honest-limitations) section: the operator of the
 local network sees the address of the client and the first hop, and the
 peer that answers a request reads the identity and the address of the
@@ -17,6 +24,16 @@ before you rely on any of it.
 
 ## What it is
 
+* A **torrent client**.  It works like one: a content is identified by an
+  identifier, a magnet link names it together with the secret that unlocks
+  it, the content is transferred in chunks, verified chunk by chunk against
+  the plan of the content, stored, and served to other peers afterwards.
+  Chunk size, batching, proofs, resume of an interrupted transfer and
+  seeding are the parts of a torrent client that this one has.
+* A client of **one** torrent network: the private overlay of this project.
+  The public network of BitTorrent is never contacted — see
+  [The one network](#the-one-network) and
+  [What it is **not**](#what-it-is-not).
 * An **Android application** (Kotlin + Jetpack Compose) with an English user
   interface: blind search, transfers, a privacy dashboard, an adversarial
   self test and the settings.
@@ -38,7 +55,10 @@ before you rely on any of it.
 
 ## What it is **not**
 
-* It is **not** a client of the public network of BitTorrent.  The tracker
+* It is **not** a client of the public network of BitTorrent, although it is
+  a torrent client.  The difference is the network, not the kind of
+  program: the same content model, the same idea of chunks, the same
+  seeding — over a private overlay instead of a public swarm.  The tracker
   of a public swarm and the peers of that swarm see the address of the
   client, and the content of a public swarm is public to everybody who
   knows its identifier.  A client that keeps the promise of this project

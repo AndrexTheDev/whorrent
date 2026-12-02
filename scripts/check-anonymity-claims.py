@@ -197,7 +197,17 @@ FORBIDDEN_IN_TEXTS = [
 # BitTorrent is never contacted.  A surface that does not say it lets the
 # user believe in a privacy that the client does not have.
 REQUIRED_IN_TEXTS = {
-    "README.md": ["public network of BitTorrent", "never contacted"],
+    # The product is a torrent client, and it says so: a reader who looks
+    # for a torrent client has to find out what this one is, and a reader
+    # who looks for a privacy client has to find out that it is one over a
+    # private network and not over the public swarm.  Both halves of the
+    # sentence are required, so neither can be dropped silently: the kind
+    # of the program and the network it speaks.
+    "README.md": [
+        "public network of BitTorrent",
+        "never contacted",
+        "torrent client",
+    ],
     "ROADMAP.md": ["public network of BitTorrent", "never contacted"],
     "web/landing.html": ["public network of BitTorrent", "never contacted"],
     "web/index.html": ["public network of BitTorrent", "never contacted"],
