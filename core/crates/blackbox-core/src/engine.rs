@@ -2536,8 +2536,14 @@ mod tests {
         let found = crate::torrent::Magnet::parse(&hits[0].magnet_uri).unwrap();
         let bare = crate::torrent::Magnet::new(found.info_hash, found.secret, None);
         // The cache of the last search is empty: the link has to be
-        // resolved by its content id alone.
-        crate::guard::lock(&engine.search_cache).clear();
+        // resolved by its content id alone.  The torrent of the search is
+        // forgotten as well, otherwise the second add names a torrent that
+        // is already known instead of asking the index.
+        {
+            let mut cache = crate::guard::lock(&engine.search_cache);
+            cache.clear();
+        }
+        crate::guard::lock(&engine.torrents).clear();
         assert_eq!(crate::guard::lock(&engine.search_cache).len(), 0);
         let status = engine
             .add_torrent(&bare.to_uri())

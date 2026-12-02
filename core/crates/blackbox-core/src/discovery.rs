@@ -2486,7 +2486,8 @@ mod tests {
             [21u8; 32],
         )
         .expect("the client is built");
-        // The slot of the third content, by its id alone.
+        // The slot of the third content, by its id alone.  `demo_db`
+        // fills the content id of a slot with its index.
         let content = [3u8; crate::torrent::CONTENT_ID_LEN];
         let slot = client
             .resolve_content(&content)
