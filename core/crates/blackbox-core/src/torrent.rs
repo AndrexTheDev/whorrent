@@ -33,14 +33,23 @@ pub const MAGNET_BODY_LEN: usize = CONTENT_ID_LEN + SECRET_LEN;
 pub const MAGNET_LENGTH_DIGITS: usize = 4;
 /// Default chunk size (256 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+/// Length of the identifier of the public network that a content may carry.
+///
+/// A public identifier is 20 bytes wide (the `btih` field of a magnet link),
+/// and the alias keeps that width so that no public form has to be hashed a
+/// second time to fit.
+pub const ALIAS_LEN: usize = 20;
 /// Version of the descriptor format.
 ///
-/// Version 3 binds the whole chunk plan — the index and the length of every
-/// chunk — into the content id.  Version 2 carried the SHA3-512 digests but
+/// Version 4 binds the public alias of the content, when it has one, into
+/// the content id next to the chunk plan.  Version 3 binds the whole chunk
+/// plan — the index and the length of every chunk — but not the alias, so
+/// two contents that name the same public identifier could not be told
+/// apart by their content id.  Version 2 carried the SHA3-512 digests but
 /// hashed only the digests into the content id, so a provider could change
 /// the lengths of the chunks without invalidating the content id.  Version 1
 /// carried the SHA3-256 digests and is not compatible with it.
-pub const DESCRIPTOR_VERSION: u32 = 3;
+pub const DESCRIPTOR_VERSION: u32 = 4;
 
 /// The scheme token of a magnet link, including the length of its body.
 pub fn magnet_scheme() -> String {
@@ -436,8 +445,64 @@ pub struct TorrentDescriptor {
     /// Content id.
     #[serde(with = "crate::crypto::digest")]
     pub info_hash: [u8; CONTENT_ID_LEN],
+    /// The identifier of the content in the public network, when a public
+    /// magnet link is the way the user found it.
+    ///
+    /// The alias is part of the descriptor, and therefore part of the
+    /// content id: a provider that claims an alias cannot do so for a
+    /// content whose id names another alias.  A content of the overlay that
+    /// was never mapped from a public link has no alias.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "alias_opt")]
+    pub alias: Option<[u8; ALIAS_LEN]>,
     /// Chunk list.
     pub chunks: Vec<ChunkDescriptor>,
+}
+
+/// Serde support for the optional public alias.
+///
+/// The alias is an optional field of a document that also exists in older
+/// versions: a descriptor of version 3 has none, and one of version 4 may
+/// have none as well.  The field travels as a list of bytes like the
+/// digests, and its absence is written as a missing field rather than as a
+/// null, so that a document of a version without the alias stays readable.
+mod alias_opt {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialise the alias.
+    pub fn serialize<S: Serializer>(
+        value: &Option<[u8; super::ALIAS_LEN]>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            Some(alias) => {
+                let slice: &[u8] = alias;
+                slice.serialize(serializer)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Deserialise the alias.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<[u8; super::ALIAS_LEN]>, D::Error> {
+        let bytes = Option::<Vec<u8>>::deserialize(deserializer)?;
+        match bytes {
+            None => Ok(None),
+            Some(bytes) => {
+                if bytes.len() != super::ALIAS_LEN {
+                    return Err(serde::de::Error::custom(format!(
+                        "a public alias has {} bytes, it has {}",
+                        bytes.len(),
+                        super::ALIAS_LEN
+                    )));
+                }
+                let mut alias = [0u8; super::ALIAS_LEN];
+                alias.copy_from_slice(&bytes);
+                Ok(Some(alias))
+            }
+        }
+    }
 }
 
 impl TorrentDescriptor {
@@ -488,6 +553,20 @@ impl TorrentDescriptor {
         material.extend_from_slice(&self.chunk_size.to_be_bytes());
         material.extend_from_slice(&self.size.to_be_bytes());
         material.extend_from_slice(self.name.as_bytes());
+        // The public alias is part of the commitment.  A content that is
+        // reachable under a public identifier has an id of its own, and a
+        // provider cannot slap another alias onto it: the id would change
+        // and the magnet link of the content would not open it any more.
+        // The presence of the alias is bound as well, so that a content
+        // without one is not the same commitment as a content whose alias
+        // is all zeroes.
+        match &self.alias {
+            None => material.push(0),
+            Some(alias) => {
+                material.push(1);
+                material.extend_from_slice(alias);
+            }
+        }
         sha3_512(&material)
     }
 
@@ -501,6 +580,16 @@ impl TorrentDescriptor {
     pub fn validate(&self) -> Result<()> {
         if self.chunk_size == 0 {
             return Err(Error::Protocol("the descriptor has no chunk size".into()));
+        }
+        // The alias is part of the content id, so a descriptor that carries
+        // one has to carry it in the only shape that the id is computed
+        // over: a fixed width identifier.
+        if let Some(alias) = &self.alias {
+            if alias == &[0u8; ALIAS_LEN] {
+                return Err(Error::Protocol(
+                    "the descriptor names an empty public alias".into(),
+                ));
+            }
         }
         if self.chunks.is_empty() {
             // A content without a chunk is empty, that is the only plan that
@@ -565,10 +654,28 @@ impl TorrentDescriptor {
             size: payload.len() as u64,
             chunk_size,
             info_hash: [0u8; CONTENT_ID_LEN],
+            alias: None,
             chunks,
         };
         descriptor.info_hash = descriptor.compute_info_hash();
         descriptor
+    }
+
+    /// Name the public identifier that this content is reachable under.
+    ///
+    /// The alias becomes part of the content id, so this has to happen
+    /// before the content is announced: a descriptor whose alias changes
+    /// afterwards no longer opens under the content id that the index and
+    /// the magnet links name.
+    pub fn with_alias(mut self, alias: [u8; ALIAS_LEN]) -> Self {
+        self.alias = Some(alias);
+        self.info_hash = self.compute_info_hash();
+        self
+    }
+
+    /// Whether the descriptor names the given public identifier.
+    pub fn claims_alias(&self, alias: &[u8; ALIAS_LEN]) -> bool {
+        self.alias.as_ref() == Some(alias)
     }
 }
 
@@ -938,5 +1045,51 @@ mod tests {
         assert_eq!(wiped.len(), 2, "both copies of the key are wiped before the failure");
         assert!(wiped.iter().all(|key| key.len() == 32));
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn the_public_alias_is_part_of_the_content_id() {
+        // Roadmap 2.2: a user who knows a content by its public identifier
+        // has to be able to ask for it by that name.  The alias is carried
+        // by the descriptor, and it is covered by the content id, so a
+        // provider cannot claim an alias for a content whose id names
+        // another one.
+        let alias = [0x11u8; ALIAS_LEN];
+        let plain = TorrentDescriptor::from_bytes("a documentary", b"the payload of the content", 8);
+        let named = plain.clone().with_alias(alias);
+        assert!(plain.alias.is_none());
+        assert_eq!(named.alias, Some(alias));
+        assert!(named.claims_alias(&alias));
+        assert!(!named.claims_alias(&[0x22u8; ALIAS_LEN]));
+        // The alias is in the commitment: the id of a named content is not
+        // the id of the content without the name.
+        assert_ne!(named.info_hash, plain.info_hash);
+        assert_eq!(named.info_hash, named.compute_info_hash());
+        assert!(named.verify_content_id(&named.info_hash).is_ok());
+        // A provider cannot move the alias of one content onto another: the
+        // id of that content would change, and the magnet link that names
+        // the original id no longer opens it.
+        let mut stolen = plain.clone();
+        stolen.alias = Some(alias);
+        assert!(
+            stolen.verify_content_id(&plain.info_hash).is_err(),
+            "a descriptor that claims an alias without covering it is refused"
+        );
+        // The same content with the same alias has the same id, and a
+        // content without an alias is not the same commitment as a content
+        // whose alias is all zeroes.
+        assert_eq!(named.info_hash, plain.clone().with_alias(alias).info_hash);
+        assert_ne!(
+            plain.info_hash,
+            plain.clone().with_alias([0u8; ALIAS_LEN]).info_hash
+        );
+        // The empty alias is refused: it is not a public identifier.
+        let error = plain
+            .clone()
+            .with_alias([0u8; ALIAS_LEN])
+            .validate()
+            .expect_err("an empty alias is not an identifier");
+        assert!(error.to_string().contains("empty public alias"));
+        named.validate().expect("a named content is a valid descriptor");
     }
 }
