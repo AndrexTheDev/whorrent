@@ -592,18 +592,31 @@ the part that needs the engine.
 ### 2.4 The traffic of the overlay leaks the number of the chunks
 
 The frames are padded and the packets have a fixed size, but the number
-of the packets still leaks how many chunks a transfer has, and the size
-of the answer of the descriptor leaks the size of the content.  An
-observer that counts the packets of a session learns the shape of the
-transfer.
+of the packets still leaks how many chunks a transfer has.  The size of
+the answer of the descriptor no longer names the size of the content: the
+blob is padded to a fixed step (see "What is there").
 
 **What it needs.**  Cover traffic: the client sends packets that carry no
 content, so that the number of the packets of a session does not describe
 the transfer that is running inside it.
 
-**How it is proved.**  A scenario that counts the packets of two
-transfers of a different size and shows that the count of the packets is
-the same.
+**What is there.**  The answer of a descriptor no longer describes the
+content.  A descriptor is sealed into a plaintext that is padded with
+random bytes up to the next step of `DESCRIPTOR_PADDING_STEP` (4 KiB); the
+first four bytes of the plaintext carry the length of the JSON document,
+so the client does not have to search for its end, and a blob of the older,
+unpadded format is still opened.  Two plans that fall into the same step
+produce an answer of exactly the same length.  The blob never grows by more
+than one step, so a plan that is bigger than a step still shows which step
+it falls into — the answer names the size class of the content, not its
+exact size — and a padding that grew with the content would defeat the
+bound of the registry.
+
+**What it still needs.**  The number of the packets of a transfer is still
+what it was: every chunk of a transfer is one request and one answer, so
+an observer that counts them learns how many chunks a transfer has.  Cover
+traffic, and with it the scenario that compares two transfers of a
+different size, is not built.
 
 ---
 
