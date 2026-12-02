@@ -336,6 +336,48 @@ fn wipe_request_payload(payload: &mut RequestPayload) {
 // Tests may inspect the live allocations after wiping, before they are freed.
 #[cfg(test)]
 thread_local! {
+    pub(crate) static WIPED_REPLY_PATHS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe the description of a hop of a reply path.
+fn wipe_hop(node_id: &mut NodeId, public_key: &mut [u8; 32], addr: &mut NodeAddr) {
+    node_id.0.zeroize();
+    public_key.zeroize();
+    addr.host.zeroize();
+    addr.port.zeroize();
+    #[cfg(test)]
+    WIPED_REPLY_PATHS.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(node_id.0.to_vec());
+        }
+    });
+}
+
+/// Wipe a reply path that is no longer needed.
+///
+/// The reply path of a request ends at the sender: it is the list of the
+/// nodes that the answer travels through, and the last of them is the
+/// node that asked.  A node that answered a request - or that refused
+/// it - must not remember who asked, so the path is wiped as soon as the
+/// handling is done with it, whatever the handling decided.  This covers
+/// the owned copy of the node; the sender announced the path, and the
+/// relays of it see their neighbours while the answer travels.
+fn wipe_reply_path(path: &mut [NodeInfo]) {
+    for hop in path {
+        wipe_hop(&mut hop.node_id, &mut hop.public_key, &mut hop.addr);
+    }
+}
+
+/// Wipe the route hops that were built from a reply path.
+fn wipe_route_hops(hops: &mut [RouteHop]) {
+    for hop in hops {
+        wipe_hop(&mut hop.node_id, &mut hop.public_key, &mut hop.addr);
+    }
+}
+
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
     pub(crate) static WIPED_INBOUND: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1219,11 +1261,16 @@ impl Node {
                 wire_version,
             };
             let sent = self.send_message(hops, &envelope);
-            // The clone of the payload that travelled inside the envelope
-            // is wiped whatever the sending decided: the scalars of a
-            // blind query must not linger in a dropped envelope.
-            if let Message::Request { payload, .. } = &mut envelope {
+            // The clones that travelled inside the envelope are wiped
+            // whatever the sending decided: the scalars of a blind query
+            // and the reply path that ends at this node must not linger
+            // in a dropped envelope.
+            if let Message::Request {
+                payload, reply_path, ..
+            } = &mut envelope
+            {
                 wipe_request_payload(payload);
+                wipe_reply_path(reply_path);
             }
             if let Err(error) = sent {
                 last_error = error;
@@ -1573,9 +1620,9 @@ impl Node {
         match message {
             Message::Request {
                 session_pub,
-                reply_path,
+                mut reply_path,
                 request_id,
-                payload,
+                mut payload,
                 wire_version,
             } => {
                 // Answering reveals that this node is alive and
@@ -1587,6 +1634,10 @@ impl Node {
                 if !self.config.allow_answering {
                     let mut stats = crate::guard::lock(&self.stats);
                     stats.answers_refused += 1;
+                    // The request is not answered: the node forgets who
+                    // asked, and the sensitive parts of the payload.
+                    wipe_request_payload(&mut payload);
+                    wipe_reply_path(&mut reply_path);
                     return Ok(());
                 }
                 // The reply path is part of the message and therefore chosen
@@ -1596,6 +1647,10 @@ impl Node {
                 // burn the cpu of this node.  A request with such a path is
                 // malformed and is dropped without an answer.
                 if reply_path.len() > MAX_REPLY_PATH {
+                    // The request is malformed: the node forgets who
+                    // asked, and the sensitive parts of the payload.
+                    wipe_request_payload(&mut payload);
+                    wipe_reply_path(&mut reply_path);
                     return Err(Error::Protocol(format!(
                         "the reply path has {} hops, at most {} are allowed",
                         reply_path.len(),
@@ -1614,7 +1669,15 @@ impl Node {
                 // is used: the table is written by the directory, the
                 // message is written by the peer.  A hop that is not in the
                 // table is refused with a reason.
-                let reply_path = self.resolve_reply_path(reply_path)?;
+                let mut reply_path = match self.resolve_reply_path(reply_path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        // The path itself was already wiped by the
+                        // refusal; the payload is wiped here.
+                        wipe_request_payload(&mut payload);
+                        return Err(error);
+                    }
+                };
                 // A peer that announces the compact format gets a compact
                 // answer, a peer of the first protocol version gets the
                 // JSON document it understands.
@@ -1638,6 +1701,8 @@ impl Node {
                 let result =
                     self.send_response(&reply_path, &reply.0, &session_key, request_id, compact);
                 wipe_key_material(&mut session_key);
+                // The answer is on its way: the node forgets who asked.
+                wipe_reply_path(&mut reply_path);
                 result
             }
             _ => Ok(()),
@@ -1678,6 +1743,10 @@ impl Node {
                     let mut stats = crate::guard::lock(&self.stats);
                     stats.reply_paths_refused += 1;
                 }
+                // The node does not answer: it forgets who asked.  The
+                // id of the first hop was copied before the wipe, so the
+                // error still names it.
+                wipe_reply_path(&mut reply_path);
                 Err(Error::Protocol(format!(
                     "the first hop of the reply path is not a node of the network: {first}"
                 )))
@@ -1925,7 +1994,7 @@ impl Node {
                 self.pad_size(),
             )?
         };
-        let hops: Vec<RouteHop> = reply_path
+        let mut hops: Vec<RouteHop> = reply_path
             .iter()
             .map(|info| RouteHop {
                 node_id: info.node_id,
@@ -1940,8 +2009,15 @@ impl Node {
             let mut stats = crate::guard::lock(&self.stats);
             stats.messages_sent += 1;
         }
+        let mut result = Ok(());
         for padded in frames {
-            let onion = wrap_onion(&hops, &padded)?;
+            let onion = match wrap_onion(&hops, &padded) {
+                Ok(onion) => onion,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
             {
                 let mut stats = crate::guard::lock(&self.stats);
                 stats.packets_sent += 1;
@@ -1951,7 +2027,11 @@ impl Node {
             }
             self.net.send(&hops[0].addr, &onion);
         }
-        Ok(())
+        // The hops were built from the reply path of the request: they
+        // name the node that asked, and they are wiped as soon as the
+        // answer is on its way, whatever the sending decided.
+        wipe_route_hops(&mut hops);
+        result
     }
 }
 
@@ -1960,7 +2040,23 @@ mod tests {
     use super::*;
     use crate::net::SimNetwork;
 
-    fn build_node(network: &SimNetwork, seed: u8) -> Arc<Node> {
+    /// The configuration of a node in the simulated network.  Sender
+    /// disclosure, relaying and answering are enabled for the test network
+    /// only.
+    fn test_config() -> NodeConfig {
+        NodeConfig {
+            padding: PaddingPolicy::None,
+            latency: LatencyPolicy::Immediate,
+            safety_hops: 0,
+            private_hops: 1,
+            request_timeout: Duration::from_secs(2),
+            allow_sender_disclosure: true, // simulated test network
+            allow_relaying: true,          // simulated test network
+            allow_answering: true,         // simulated test network
+        }
+    }
+
+    fn build_node_with(network: &SimNetwork, seed: u8, config: NodeConfig) -> Arc<Node> {
         let handle = network.create_node("127.0.0.1");
         let addr = handle.my_addr();
         let mut node_seed = [0u8; 32];
@@ -1969,20 +2065,15 @@ mod tests {
             Node::new(
                 Arc::new(handle) as Arc<dyn Net>,
                 addr,
-                NodeConfig {
-                    padding: PaddingPolicy::None,
-                    latency: LatencyPolicy::Immediate,
-                    safety_hops: 0,
-                    private_hops: 1,
-                    request_timeout: Duration::from_secs(2),
-                    allow_sender_disclosure: true, // simulated test network
-                    allow_relaying: true,          // simulated test network
-                    allow_answering: true,         // simulated test network
-                },
+                config,
                 node_seed,
             )
             .unwrap(),
         )
+    }
+
+    fn build_node(network: &SimNetwork, seed: u8) -> Arc<Node> {
+        build_node_with(network, seed, test_config())
     }
 
     /// Seal a route for the directory the way a publisher does.
@@ -3078,8 +3169,18 @@ mod tests {
     /// The pump drives the network of both nodes while a request is
     /// pending, exactly like the background worker of a real client.
     fn build_pair(network: &SimNetwork) -> (Arc<Node>, Arc<Node>) {
-        let client = build_node(network, 41);
-        let server = build_node(network, 42);
+        build_pair_with(network, test_config(), test_config())
+    }
+
+    /// Two nodes that can talk to each other, each with its own
+    /// configuration.
+    fn build_pair_with(
+        network: &SimNetwork,
+        client_config: NodeConfig,
+        server_config: NodeConfig,
+    ) -> (Arc<Node>, Arc<Node>) {
+        let client = build_node_with(network, 41, client_config);
+        let server = build_node_with(network, 42, server_config);
         // The two nodes know each other: the first hop of the reply path
         // is the only hop that the receiver sends a packet to, and a hop
         // that is not a node of the network is refused.  A client of the
@@ -3508,6 +3609,87 @@ mod tests {
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
         // The sessions table gave its entry back when the answer arrived.
         assert!(crate::guard::lock(&client.sessions).is_empty());
+    }
+
+    #[test]
+    fn an_answered_request_forgets_who_asked() {
+        // The reply path of a request ends at the node that asked: its
+        // last hop names the sender.  The path is wiped on every copy that
+        // the two nodes hold - the clone inside the envelope of the sender,
+        // the parsed path of the node that answered, and the route hops it
+        // built from the path to send the answer.  The caller still gets
+        // its answer.
+        let network = SimNetwork::new([75u8; 32]);
+        let (client, server) = build_pair(&network);
+        // Only the server is known: the single private hop of the reply
+        // path is exactly one path ending at the client.
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        WIPED_REPLY_PATHS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let response = client
+            .request(&hops, RequestPayload::DirectoryPing, Duration::from_secs(2))
+            .expect("the request is answered");
+        assert!(matches!(
+            response,
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            }
+        ));
+        let wiped = WIPED_REPLY_PATHS.with(|watch| watch.borrow_mut().take().unwrap());
+        // One attempt suffices: the sender wipes the path of its envelope,
+        // the answering node the parsed path and the hops of its answer.
+        assert_eq!(wiped.len(), 1 + 1 + 1, "every copy of the path is wiped");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        assert_eq!(server.stats().answers_refused, 0);
+    }
+
+    #[test]
+    fn a_refused_request_forgets_who_asked() {
+        // A node that refuses to answer drops the request, and it forgets
+        // who asked as well: the parsed reply path is wiped on every
+        // refusal, just like on the path that answers.
+        let network = SimNetwork::new([76u8; 32]);
+        let mut refusing = test_config();
+        refusing.allow_answering = false;
+        let (client, server) = build_pair_with(&network, test_config(), refusing);
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        WIPED_REPLY_PATHS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        client
+            .request(&hops, RequestPayload::DirectoryPing, Duration::from_millis(300))
+            .expect_err("the node refuses to answer");
+        let wiped = WIPED_REPLY_PATHS.with(|watch| watch.borrow_mut().take().unwrap());
+        // Every attempt of the sender wipes its envelope path, and every
+        // attempt is refused with the parsed path wiped: three attempts.
+        assert_eq!(wiped.len(), 3 + 3, "every copy of the path is wiped");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        assert_eq!(
+            server.stats().answers_refused,
+            3,
+            "every attempt of the sender is refused"
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_reply_path_is_wiped_before_the_refusal() {
+        // A reply path whose first hop is not in the routing table is
+        // refused, and the refusal wipes the path: the node does not keep
+        // the description of a peer that named an unknown neighbour.
+        let network = SimNetwork::new([77u8; 32]);
+        let node = build_node(&network, 1);
+        let unknown = build_node(&network, 2);
+        let path = vec![NodeInfo {
+            node_id: unknown.identity.node_id,
+            public_key: unknown.identity.info.public_key,
+            addr: unknown.identity.info.addr.clone(),
+        }];
+        WIPED_REPLY_PATHS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let error = node
+            .resolve_reply_path(path)
+            .expect_err("the hop is unknown");
+        assert!(error.to_string().contains("not a node of the network"));
+        let wiped = WIPED_REPLY_PATHS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 1);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     #[test]
