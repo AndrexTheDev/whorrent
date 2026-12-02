@@ -299,6 +299,43 @@ fn wipe_chunk(data: &mut [u8]) {
 // Tests may inspect the live allocations after wiping, before they are freed.
 #[cfg(test)]
 thread_local! {
+    pub(crate) static WIPED_MESSAGES: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe a sensitive part of a message.
+///
+/// The scalars of a blind query name the bucket or the slot of the index
+/// when they are combined, the answer of a shard names it when it is
+/// combined with the query, and the secret of a descriptor is the magnet
+/// secret itself.  They are wiped as soon as their work is done, whatever
+/// the handling decided.  This covers owned message fields only; it cannot
+/// cover copies that the serialization or the transport made.
+fn wipe_message_part(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_MESSAGES.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
+
+/// Wipe the sensitive parts of a request payload.
+///
+/// The payload of a request was handed over by the caller or parsed from
+/// the wire: the node owns the value and wipes the scalars of a blind
+/// query as soon as the handling is done.  The other payloads carry
+/// ciphertext, public information or fixed size proofs that derive from
+/// the magnet secret without being it.
+fn wipe_request_payload(payload: &mut RequestPayload) {
+    if let RequestPayload::BlindQuery { scalars, .. } = payload {
+        wipe_message_part(scalars);
+    }
+}
+
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
     pub(crate) static WIPED_INBOUND: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -350,7 +387,7 @@ fn wipe_inbound_buffer(data: &mut [u8]) {
 struct WipeResponse(Message);
 
 impl WipeResponse {
-    fn wipe_chunks(&mut self) {
+    fn wipe_owned_parts(&mut self) {
         match &mut self.0 {
             Message::Response { payload: ResponsePayload::Chunk { data, .. }, .. } => {
                 wipe_chunk(data);
@@ -360,6 +397,18 @@ impl WipeResponse {
                     wipe_chunk(&mut chunk.data);
                 }
             }
+            // The answer of a blind query names the slot that the client
+            // asked for as soon as it is combined with the query.
+            Message::Response { payload: ResponsePayload::BlindAnswer { answer }, .. } => {
+                wipe_message_part(answer);
+            }
+            // The secret of a descriptor is the magnet secret itself; the
+            // blob is ciphertext and stays untouched.
+            Message::Response { payload: ResponsePayload::Descriptor { secret, .. }, .. } => {
+                if let Some(secret) = secret {
+                    wipe_message_part(secret);
+                }
+            }
             _ => {}
         }
     }
@@ -367,7 +416,7 @@ impl WipeResponse {
 
 impl Drop for WipeResponse {
     fn drop(&mut self) {
-        self.wipe_chunks();
+        self.wipe_owned_parts();
     }
 }
 
@@ -1113,7 +1162,7 @@ impl Node {
     fn request_version(
         &self,
         hops: &[RouteHop],
-        payload: RequestPayload,
+        mut payload: RequestPayload,
         timeout: Duration,
         wire_version: u8,
     ) -> Result<Message> {
@@ -1121,11 +1170,16 @@ impl Node {
         // Refuse before creating session state, constructing an envelope,
         // invoking a pump, or handing any packet to the transport.
         if !self.config.allow_sender_disclosure {
+            // The payload was handed over with the request: its sensitive
+            // parts are wiped before it is released, like on every other
+            // path the request can take.
+            wipe_request_payload(&mut payload);
             return Err(Error::Unsupported(
                 "the reply path exposes the sender's node identity and advertised address; enable allow_sender_disclosure only if you accept this risk".into(),
             ));
         }
         if hops.is_empty() {
+            wipe_request_payload(&mut payload);
             return Err(Error::InvalidArgument("a request needs at least one hop".into()));
         }
         let request_id = self.allocate_request_id();
@@ -1157,14 +1211,21 @@ impl Node {
             // it is never a relay.
             let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
             let reply_path = self.build_reply_path(self.config.private_hops, &forward);
-            let envelope = Message::Request {
+            let mut envelope = Message::Request {
                 session_pub: ephemeral.public(),
                 reply_path,
                 request_id,
                 payload: payload.clone(),
                 wire_version,
             };
-            if let Err(error) = self.send_message(hops, &envelope) {
+            let sent = self.send_message(hops, &envelope);
+            // The clone of the payload that travelled inside the envelope
+            // is wiped whatever the sending decided: the scalars of a
+            // blind query must not linger in a dropped envelope.
+            if let Message::Request { payload, .. } = &mut envelope {
+                wipe_request_payload(payload);
+            }
+            if let Err(error) = sent {
                 last_error = error;
                 continue;
             }
@@ -1174,6 +1235,9 @@ impl Node {
                         .remove(&request_id);
                     crate::guard::lock(&self.sessions)
                         .remove(&request_id);
+                    // The payload was handed over with the request: the
+                    // copy of the node is wiped before it is released.
+                    wipe_request_payload(&mut payload);
                     return Ok(message);
                 }
                 Err(error) => {
@@ -1186,6 +1250,9 @@ impl Node {
             .remove(&request_id);
         crate::guard::lock(&self.sessions)
             .remove(&request_id);
+        // The payload was handed over with the request: the copy of the
+        // node is wiped before it is released.
+        wipe_request_payload(&mut payload);
         Err(last_error)
     }
 
@@ -1618,8 +1685,19 @@ impl Node {
         }
     }
 
-    fn handle_request(&self, session_key: &[u8; 32], payload: RequestPayload) -> Result<ResponsePayload> {
-        match &payload {
+    /// Handle the payload of a request and wipe its sensitive parts before
+    /// they are released, whatever the handling decided.
+    fn handle_request(&self, session_key: &[u8; 32], mut payload: RequestPayload) -> Result<ResponsePayload> {
+        let result = self.handle_request_inner(session_key, &payload);
+        // The scalars of a blind query name the bucket or the slot of the
+        // index when they are combined: the copy of the node is wiped as
+        // soon as the handling is done with it.
+        wipe_request_payload(&mut payload);
+        result
+    }
+
+    fn handle_request_inner(&self, session_key: &[u8; 32], payload: &RequestPayload) -> Result<ResponsePayload> {
+        match payload {
             RequestPayload::PublishRoute { route_id, blob } => {
                 if self.directory().is_none() {
                     return Err(Error::InvalidArgument("this node is not a directory".into()));
@@ -2840,6 +2918,115 @@ mod tests {
         drop(receiver);
         let wiped = WIPED_CHUNKS.with(|watch| watch.borrow_mut().take().unwrap());
         assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 6]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    /// A shard that answers every blind query with a fixed transformation.
+    struct EchoShard;
+
+    impl RequestHandler for EchoShard {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            match payload {
+                RequestPayload::BlindQuery { scalars, .. } => Ok(ResponsePayload::BlindAnswer {
+                    answer: scalars.iter().map(|scalar| scalar ^ 0xFF).collect(),
+                }),
+                other => Err(Error::Unsupported(format!("{other:?}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn a_blind_query_leaves_no_scalars_or_answers_behind() {
+        // The scalars of a blind query name the bucket or the slot of the
+        // index when they are combined, and the answer of the shard names
+        // it when it is combined with the query.  The copies of the
+        // overlay are wiped: the clone inside the envelope of the sender,
+        // the payload that was handed over, the parsed copy of the shard
+        // and the answer that the shard built.  The answer that the
+        // caller receives stays intact.
+        let network = SimNetwork::new([73u8; 32]);
+        let (client, server) = build_pair(&network);
+        server.set_handler(Arc::new(EchoShard));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        let scalars = vec![0xA5u8; 24];
+        WIPED_MESSAGES.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let response = client
+            .request(
+                &hops,
+                RequestPayload::BlindQuery {
+                    kind: 2,
+                    scalars: scalars.clone(),
+                },
+                Duration::from_secs(2),
+            )
+            .expect("the query is answered");
+        match response {
+            Message::Response {
+                payload: ResponsePayload::BlindAnswer { answer },
+                ..
+            } => {
+                assert_eq!(
+                    answer,
+                    scalars.iter().map(|scalar| scalar ^ 0xFF).collect::<Vec<_>>()
+                );
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        let wiped = WIPED_MESSAGES.with(|watch| watch.borrow_mut().take().unwrap());
+        // The clone of the sender, the copy of the shard, the answer of
+        // the shard and the payload that was handed over.
+        assert_eq!(wiped.len(), 4);
+        assert!(wiped.iter().all(|part| part.len() == scalars.len()));
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_refused_blind_query_wipes_its_scalars() {
+        // A query that announces more scalars than the protocol allows is
+        // refused, and the refusal wipes the scalars like every other path
+        // that the payload takes through the node.
+        let network = SimNetwork::new([74u8; 32]);
+        let node = build_node(&network, 1);
+        let scalars = vec![0x5Au8; crate::discovery::MAX_BLIND_SCALARS + 1];
+        WIPED_MESSAGES.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let error = node
+            .handle_request(&[0u8; 32], RequestPayload::BlindQuery { kind: 2, scalars })
+            .expect_err("the query is too large");
+        assert!(
+            error.to_string().contains("at most"),
+            "unexpected error: {error}"
+        );
+        let wiped = WIPED_MESSAGES.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 1);
+        assert_eq!(wiped[0].len(), crate::discovery::MAX_BLIND_SCALARS + 1);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn undeliverable_responses_wipe_blind_answers_and_descriptor_secrets() {
+        // The answer of a blind query and the secret of a descriptor are
+        // wiped when no requester is waiting: the answer names the slot
+        // the client asked for, the secret is the magnet secret itself.
+        // The blob of the descriptor is ciphertext and stays untouched.
+        WIPED_MESSAGES.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        deliver_response(None, Message::Response {
+            request_id: 1,
+            payload: ResponsePayload::BlindAnswer { answer: vec![7u8; 11] },
+        });
+        deliver_response(None, Message::Response {
+            request_id: 2,
+            payload: ResponsePayload::Descriptor {
+                blob: vec![0xCCu8; 9],
+                secret: Some([9u8; 20]),
+            },
+        });
+        let wiped = WIPED_MESSAGES.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![11, 20]);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
