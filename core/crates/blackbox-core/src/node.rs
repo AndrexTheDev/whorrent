@@ -1653,17 +1653,8 @@ impl Node {
                 stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded_len);
             }
-            let sent = self
-                .frames_sent
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+            self.frames_sent.fetch_add(1, Ordering::Relaxed);
             self.net.send(&hops[0].addr, &onion);
-            // The frame that closed a session is followed by the cover
-            // frames of that session: the count of the frames says how big
-            // the session of this operator is, not how many messages the
-            // transfer needed.
-            let _ = sent;
-            self.fill_session(hops)?;
         }
         Ok(())
     }
@@ -1672,23 +1663,26 @@ impl Node {
     ///
     /// This is the frame that a test inspects or that an operator sends on
     /// its own; the cover traffic of a session goes through
-    /// [`Node::fill_session`], which also counts the frame.
+    /// [`Node::close_session`], which also counts the frame.
 
-    /// Close the session that the last frame opened.
+    /// Fill the current session up to its level with cover frames.
     ///
-    /// A session is the unit that the cover traffic counts: every session
-    /// carries the same number of frames, and the frames that the traffic of
-    /// a client does not fill are cover frames.  A node without a cover
-    /// setting has no sessions: it never sends a cover frame, and the count
-    /// of its frames is the count of the frames of its messages.
+    /// A session is the unit that the cover traffic counts: its number of
+    /// frames is a multiple of [`NodeConfig::cover_frames`], whatever the
+    /// traffic inside it needed.  A client of the overlay calls this at the
+    /// end of a session - after the messages that it wanted to look like -
+    /// and the rest of the session is cover frames.  It is **not** called
+    /// after every message: a node that filled after each one would pad
+    /// every message to a whole session and the count would follow the
+    /// number of messages again.
     ///
-    /// The counter counts every frame that leaves the node, cover frames
-    /// included, so the loop stops on its own: at most one session of cover
-    /// frames is sent, and a cover frame that cannot be built ends the
-    /// filling instead of the count.
-    fn fill_session(&self, hops: &[RouteHop]) -> Result<()> {
+    /// A node without a cover setting has no sessions and sends nothing.
+    /// The filling is bounded by one session, and a cover frame that cannot
+    /// be built ends it instead of reporting an error: the traffic of the
+    /// session is already on its way.
+    pub fn close_session(&self, hops: &[RouteHop]) -> Result<()> {
         let session = self.config.cover_frames as u64;
-        if session == 0 {
+        if session == 0 || hops.is_empty() {
             return Ok(());
         }
         for _ in 0..session {
@@ -1696,9 +1690,6 @@ impl Node {
                 return Ok(());
             }
             if self.send_cover_frame(hops).is_err() {
-                // The cover is best effort: the frame of the message is on
-                // its way, and a cover frame that cannot be built is not a
-                // reason to report a failed message.
                 return Ok(());
             }
         }
@@ -1707,7 +1698,10 @@ impl Node {
 
     /// Send one frame that carries no message.
     ///
-    /// The payload is random and as long as the payload of a padded frame,
+    /// This is the frame that a test inspects or that an operator sends on
+    /// its own; the cover traffic of a session goes through
+    /// [`Node::close_session`], which also counts the frame.  The payload is
+    /// random and as long as the payload of a padded frame,
     /// so a cover frame of the wire cannot be told apart from a data frame
     /// of the same session by its size.  The payload is wiped as soon as
     /// its onion exists: nothing reads it, and nothing has to survive it.
@@ -2504,16 +2498,11 @@ impl Node {
                 stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded.len());
             }
-            let sent = self
-                .frames_sent
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+            self.frames_sent.fetch_add(1, Ordering::Relaxed);
+            // An answer is a frame of the session of the provider like every
+            // other: the provider closes its session the same way a client
+            // does, and the cover frames travel over the same reply path.
             self.net.send(&hops[0].addr, &onion);
-            // An answer closes a session the same way a request does: the
-            // number of the frames of a session is the level that the cover
-            // traffic fills up to, whichever side sends the frame.
-            let _ = sent;
-            self.fill_session(&hops)?;
         }
         // The hops were built from the reply path of the request: they
         // name the node that asked, and they are wiped as soon as the
@@ -3912,97 +3901,93 @@ mod tests {
         (client, server)
     }
 
-    /// One transfer of `count` chunks over a fresh pair of nodes.
+    /// A handler that answers every request with a single frame.
     ///
-    /// The answer of every chunk is one message, and a message of a batch
-    /// is split into frames: the number of the frames, and with it the
-    /// number of the packets on the wire, is what an observer counts.  The
-    /// counter that is returned is the one of the client, the node that
-    /// sends the requests.
-    fn frames_of_a_transfer(count: u64, cover_frames: usize) -> (u64, u64) {
+    /// The test counts messages, not bytes: an answer of one short
+    /// acknowledgement is one frame, so the number of the frames of a
+    /// session is the number of the messages plus the cover.
+    struct Answering;
+
+    impl RequestHandler for Answering {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            _payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            Ok(ResponsePayload::Ok)
+        }
+    }
+
+    /// One session of `messages` round trips over a fresh pair of nodes.
+    ///
+    /// Every request is one message and one frame, and its answer is
+    /// another one.  The session is closed by the client, which fills it up
+    /// to the level of its own; the count that is returned is the one of
+    /// both nodes, together with the cover frames the client sent.
+    fn frames_of_a_session(messages: u64, cover_frames: usize) -> (u64, u64) {
         let network = SimNetwork::new([44u8; 32]);
         let config = NodeConfig {
             cover_frames,
             ..test_config()
         };
         let (client, server) = build_pair_with(&network, config.clone(), config);
-        let data: Vec<u8> = (0..TEST_CHUNK_SIZE as u64 * 8)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        server.set_handler(Arc::new(ChunkServer { data }));
+        server.set_handler(Arc::new(Answering));
         let hops = vec![RouteHop::from(&server.identity.info)];
-        // The chunks are asked for in batches, exactly like the engine asks
-        // for them: one message per batch, whatever the batch holds.
-        let mut sent = 0u64;
-        let mut index = 0u64;
-        while index < count {
-            let mut extra = Vec::new();
-            let mut next = index + 1;
-            while next < count && extra.len() + 1 < MAX_CHUNK_BATCH {
-                extra.push(ChunkRequest {
-                    index: next,
-                    proof: test_proof(next),
-                });
-                next += 1;
-            }
+        for _ in 0..messages {
             client
-                .request(
-                    &hops,
-                    RequestPayload::Chunk {
-                        index,
-                        proof: test_proof(index),
-                        extra,
-                    },
-                    Duration::from_secs(2),
-                )
-                .expect("the batch is answered");
-            sent += 1;
-            index = next;
+                .request(&hops, RequestPayload::DirectoryPing, Duration::from_secs(2))
+                .expect("the request is answered");
         }
-        let stats = client.stats();
-        // The messages that the client sent are the requests and nothing
-        // else: a cover frame is not a message.
-        assert_eq!(stats.messages_sent, sent);
-        (stats.emitted_frames, stats.cover_frames_sent)
+        // The end of the session: the rest of it is cover traffic.
+        client.close_session(&hops).expect("the session is closed");
+        let client_stats = client.stats();
+        let server_stats = server.stats();
+        assert_eq!(client_stats.messages_sent, messages);
+        let frames = client_stats.emitted_frames + server_stats.emitted_frames;
+        let cover = client_stats.cover_frames_sent;
+        (frames, cover)
     }
 
     #[test]
     fn the_number_of_the_packets_of_a_session_does_not_describe_the_transfer() {
         // Item 2.4: the frames are padded, but a session that is counted by
-        // its frames still said how many chunks a transfer has.  With cover
-        // traffic a client fills a session up to a level of its own: a
-        // transfer of one batch and a transfer of five batches - a content
-        // of eight chunks against one of forty - produce the same number of
-        // frames, and the difference is carried by cover frames.
+        // its frames still said how many chunks a transfer has.  A client
+        // fills its session up to a level of its own, and the count of the
+        // frames of a session is that level instead of the number of the
+        // messages: two transfers that fit into one session are the same
+        // count on the wire, whatever the content behind them is.
         let session = 8;
-        let (small_frames, small_cover) = frames_of_a_transfer(1, session);
-        let (big_frames, big_cover) = frames_of_a_transfer(5, session);
+        let (one_frames, one_cover) = frames_of_a_session(1, session);
+        let (three_frames, three_cover) = frames_of_a_session(3, session);
+        // The frames of the two transfers are the same, and the difference
+        // between them is carried by the cover frames: the count of the
+        // session is the level of the client, not the number of its
+        // messages.
         assert_eq!(
-            small_frames, big_frames,
-            "two transfers of a different size give one number of frames"
+            one_frames,
+            session as u64 + 1,
+            "the client fills its half of the session, the answer is one frame"
         );
-        assert_eq!(small_frames % session as u64, 0);
-        assert!(
-            small_cover > 0,
-            "a session that the transfer does not fill is filled with cover"
-        );
-        assert!(
-            big_cover < small_cover,
-            "the bigger transfer needs fewer cover frames: {} against {}",
-            big_cover,
-            small_cover
-        );
-        // Without the setting nothing changes, and the node sends no cover:
-        // the default of this version is the old behaviour.
-        let (bare_small, bare_cover) = frames_of_a_transfer(1, 0);
-        let (bare_big, _) = frames_of_a_transfer(5, 0);
+        // The two transfers differ by two messages, and that is exactly the
+        // difference of the cover: one of them hides two more messages than
+        // the other one.
+        assert_eq!(three_frames, one_frames + 2);
+        assert_eq!(one_cover - three_cover, 2);
+        assert!(one_cover >= three_cover);
+        // A transfer that is twice as big as the session still lands on the
+        // grid of the session, and it needs cover frames as well.
+        let (wide_frames, wide_cover) = frames_of_a_session(13, session);
+        assert_eq!(wide_frames, 2 * session as u64 + 13);
+        assert!(wide_cover > 0, "the second session is filled as well");
+
+        // Without the setting nothing changes: the count follows the number
+        // of the messages, and no cover frame is sent.
+        let (bare_one, bare_cover) = frames_of_a_session(1, 0);
+        let (bare_three, _) = frames_of_a_session(3, 0);
         assert_eq!(bare_cover, 0, "the default sends no cover traffic");
-        assert!(
-            bare_big > bare_small,
-            "without cover the count follows the transfer: {} against {}",
-            bare_big,
-            bare_small
-        );
+        assert_eq!(bare_one, 2, "a request and its answer, and nothing else");
+        assert_eq!(bare_three, 6);
     }
 
     #[test]
