@@ -23,9 +23,34 @@ use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::crypto::{derive_key, fill_random, sha3_512, Aead, KeyPair};
 use crate::error::{Error, Result};
+
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_REASSEMBLY: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe the buffer of a fragment.
+///
+/// The pieces of a message that is being reassembled hold the plaintext of
+/// the message: a request of a peer, or an answer that carries a chunk.  A
+/// message that is dropped — too many pieces, an id that was reused with
+/// another length, a peer that vanished half way through — must not leave
+/// its plaintext behind.  This wipes an owned transient buffer only; it
+/// cannot cover copies that the allocator or the transport made.
+fn wipe_fragment(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_REASSEMBLY.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
 
 /// Length of a node id in bytes.
 pub const NODE_ID_LEN: usize = 32;
@@ -561,6 +586,14 @@ impl Reassembly {
         }
     }
 
+    /// Wipe every buffered part of the message and forget the parts.
+    fn wipe_pieces(&mut self) {
+        for (_, bytes) in &mut self.pieces {
+            wipe_fragment(bytes);
+        }
+        self.pieces.clear();
+    }
+
     /// Copy a fragment into the buffer.
     ///
     /// Only the parts of the fragment that are not covered yet are kept: a
@@ -580,8 +613,9 @@ impl Reassembly {
         if self.pieces.len() > MAX_PIECES_PER_MESSAGE {
             // The message is dropped: a peer that sends a lot of pieces
             // must not be able to fill the memory of the receiver with the
-            // bookkeeping alone.
-            self.pieces.clear();
+            // bookkeeping alone.  What arrived is wiped before it is
+            // released: the pieces hold the plaintext of the message.
+            self.wipe_pieces();
             return Err(Error::Protocol(
                 "the message is spread over too many fragments".into(),
             ));
@@ -687,8 +721,18 @@ impl Reassembly {
         for (_, bytes) in &self.pieces {
             data.extend_from_slice(bytes);
         }
-        self.pieces.clear();
+        // The pieces are copies of the message that is handed over: they
+        // are wiped before they are released.
+        self.wipe_pieces();
         data
+    }
+}
+
+/// A dropped reassembly buffer wipes its fragments: a message that is
+/// evicted, replaced or abandoned must not leave its plaintext behind.
+impl Drop for Reassembly {
+    fn drop(&mut self) {
+        self.wipe_pieces();
     }
 }
 
@@ -1324,6 +1368,81 @@ mod tests {
         }
         assert!(refused, "the message was not refused");
         assert_eq!(receiver.pending_messages(), 0);
+    }
+
+    #[test]
+    fn a_dropped_reassembly_wipes_its_fragments() {
+        // The pieces of a message hold its plaintext: a buffer that is
+        // dropped must not leave them behind.
+        WIPED_REASSEMBLY.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        {
+            let mut buffer = Reassembly::new(64, 0);
+            buffer.insert(0, &[0xAA; 3]).unwrap();
+            buffer.insert(8, &[0xBB; 2]).unwrap();
+            assert_eq!(buffer.pieces.len(), 2);
+        }
+        let wiped = WIPED_REASSEMBLY.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 2]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_reused_message_id_wipes_the_previous_fragments() {
+        // A message id that is reused with another length starts over: the
+        // fragments of the first message are wiped, and the fragments of
+        // the second one are wiped when the receiver is dropped.
+        WIPED_REASSEMBLY.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        {
+            let mut receiver = Mux::new();
+            assert!(receiver.accept(&fragment(100, 0, 7, &[1u8; 8])).unwrap().is_none());
+            assert!(receiver.accept(&fragment(200, 0, 7, &[2u8; 8])).unwrap().is_none());
+            assert_eq!(receiver.pending_messages(), 1);
+        }
+        let wiped = WIPED_REASSEMBLY.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 8]);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn an_evicted_message_wipes_its_fragments() {
+        // A peer that vanishes half way through a transfer must not leave
+        // the plaintext of its message behind: the evicted message is
+        // wiped, and so are the ones that are still pending when the
+        // receiver is dropped.
+        WIPED_REASSEMBLY.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        {
+            let mut receiver = Mux::new();
+            for message in 0..=(MAX_PENDING_MESSAGES as u64) {
+                assert!(receiver.accept(&fragment(64, 0, message, &[0xAB])).unwrap().is_none());
+            }
+            assert_eq!(receiver.pending_messages(), MAX_PENDING_MESSAGES);
+        }
+        let wiped = WIPED_REASSEMBLY.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), MAX_PENDING_MESSAGES + 1);
+        assert!(wiped.iter().all(|buffer| buffer.len() == 1));
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_message_spread_over_too_many_fragments_wipes_what_arrived() {
+        // The refusal of a scattered message wipes the pieces that arrived
+        // before the buffer is released.
+        WIPED_REASSEMBLY.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let mut receiver = Mux::new();
+        let mut refused = false;
+        for index in 0..(MAX_PIECES_PER_MESSAGE as u32 + 10) {
+            let frame = fragment(1024 * 1024, index * 4, 11, &[5u8; 2]);
+            if receiver.accept(&frame).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "the message was not refused");
+        assert_eq!(receiver.pending_messages(), 0);
+        let wiped = WIPED_REASSEMBLY.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), MAX_PIECES_PER_MESSAGE + 1);
+        assert!(wiped.iter().all(|buffer| buffer.len() == 2));
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     #[test]

@@ -187,7 +187,11 @@ temporary blinding buffers, and the buffers of the blind discovery queries:
 the two scalar vectors of a query (which name the bucket or the slot when
 combined), the two answers of the shards, the reconstructed bucket block
 and the raw slot.  The slot value itself is handed to the caller; its
-assembly buffer is wiped. Serialized descriptor and journal entry buffers,
+assembly buffer is wiped.  The reassembly buffers of the transport are
+wiped as well: a fragmented message holds its plaintext while it is
+reassembled, and eviction, replacement by a reused message id, refusal of
+an over-scattered message and the drop of the receiver all wipe the pieces
+before they are released.  A completed message is handed over, not wiped. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its
