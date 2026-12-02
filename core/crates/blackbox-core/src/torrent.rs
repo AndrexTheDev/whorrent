@@ -910,7 +910,7 @@ mod tests {
         // the cipher holds it, and the cipher wipes its own copy when it is
         // dropped at the end of the helper.
         assert_eq!(wiped.len(), 2, "the local copy and the copy of the cipher are wiped");
-        assert!(wiped.iter().all(|key| key.len() == 32), "every wiped copy is a derived key");
+        assert!(wiped.iter().all(|key| key.len() == 32), "every wiped key is a derived key");
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
 
         crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));

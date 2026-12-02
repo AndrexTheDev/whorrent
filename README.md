@@ -885,6 +885,9 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::an_unresolvable_reply_path_is_wiped_before_the_refusal` | a reply path whose first hop is not in the routing table is wiped before the refusal is returned |
 | `torrent::tests::sealing_and_opening_a_descriptor_leaves_no_key_material_behind` | the descriptor is the cleartext of a provider answer: sealing and opening wipe the local copy of the derived key, and the descriptor survives both ways |
 | `torrent::tests::a_descriptor_that_does_not_open_wipes_its_key` | a wrong secret produces a key that is wiped as well, so the refusal leaves no key material behind |
+| `crypto::tests::deriving_a_key_wipes_the_material_it_is_built_from` | every hash of a derivation wipes its three prepared blocks, every round wipes its derived block, the pseudo random key is wiped once, and the intermediates are counted apart from the keys; the derived key is unchanged |
+| `crypto::tests::a_keystream_block_wipes_the_key_material_of_its_hash` | one keyed hash wipes its padded key block, its inner and its outer block, and returns the same digest as before |
+| `storage::tests::the_names_of_a_store_are_derived_from_the_key_and_stay_stable` | the names of a store stay stable across runs and apart between contents; the buffer they are hashed from is guarded |
 | `transport::tests::a_layer_names_the_next_hop_of_the_choice_of_the_sender` | the layer that an attacker builds is built by the same code that builds a layer of the overlay |
 | `net::tests::the_transport_counts_the_packets_that_it_could_not_hand_over` | a packet that the transport cannot hand over never reaches the node, so the transport counts it itself: the sender does not believe that a lost packet left the machine |
 | `storage::tests::chunk_keystream_keeps_its_format_without_growing_past_the_target` | partial keystream blocks preserve the stored format without growing the output past its requested length |

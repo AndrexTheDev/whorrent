@@ -14,7 +14,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sha3::{Digest, Sha3_256, Sha3_512};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -95,7 +95,8 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     const BLOCK: usize = 128;
     let mut key_block = [0u8; BLOCK];
     if key.len() > BLOCK {
-        key_block[..HASH512_LEN].copy_from_slice(&sha3_512(key));
+        let hashed = sha3_512(key);
+        key_block[..HASH512_LEN].copy_from_slice(&hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -105,6 +106,12 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
         ipad[i] ^= key_block[i];
         opad[i] ^= key_block[i];
     }
+    // The padded key and the two prepared blocks are key material: they are
+    // wiped as soon as the digests that they feed exist.  For a caller that
+    // hashes with a secret - every keystream block of a content, every
+    // derived key - this is the copy that would otherwise outlive the call.
+    // The state of the digest inside the hash crate is outside of this
+    // reach, like every temporary of a dependency.
     let mut inner = Sha3_512::new();
     inner.update(ipad);
     inner.update(data);
@@ -115,6 +122,9 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     let out = outer.finalize();
     let mut result = [0u8; HASH512_LEN];
     result.copy_from_slice(&out);
+    wipe_material(&mut key_block);
+    wipe_material(&mut ipad);
+    wipe_material(&mut opad);
     result
 }
 
@@ -123,22 +133,29 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
 /// This is not interoperable HKDF-HMAC-SHA3-512. The counter also wraps
 /// beyond 255 blocks; callers must not rely on RFC 5869 compliance.
 pub fn hkdf_sha3_512(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
-    let prk = hmac_sha3_512(salt, ikm);
-    let mut out = Vec::with_capacity(out_len);
-    let mut previous: Vec<u8> = Vec::new();
+    // The pseudo random key is the key of every block that follows: it is
+    // wiped once the last block is derived, together with the blocks that
+    // build the message of the next block.  Only the requested bytes are
+    // returned to the caller.
+    let mut prk = hmac_sha3_512(salt, ikm);
+    let mut out = Zeroizing::new(Vec::with_capacity(out_len));
+    let mut previous = Zeroizing::new(Vec::new());
     let mut counter: u8 = 1;
     while out.len() < out_len {
-        let mut msg = Vec::with_capacity(previous.len() + info.len() + 1);
+        let mut msg = Zeroizing::new(Vec::with_capacity(previous.len() + info.len() + 1));
         msg.extend_from_slice(&previous);
         msg.extend_from_slice(info);
         msg.push(counter);
-        let block = hmac_sha3_512(&prk, &msg);
+        let mut block = hmac_sha3_512(&prk, &msg);
         out.extend_from_slice(&block);
-        previous = block.to_vec();
+        previous.clear();
+        previous.extend_from_slice(&block);
+        wipe_material(&mut block);
         counter = counter.wrapping_add(1);
     }
+    wipe_material(&mut prk);
     out.truncate(out_len);
-    out
+    std::mem::take(&mut *out)
 }
 
 /// Derive a 32 byte symmetric key from a master secret and a context label.
@@ -302,9 +319,16 @@ fn draw_below<R: rand::RngCore>(rng: &mut R, bound: u64) -> u64 {
 }
 
 // Tests may inspect the allocation after wiping, before it is freed.
+//
+// The two observers are kept apart on purpose.  A key has exactly the
+// length of [`KEY_LEN`], and a test that counts the keys of a request
+// round trip must not see the buffers that a derivation makes on its way.
+// The intermediate material of the primitives is observed by its own
+// vector.
 #[cfg(test)]
 thread_local! {
     pub(crate) static WIPED_KEYS: std::cell::RefCell<Option<Vec<[u8; KEY_LEN]>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static WIPED_MATERIAL: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Wipe key material that is no longer needed.
@@ -320,6 +344,22 @@ pub(crate) fn wipe_key_material(data: &mut [u8; KEY_LEN]) {
     WIPED_KEYS.with(|observed| {
         if let Some(buffers) = observed.borrow_mut().as_mut() {
             buffers.push(*data);
+        }
+    });
+}
+
+/// Wipe intermediate material of a primitive.
+///
+/// A padded key block of a keyed hash is longer than a key, and a block of
+/// a derivation is exactly one digest long.  Both are key material and are
+/// wiped the same way, but they are not keys: a count of the keys of a
+/// protocol step stays a count of the keys.
+pub(crate) fn wipe_material(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_MATERIAL.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
         }
     });
 }
@@ -697,5 +737,76 @@ mod tests {
         // generated pair its seed and its secret.
         assert_eq!(wiped.len(), 4);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn deriving_a_key_wipes_the_material_it_is_built_from() {
+        // A key derivation hashes with the master secret and with the pseudo
+        // random key that the first hash produces, and it builds the message
+        // of every following block out of the previous block.  Every one of
+        // these values is wiped before the derived key is returned, and none
+        // of them is counted as a key: the intermediates have their own
+        // observer, the keys of the protocol keep their own count.
+        WIPED_MATERIAL.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let derived = derive_key(b"the master secret of a content", b"blackbox-test-v1");
+        let material = WIPED_MATERIAL.with(|watch| watch.borrow_mut().take().unwrap());
+        let keys = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert!(keys.is_empty(), "a derivation hands its key to the caller");
+        // A single block derivation hashes twice - the extract and the one
+        // block that the stream needs - and every hash wipes three buffers
+        // of the block length: the padded key, the inner and the outer
+        // block.  The block and the pseudo random key are one digest long.
+        let padded = material.iter().filter(|buffer| buffer.len() == 128).count();
+        let digests = material.iter().filter(|buffer| buffer.len() == 64).count();
+        assert_eq!(padded, 3 * 2, "every hash wipes its three prepared blocks");
+        assert_eq!(digests, 1 + 1, "the derived block and the pseudo random key");
+        assert!(material.iter().flatten().all(|byte| *byte == 0));
+        // The derived key is still the key that a fresh derivation produces.
+        assert_eq!(
+            derived,
+            derive_key(b"the master secret of a content", b"blackbox-test-v1")
+        );
+
+        // A stream of 200 bytes needs four blocks of 64 bytes.  Every block
+        // is derived from the pseudo random key, and both the block and the
+        // pseudo random key are wiped once per round; the final copy of the
+        // pseudo random key closes the derivation.
+        WIPED_MATERIAL.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let stream = hkdf_sha3_512(b"master", b"salt", b"a long label", 200);
+        let material = WIPED_MATERIAL.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(stream.len(), 200, "only the requested bytes are returned");
+        let blocks = material.iter().filter(|buffer| buffer.len() == 64).count();
+        let padded = material.iter().filter(|buffer| buffer.len() == 128).count();
+        // The stream needs four rounds, and the derivation hashes five times:
+        // once for the extract and once per round.  Every round wipes the
+        // block it derived, and the derivation wipes the pseudo random key
+        // once at its end - so five digest sized buffers.
+        assert_eq!(blocks, 4 + 1, "every derived block and the pseudo random key");
+        assert_eq!(padded, 3 * 5, "every hash wipes its three prepared blocks");
+        assert!(material.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_keystream_block_wipes_the_key_material_of_its_hash() {
+        // The keystream of a chunk is a keyed hash per block: every block
+        // wipes the padded key that its hash built, together with the inner
+        // and the outer block that the hash prepared.
+        WIPED_MATERIAL.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let block = hmac_sha3_512(b"the key of a content", b"the material of one block");
+        let material = WIPED_MATERIAL.with(|watch| watch.borrow_mut().take().unwrap());
+        // The padded key, the inner block and the outer block.
+        assert_eq!(material.len(), 3, "one hash wipes its three prepared blocks");
+        assert!(
+            material.iter().all(|buffer| buffer.len() == 128),
+            "every prepared block is as long as the hash block"
+        );
+        assert!(material.iter().flatten().all(|byte| *byte == 0));
+        // The digest itself is the answer: it is not wiped and it is the
+        // digest of the same key and the same material.
+        assert_eq!(
+            block,
+            hmac_sha3_512(b"the key of a content", b"the material of one block")
+        );
     }
 }

@@ -208,7 +208,14 @@ messages themselves are wiped as well: the scalars of a blind query on
 both sides of the overlay (the envelope clone and the handed-over payload
 of the sender, the parsed copy of the shard, also when the query is
 refused), the answer of a shard and the secret of a descriptor when a
-response cannot be delivered or was served.  The reply path of a request -
+response cannot be delivered or was served.  The primitives below the
+layers wipe their own material as well: a keyed hash wipes the padded key
+block and the prepared inner and outer blocks that its digest was built
+from, and a derivation wipes the pseudo random key and every block that it
+carries to the next round.  In the store, the buffers that hash the key of
+a content into a file name, the unmasked ciphertext of a descriptor and
+the file content that is written to the disk are guarded the same way.  The
+reply path of a request -
 the list of relays that ends at the node that asked - is wiped as soon as
 the answer is on its way or the request is refused, together with the
 route hops that were built from it, so that a node does not keep the
