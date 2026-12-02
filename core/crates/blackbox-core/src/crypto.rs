@@ -753,11 +753,14 @@ mod tests {
         let material = WIPED_MATERIAL.with(|watch| watch.borrow_mut().take().unwrap());
         let keys = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
         assert!(keys.is_empty(), "a derivation hands its key to the caller");
-        // Both hashes of the derivation wipe a padded key block.
-        assert!(
-            material.iter().filter(|buffer| buffer.len() == 128).count() == 2,
-            "both padded key blocks are wiped"
-        );
+        // A single block derivation hashes twice - the extract and the one
+        // block that the stream needs - and every hash wipes three buffers
+        // of the block length: the padded key, the inner and the outer
+        // block.  The block and the pseudo random key are one digest long.
+        let padded = material.iter().filter(|buffer| buffer.len() == 128).count();
+        let digests = material.iter().filter(|buffer| buffer.len() == 64).count();
+        assert_eq!(padded, 3 * 2, "every hash wipes its three prepared blocks");
+        assert_eq!(digests, 1 + 1, "the derived block and the pseudo random key");
         assert!(material.iter().flatten().all(|byte| *byte == 0));
         // The derived key is still the key that a fresh derivation produces.
         assert_eq!(
@@ -775,12 +778,12 @@ mod tests {
         assert_eq!(stream.len(), 200, "only the requested bytes are returned");
         let blocks = material.iter().filter(|buffer| buffer.len() == 64).count();
         let padded = material.iter().filter(|buffer| buffer.len() == 128).count();
-        // Four rounds, each wiping its block and the pseudo random key, and
-        // the five hashes of the stream (extract plus four rounds), each
-        // wiping a padded key block.  The final copy of the pseudo random
-        // key is the ninth 64 byte buffer.
-        assert_eq!(blocks, 2 * 4 + 1, "every block and every copy of the prk is wiped");
-        assert_eq!(padded, 1 + 4, "every hash wipes its padded key block");
+        // The stream needs four rounds, and the derivation hashes five times:
+        // once for the extract and once per round.  Every round wipes the
+        // block it derived, and the derivation wipes the pseudo random key
+        // once at its end - so five digest sized buffers.
+        assert_eq!(blocks, 4 + 1, "every derived block and the pseudo random key");
+        assert_eq!(padded, 3 * 5, "every hash wipes its three prepared blocks");
         assert!(material.iter().flatten().all(|byte| *byte == 0));
     }
 
