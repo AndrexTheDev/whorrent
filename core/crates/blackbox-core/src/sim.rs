@@ -469,13 +469,11 @@ pub fn scenario_sybil_eclipse() -> Result<ScenarioResult> {
         passed,
         summary: if passed {
             format!(
-                "without cover the three transfers need {without:?} frames; with a session of {session}, twice the cost of one chunk, the first two need {:?} - the same count - and the third one {}, which is the next session",
-                &covered[..2],
-                covered[2]
+                "the descriptor was resolved over {successes} of {attempts} disjoint paths, at least one of them contained only honest nodes"
             )
         } else {
             format!(
-                "without cover: {without:?}; with a session of {session}: {covered:?}; the count follows the transfer: {follows}, one session for the two small transfers: {one_session}, every count on the grid: {on_the_grid}, the third transfer is wider: {wider}"
+                "the descriptor could not be resolved over an honest path ({successes}/{attempts})"
             )
         },
         metrics: serde_json::json!({
@@ -1391,7 +1389,9 @@ pub fn scenario_packet_count() -> Result<ScenarioResult> {
     let one_session = covered[0] == covered[1];
     let on_the_grid = covered.iter().all(|frames| frames % session == 0);
     let wider = covered[2] > covered[1];
-    let passed = follows && one_session && on_the_grid && wider;
+    // Two chunks cost exactly twice as much as one, whatever one costs.
+    let linear = without[1] == 2 * without[0];
+    let passed = follows && linear && one_session && on_the_grid && wider;
     Ok(ScenarioResult {
         id: "packet_count".into(),
         title: "The count of the packets of a transfer".into(),
@@ -1422,6 +1422,7 @@ pub fn scenario_packet_count() -> Result<ScenarioResult> {
             "two_transfers_share_one_count": one_session,
             "every_count_is_a_multiple_of_the_session": on_the_grid,
             "the_third_transfer_is_wider": wider,
+            "the_cost_of_a_chunk_is_linear": linear,
         }),
     })
 }
@@ -1463,7 +1464,7 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
         match response {
             Message::Response {
                 payload: ResponsePayload::Chunk { .. } | ResponsePayload::Chunks { .. },
-                ..,
+                ..
             } => {}
             Message::Error { message, .. } => return Err(Error::Protocol(message)),
             _ => return Err(Error::Protocol("unexpected answer of the provider".into())),

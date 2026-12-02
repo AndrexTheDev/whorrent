@@ -1672,6 +1672,18 @@ impl Node {
     /// its own; the cover traffic of a session goes through
     /// [`Node::close_session`], which also counts the frame.
 
+    /// Start a session at the frames that are on the wire now.
+    ///
+    /// A client that wants to measure one session and not the history of
+    /// its node calls this before the traffic of the session.  The cover
+    /// traffic does not need it: a session follows the previous one, and
+    /// [`Node::close_session`] moves the marker to the end of the session
+    /// that it filled.
+    pub fn begin_session(&self) {
+        self.session_start
+            .store(self.frames_sent.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// Fill the current session up to its level with cover frames.
     ///
     /// A session is the unit that the cover traffic counts: its number of
@@ -1687,18 +1699,6 @@ impl Node {
     /// The filling is bounded by one session, and a cover frame that cannot
     /// be built ends it instead of reporting an error: the traffic of the
     /// session is already on its way.
-    /// Start a session at the frames that are on the wire now.
-    ///
-    /// A client that wants to measure one session and not the history of
-    /// its node calls this before the traffic of the session.  The cover
-    /// traffic does not need it: a session follows the previous one, and
-    /// [`Node::close_session`] moves the marker to the end of the session
-    /// that it filled.
-    pub fn begin_session(&self) {
-        self.session_start
-            .store(self.frames_sent.load(Ordering::Relaxed), Ordering::Relaxed);
-    }
-
     pub fn close_session(&self, hops: &[RouteHop]) -> Result<()> {
         let session = self.config.cover_frames as u64;
         if session == 0 || hops.is_empty() {
@@ -4001,8 +4001,11 @@ mod tests {
         // difference of the cover: one of them hides two more messages than
         // the other one.
         assert_eq!(three_frames, one_frames + 2);
-        assert_eq!(one_cover - three_cover, 2);
-        assert!(one_cover >= three_cover);
+        assert_eq!(
+            one_cover,
+            three_cover + 2,
+            "the two messages that one transfer has less are two more cover frames"
+        );
         // A transfer that is twice as big as the session still lands on the
         // grid of the session, and it needs cover frames as well.
         let (wide_frames, wide_cover) = frames_of_a_session(13, session);
