@@ -621,15 +621,16 @@ exact size — and a padding that grew with the content would defeat the
 bound of the registry.
 
 **What is there (cover traffic).**  A node fills a session up to a level of
-its own.  `NodeConfig::cover_frames` is the number of frames that one
-session carries; when a frame closes a session, the node follows it with
-cover frames until the next session starts.  A cover frame is as long and as
-random as a padded frame and travels the same route, but it is marked as a
-cover frame in the header, so the receiver drops it before it allocates a
-reassembly buffer, does not answer it and never lets it complete a message.
-Because both sides count the frames they send, the answers of a provider
-fill sessions as well: the number of the frames on the wire is a multiple of
-the session of the operator, whatever the transfer inside it needed.
+its own.  `NodeConfig::cover_frames` is the level of one session: its number
+of frames is a multiple of it, whatever the traffic inside it needed.  A
+client closes its session with `Node::close_session` after the messages that
+it wanted to look like, and the rest of the session is cover frames.  A
+cover frame is as long and as random as a padded frame and travels the same
+route, but it is marked as a cover frame in the header, so the receiver
+drops it before it allocates a reassembly buffer, does not answer it and
+never lets it complete a message.  The session is *not* filled after every
+frame: a node that did that would pad every message to a whole session, and
+the count would follow the number of the messages again.
 `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`
 shows that a transfer of one batch (eight chunks) and a transfer of five
 batches (forty chunks) send the same number of frames, and that the
