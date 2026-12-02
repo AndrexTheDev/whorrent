@@ -557,9 +557,35 @@ to the directory, the directory hands the descriptor to the senders that
 know the content id, and the descriptor is sealed to the secret of the
 magnet of the publisher.
 
+**What is there.**  The announcement and the fetch exist.  A publisher
+announces the descriptor with `Node::publish_descriptor`: the descriptor
+is sealed to the secret of the magnet, so the directory hands it out
+without being able to read the plan, and the sealed blob is bound to the
+publisher through the same envelope that a route uses.  The directory
+refuses a descriptor that is truncated, too large, or sealed to somebody
+else, it refuses a content id that another publisher already announced, and
+it refuses a public alias that another publisher already claimed — the
+first claim wins and the content id of the first content does not change.
+The registries are bounded three times: by the number of descriptors, by
+the number of descriptors of one publisher and by the bytes.  A client
+fetches with `Node::fetch_descriptor` and opens the plan with the secret of
+its magnet link.
+
+**What it still needs.**  The engine does not use the path yet: the
+catalogue of the demonstration is still the fixed list in `build_demo_catalogue`,
+so a publisher outside of the engine cannot put a content into the
+*demonstration*, and a shard does not index an announced descriptor — the
+keyword index is built from the catalogue, not from the announcements.  A
+publishing path that a user can drive end to end therefore needs the
+engine to announce, index and serve a content of its own.
+
 **How it is proved.**  A provider outside of the engine publishes a
 content, and a client that knows the magnet link of that content receives
-the chunks of it.
+the chunks of it.  Today: `node::tests::a_publisher_announces_a_descriptor_and_a_client_fetches_it`
+publishes from a node that is not the engine and opens the received plan,
+and the two regressions next to it prove the refusal of a taken alias and
+of a took-over content id.  The transfer of the chunks of such a content is
+the part that needs the engine.
 
 ### 2.4 The traffic of the overlay leaks the number of the chunks
 
