@@ -559,7 +559,7 @@ cd core
 cargo build --workspace
 cargo test --workspace
 
-# the ten adversarial scenarios
+# the adversarial scenarios
 cargo run -p blackbox-node -- selftest
 
 # the loopback demonstration (search, transfer, forensic audit)
@@ -709,7 +709,7 @@ environment that can compile Rust, Kotlin and WebAssembly.
 | `blackbox-node panic-probe` | the release build unwinds a panic: the boundary of the core can catch it instead of aborting the process of the caller |
 | `cargo clippy --workspace --all-targets` | the linter is clean over the whole workspace (the step is advisory, so a finding does not fail the pipeline) |
 | `cargo fmt --all -- --check` | the formatter would not change a single line of the sources (the step is advisory: the sources carry the shape of an older version of the formatter, and the report names the places where the two differ) |
-| `blackbox-node selftest` | the ten adversarial scenarios hold |
+| `blackbox-node selftest` | the adversarial scenarios hold |
 | `blackbox-node demo` | the full loop (blind search → descriptor → chunk transfer → forensic audit) works |
 | `blackbox-node bench` | the traffic of a transfer is measured and published as a notice of the run |
 | `cargo ndk … build -p blackbox-ffi` | the native core compiles for `arm64-v8a`, `armeabi-v7a` and `x86_64` |
@@ -840,7 +840,7 @@ describes the bytes that the engine has written.
 
 ### The adversarial self test
 
-`blackbox-node selftest` runs ten deterministic scenarios inside the
+`blackbox-node selftest` runs the deterministic scenarios inside the
 simulator (no sockets are opened, the network is fully reproducible):
 
 | Scenario | Attack | Invariant |
@@ -855,6 +855,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 | `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
 | `reply_path_to_a_stranger` | a reply path names a host that is not a node of the network | the request is refused and counted, the provider sends no packet to the host of the attacker and keeps serving the overlay |
+| `packet_count` | three transfers of a very different size, with and without cover traffic | without cover the count of the frames follows the transfer; with cover the two transfers that fit into one session produce the same count, and every count is a multiple of the session, which the scenario measures as twice the cost of one chunk |
 
 ### The throughput regressions
 

@@ -875,6 +875,12 @@ pub struct Node {
     /// session of `NodeConfig::cover_frames` is a session whose number of
     /// frames is a multiple of it, and the rest of the frames are cover.
     frames_sent: AtomicU64,
+    /// Number of the frames that were on the wire when the current session
+    /// of this node started.
+    ///
+    /// [`Node::close_session`] fills the session up to the level of the
+    /// configuration and moves this marker to the end of it.
+    session_start: AtomicU64,
     directory: Mutex<Option<NodeInfo>>,
     /// Published routes of this node.
     private_route: Mutex<Option<PrivateRoute>>,
@@ -942,6 +948,7 @@ impl Node {
             config,
             routing: Mutex::new(Vec::new()),
             frames_sent: AtomicU64::new(0),
+            session_start: AtomicU64::new(0),
             directory: Mutex::new(None),
             private_route: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -1665,6 +1672,18 @@ impl Node {
     /// its own; the cover traffic of a session goes through
     /// [`Node::close_session`], which also counts the frame.
 
+    /// Start a session at the frames that are on the wire now.
+    ///
+    /// A client that wants to measure one session and not the history of
+    /// its node calls this before the traffic of the session.  The cover
+    /// traffic does not need it: a session follows the previous one, and
+    /// [`Node::close_session`] moves the marker to the end of the session
+    /// that it filled.
+    pub fn begin_session(&self) {
+        self.session_start
+            .store(self.frames_sent.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// Fill the current session up to its level with cover frames.
     ///
     /// A session is the unit that the cover traffic counts: its number of
@@ -1685,14 +1704,23 @@ impl Node {
         if session == 0 || hops.is_empty() {
             return Ok(());
         }
-        for _ in 0..session {
-            if self.frames_sent.load(Ordering::Relaxed) % session == 0 {
-                return Ok(());
-            }
+        // A session is counted from its own start, not from the start of the
+        // process: the frames that this node sent before the session are
+        // history and not part of its level.
+        let sent = self.frames_sent.load(Ordering::Relaxed);
+        let elapsed = sent.saturating_sub(self.session_start.load(Ordering::Relaxed));
+        let missing = (session - elapsed % session) % session;
+        for _ in 0..missing {
             if self.send_cover_frame(hops).is_err() {
-                return Ok(());
+                // The cover is best effort: a frame that cannot be built ends
+                // the session instead of reporting an error.  The start is
+                // moved to the frames that are on the wire, so the next
+                // session counts from where this one stopped.
+                break;
             }
         }
+        self.session_start
+            .store(self.frames_sent.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(())
     }
 
@@ -3973,8 +4001,11 @@ mod tests {
         // difference of the cover: one of them hides two more messages than
         // the other one.
         assert_eq!(three_frames, one_frames + 2);
-        assert_eq!(one_cover - three_cover, 2);
-        assert!(one_cover >= three_cover);
+        assert_eq!(
+            one_cover,
+            three_cover + 2,
+            "the two messages that one transfer has less are two more cover frames"
+        );
         // A transfer that is twice as big as the session still lands on the
         // grid of the session, and it needs cover frames as well.
         let (wide_frames, wide_cover) = frames_of_a_session(13, session);
