@@ -172,6 +172,14 @@ pub struct ChunkData {
 }
 
 /// Request payloads exchanged inside the tunnel.
+/// The route of an announcement that names none.
+///
+/// Serde needs a function and not a value for a default, and an
+/// announcement that was written before the field existed names no route.
+fn zero_route_id() -> [u8; 32] {
+    [0u8; 32]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RequestPayload {
     /// Ask the directory for a published private route.
@@ -217,6 +225,10 @@ pub enum RequestPayload {
         /// The opaque identifier of the sealed descriptor.
         #[serde(default)]
         descriptor_id: [u8; 16],
+        /// The route that serves the content; all zeroes when the
+        /// publisher has not published one yet.
+        #[serde(default = "zero_route_id")]
+        provider_route: [u8; 32],
         /// The keywords that the content is found by in a blind search.
         ///
         /// They are the write side of the keyword directory of the index:
@@ -1296,12 +1308,17 @@ impl Node {
             .map(|keyword| crate::discovery::normalise_keyword(keyword))
             .filter(|keyword| !keyword.is_empty())
             .collect();
+        let provider_route = crate::guard::lock(&self.private_route)
+            .as_ref()
+            .map(|route| route.route_id)
+            .unwrap_or([0u8; 32]);
         let request = RequestPayload::PublishDescriptor {
             content_id,
             alias: descriptor.alias,
             blob: payload_blob,
             size: descriptor.size,
             descriptor_id,
+            provider_route,
             keywords,
         };
         let hops = self.hops_to_node(&directory);
@@ -2288,6 +2305,7 @@ impl Node {
                 blob,
                 size,
                 descriptor_id,
+                provider_route,
                 keywords,
             } => {
                 if self.directory().is_none() {
@@ -2428,10 +2446,18 @@ impl Node {
                 // different indexes.
                 let shards = self.index_shards();
                 if !shards.is_empty() {
+                    // The route of the provider and its node id travel in
+                    // the announcement: the publisher is the one that knows
+                    // them, and the directory can only repeat what it was
+                    // told.  A publisher that announces before it published
+                    // a route announces a route of zeroes, and a client that
+                    // resolves such a content finds the provider and no way
+                    // to reach it - which is the truth about that content at
+                    // that moment.
                     let slot = crate::discovery::IndexSlot::new(
                         announced,
                         descriptor_id,
-                        publisher_node,
+                        NodeId::from_public_key(&publisher),
                         provider_route,
                         size,
                         // The flag names where the slot came from: a slot of
@@ -3378,6 +3404,7 @@ mod tests {
             blob: announcement_blob(&directory, &thief, &other_secret, &other),
             size: other.size,
             descriptor_id: crate::torrent::descriptor_id(&other),
+            provider_route: [0u8; 32],
             keywords: keywords.clone(),
         };
         let error = directory
