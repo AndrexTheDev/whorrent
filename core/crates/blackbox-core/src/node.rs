@@ -132,6 +132,7 @@ pub struct PublishedRoute {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PublishedDescriptor {
     /// The content id that the descriptor belongs to.
+    #[serde(with = "crate::crypto::digest")]
     pub content_id: [u8; crate::torrent::CONTENT_ID_LEN],
     /// The public alias that the publisher claims, when there is one.
     pub alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
@@ -188,6 +189,7 @@ pub enum RequestPayload {
     /// the announcement is stored.
     PublishDescriptor {
         /// The content id that the descriptor belongs to.
+        #[serde(with = "crate::crypto::digest")]
         content_id: [u8; crate::torrent::CONTENT_ID_LEN],
         /// The public alias that the publisher claims.
         #[serde(default)]
@@ -202,6 +204,7 @@ pub enum RequestPayload {
     /// publisher claimed for it.
     FetchDescriptor {
         /// The content id that the descriptor has to belong to.
+        #[serde(with = "crate::crypto::digest")]
         content_id: [u8; crate::torrent::CONTENT_ID_LEN],
     },
     /// Ask the directory for known nodes (bootstrap of the routing table).
@@ -2158,7 +2161,7 @@ impl Node {
                 // The alias that the descriptor held before is released, so
                 // that a publisher can rename its own content.
                 if let Some(previous) = descriptors.get(&announced).and_then(|old| old.alias) {
-                    if Some(previous) != alias {
+                    if alias.as_ref() != Some(&previous) {
                         aliases.remove(&previous);
                     }
                 }
@@ -2787,13 +2790,14 @@ mod tests {
         directory.add_node(publisher.identity.info.clone());
         directory.add_node(client.identity.info.clone());
         publisher.add_node(client.identity.info.clone());
-        let handles = vec![directory.clone(), publisher.clone(), client.clone()];
+        let watched = vec![directory.clone(), publisher.clone(), client.clone()];
+        let handles = watched.clone();
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             for node in &handles {
                 node.poll_once();
             }
         });
-        for node in &handles {
+        for node in &watched {
             node.set_pump(pump.clone());
         }
         (directory, publisher, client)
