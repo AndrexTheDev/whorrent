@@ -91,10 +91,36 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use zeroize::Zeroize;
+
 use crate::crypto::{sha3_512, SeededRng};
 use crate::error::{Error, Result};
 use crate::node::{Message, Node, RequestHandler, RequestPayload, ResponsePayload};
 use crate::transport::{NodeInfo, PrivateRoute};
+
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_PIR: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe a buffer of a blind query.
+///
+/// The two scalar vectors of a query name the bucket or the slot when they
+/// are combined, the two answers combine into the block or the slot, and
+/// the block or the slot is the plaintext the query asked for.  None of
+/// these buffers may linger after the query has been answered or refused.
+/// This wipes owned transient buffers only; it cannot cover copies that
+/// the allocator, the serialization or the caller made.
+fn wipe_pir_buffer(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_PIR.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
 
 /// Size of one index slot in bytes.
 pub const SLOT_LEN: usize = 160;
@@ -1403,32 +1429,64 @@ impl DiscoveryClient {
         };
         let mut scalars_b = scalars_a.clone();
         scalars_b[bucket] ^= 0x01;
-        let answer_a = self.shards[first].blind_keyword_query(&scalars_a)?;
-        let answer_b = self.shards[second].blind_keyword_query(&scalars_b)?;
+        // The two scalar vectors name the bucket when they are combined:
+        // they are wiped whatever the shards answer.
+        let result = self.combine_keyword_answers(first, second, &scalars_a, &scalars_b, hash);
+        wipe_pir_buffer(&mut scalars_a);
+        wipe_pir_buffer(&mut scalars_b);
+        result
+    }
+
+    /// Combine the two halves of a blind keyword query and wipe every
+    /// buffer of it: the answers combine into the block, and the block is
+    /// the plaintext of the bucket that was asked for.
+    fn combine_keyword_answers(
+        &self,
+        first: usize,
+        second: usize,
+        scalars_a: &[u8],
+        scalars_b: &[u8],
+        hash: &[u8; KEYWORD_HASH_LEN],
+    ) -> Result<Option<u32>> {
+        let mut answer_a = self.shards[first].blind_keyword_query(scalars_a)?;
+        let mut answer_b = match self.shards[second].blind_keyword_query(scalars_b) {
+            Ok(answer) => answer,
+            Err(error) => {
+                wipe_pir_buffer(&mut answer_a);
+                return Err(error);
+            }
+        };
         let expected = self.bucket_capacity * KEYWORD_ENTRY_LEN;
         if answer_a.len() != expected || answer_b.len() != expected {
+            wipe_pir_buffer(&mut answer_a);
+            wipe_pir_buffer(&mut answer_b);
             return Err(Error::Protocol("unexpected PIR answer length".into()));
         }
         let mut block = vec![0u8; expected];
         for (index, byte) in block.iter_mut().enumerate() {
             *byte = answer_a[index] ^ answer_b[index];
         }
+        wipe_pir_buffer(&mut answer_a);
+        wipe_pir_buffer(&mut answer_b);
+        let mut found = None;
         for entry in 0..self.bucket_capacity {
             let start = entry * KEYWORD_ENTRY_LEN;
-            let mut found = [0u8; KEYWORD_HASH_LEN];
-            found.copy_from_slice(&block[start..start + KEYWORD_HASH_LEN]);
-            if found != *hash {
+            let mut candidate = [0u8; KEYWORD_HASH_LEN];
+            candidate.copy_from_slice(&block[start..start + KEYWORD_HASH_LEN]);
+            if candidate != *hash {
                 continue;
             }
             let position = start + KEYWORD_HASH_LEN;
-            return Ok(Some(u32::from_le_bytes([
+            found = Some(u32::from_le_bytes([
                 block[position],
                 block[position + 1],
                 block[position + 2],
                 block[position + 3],
-            ])));
+            ]));
+            break;
         }
-        Ok(None)
+        wipe_pir_buffer(&mut block);
+        Ok(found)
     }
 
     /// Resolve a slot position without revealing it.
@@ -1469,17 +1527,47 @@ impl DiscoveryClient {
         };
         let mut scalars_b = scalars_a.clone();
         scalars_b[slot_index as usize] ^= 0x01;
+        // The two scalar vectors name the slot when they are combined: they
+        // are wiped whatever the shards answer.
+        let result = self.combine_slot_answers(first, second, &scalars_a, &scalars_b);
+        wipe_pir_buffer(&mut scalars_a);
+        wipe_pir_buffer(&mut scalars_b);
+        result
+    }
 
-        let answer_a = self.shards[first].blind_query(&scalars_a)?;
-        let answer_b = self.shards[second].blind_query(&scalars_b)?;
+    /// Combine the two halves of a blind slot query and wipe every buffer
+    /// of it: the answers combine into the slot, and the slot is the
+    /// plaintext the query asked for.  The slot value is handed to the
+    /// caller; the buffer it was assembled in is wiped.
+    fn combine_slot_answers(
+        &self,
+        first: usize,
+        second: usize,
+        scalars_a: &[u8],
+        scalars_b: &[u8],
+    ) -> Result<IndexSlot> {
+        let mut answer_a = self.shards[first].blind_query(scalars_a)?;
+        let mut answer_b = match self.shards[second].blind_query(scalars_b) {
+            Ok(answer) => answer,
+            Err(error) => {
+                wipe_pir_buffer(&mut answer_a);
+                return Err(error);
+            }
+        };
         if answer_a.len() != SLOT_LEN || answer_b.len() != SLOT_LEN {
+            wipe_pir_buffer(&mut answer_a);
+            wipe_pir_buffer(&mut answer_b);
             return Err(Error::Protocol("unexpected PIR answer length".into()));
         }
         let mut raw = [0u8; SLOT_LEN];
         for i in 0..SLOT_LEN {
             raw[i] = answer_a[i] ^ answer_b[i];
         }
-        Ok(IndexSlot::from_bytes(&raw))
+        wipe_pir_buffer(&mut answer_a);
+        wipe_pir_buffer(&mut answer_b);
+        let slot = IndexSlot::from_bytes(&raw);
+        wipe_pir_buffer(&mut raw);
+        Ok(slot)
     }
 }
 
@@ -1681,6 +1769,93 @@ mod tests {
             answer,
             bucket_block(&db.buckets[bucket], db.bucket_capacity())
         );
+    }
+
+    /// A shard whose database is intact but whose keyword query fails.
+    struct FailingKeywordShard {
+        db: Arc<ShardDb>,
+    }
+
+    impl PirBackend for FailingKeywordShard {
+        fn slot_count(&self) -> Result<usize> {
+            Ok(self.db.slot_count())
+        }
+        fn blind_query(&self, scalars: &[u8]) -> Result<Vec<u8>> {
+            self.db.answer(scalars)
+        }
+        fn slot_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+            Ok(self.db.slot_digest())
+        }
+        fn index_parameters(&self) -> Result<IndexParameters> {
+            Ok(IndexParameters {
+                bucket_count: self.db.bucket_count(),
+                bucket_capacity: self.db.bucket_capacity(),
+                keyword_count: self.db.keyword_count(),
+            })
+        }
+        fn directory_digest(&self) -> Result<[u8; SLOT_DIGEST_LEN]> {
+            Ok(self.db.directory_digest())
+        }
+        fn blind_keyword_query(&self, _scalars: &[u8]) -> Result<Vec<u8>> {
+            Err(Error::Protocol("the shard is unreachable".into()))
+        }
+    }
+
+    #[test]
+    fn the_blind_queries_wipe_their_vectors_answers_and_plaintext() {
+        // The buffers of a blind query are wiped before they are released:
+        // the scalar vectors name the bucket or the slot when they are
+        // combined, the answers combine into the plaintext, and the block
+        // and the raw slot are the plaintext itself.  The observer sees the
+        // allocations after the wipe and before the free.
+        WIPED_PIR.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let shard_a = Arc::new(InProcessShard::new(demo_db()));
+        let shard_b = Arc::new(InProcessShard::new(demo_db()));
+        let client = DiscoveryClient::new(DiscoveryMode::SplitPir, vec![shard_a, shard_b], [15u8; 32])
+            .expect("the client is built");
+        let slot = client.resolve_keyword("file7").expect("the keyword resolves");
+        assert_eq!(slot.magnet, [7u8; crate::torrent::CONTENT_ID_LEN]);
+        let wiped = WIPED_PIR.with(|watch| watch.borrow_mut().take().unwrap());
+        let block_len = client.bucket_capacity * KEYWORD_ENTRY_LEN;
+        let lengths: Vec<usize> = wiped.iter().map(Vec::len).collect();
+        // Keyword query: the two answers and the block, then the two
+        // scalar vectors.  Slot query: the two answers and the raw slot,
+        // then the two scalar vectors.
+        assert_eq!(
+            lengths,
+            vec![
+                block_len, block_len, block_len,
+                client.bucket_count, client.bucket_count,
+                SLOT_LEN, SLOT_LEN, SLOT_LEN,
+                client.slot_count, client.slot_count,
+            ],
+            "every buffer of both queries is wiped exactly once"
+        );
+        assert!(
+            wiped.iter().flatten().all(|byte| *byte == 0),
+            "the wipe really zeroes the buffers"
+        );
+        // The caller owns the result: the returned slot is intact.
+        assert_ne!(slot.size, 0);
+    }
+
+    #[test]
+    fn a_failed_blind_query_wipes_its_vectors() {
+        // A shard that fails must not leave the query behind either:
+        // whatever half failed, both scalar vectors are wiped, and a first
+        // answer that already arrived is wiped with them.
+        WIPED_PIR.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let failing = Arc::new(FailingKeywordShard { db: demo_db() });
+        let honest = Arc::new(InProcessShard::new(demo_db()));
+        let client = DiscoveryClient::new(DiscoveryMode::SplitPir, vec![failing, honest], [16u8; 32])
+            .expect("the client is built");
+        let error = client
+            .resolve_keyword("file7")
+            .expect_err("the failing shard refuses the query");
+        assert!(error.to_string().contains("unreachable"), "unexpected error: {error}");
+        let wiped = WIPED_PIR.with(|watch| watch.borrow_mut().take().unwrap());
+        assert!(wiped.len() >= 2, "at least both scalar vectors are wiped");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     #[test]
