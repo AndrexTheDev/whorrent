@@ -332,13 +332,16 @@ pub fn seal_descriptor(
 /// the rest of their last step: the blob never grows by more than one step,
 /// and it never says more than the step that it falls into.
 fn padded_descriptor_document(descriptor: &TorrentDescriptor) -> crate::error::Result<Vec<u8>> {
-    let document = serde_json::to_vec(descriptor)?;
+    // The serialized plan is a cleartext copy of the descriptor: it is
+    // guarded, so it is wiped as soon as the plaintext is built, also when
+    // the padding cannot be filled.
+    let document = zeroize::Zeroizing::new(serde_json::to_vec(descriptor)?);
     let used = 4 + document.len();
     let step = DESCRIPTOR_PADDING_STEP;
     let target = (used / step + 1) * step;
     let mut out = Vec::with_capacity(target);
     out.extend_from_slice(&(document.len() as u32).to_be_bytes());
-    out.extend_from_slice(&document);
+    out.extend_from_slice(document.as_slice());
     // The padding is random and guarded: it is a part of the plaintext, so
     // it is wiped with it when the buffer is dropped.
     let mut padding = zeroize::Zeroizing::new(vec![0u8; target - used]);
