@@ -1387,12 +1387,6 @@ impl Engine {
         // buffer of the cleartext once the descriptor has been parsed out
         // of it.
         let descriptor: TorrentDescriptor = crate::torrent::open_descriptor(&secret, &blob)?;
-        // The directory holds an announcement of the content, and the plan
-        // that came over the private route has to be the one that the
-        // publisher announced: a seeder can serve any chunk plan it likes,
-        // and a client that only trusted it would download the bytes of the
-        // seeder under the name of the content it asked for.
-        self.check_against_announcement(&magnet, &descriptor)?;
         if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
             return Err(Error::Protocol(format!(
                 "the descriptor has version {}, this client speaks version {}",
@@ -1411,6 +1405,14 @@ impl Engine {
         // would store the chunks of the wrong content under the name of the
         // content it wanted.
         descriptor.verify_content_id(&magnet.info_hash)?;
+        // The plan of the seeder is not enough: the directory holds the plan
+        // that the publisher announced, and the two have to be the same
+        // content.  A seeder can serve any plan it likes, and a client that
+        // only trusted it would download the bytes of the seeder under the
+        // name of the content it asked for.  The check comes after the
+        // identity of the plan, so that a plan of another content is named
+        // as such and not as an unannounced one.
+        self.check_against_announcement(&magnet, &descriptor)?;
 
         {
             let mut torrents = crate::guard::lock(&self.torrents);
@@ -2307,6 +2309,9 @@ mod tests {
         {
             let mut provider = crate::guard::lock(&*engine.provider);
             let content = provider.as_mut().expect("the engine serves a content");
+            // The chunks stay the same, so the content id of the magnet
+            // still matches: only the announcement can tell the plan
+            // apart.
             let mut swapped = content.descriptor.clone();
             swapped.name = "another name".into();
             swapped.info_hash = swapped.compute_info_hash();
@@ -2324,6 +2329,8 @@ mod tests {
         let error = engine
             .resume(&status.id)
             .expect_err("the transfer has to refuse the unannounced plan");
+        // The rewritten plan keeps the content id of the magnet, so the
+        // reason is the announcement and not the identity of the content.
         assert!(
             error.to_string().contains("does not announce"),
             "unexpected error: {error}"
