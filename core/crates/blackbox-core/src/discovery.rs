@@ -2476,12 +2476,14 @@ mod tests {
         // that the client never searched for.  The lookup asks the shard
         // for the slot of that id, and the id is not a secret: it is in
         // the link that the user pasted.
-        let db = demo_db();
+        // Two databases, not two handles of one: two handles of the same
+        // database are the same operator and are refused, which is what
+        // the regression above proves.
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![
-                Arc::new(InProcessShard::new(db.clone())),
-                Arc::new(InProcessShard::new(db.clone())),
+                Arc::new(InProcessShard::new(demo_db())),
+                Arc::new(InProcessShard::new(demo_db())),
             ],
             [21u8; 32],
         )
