@@ -466,6 +466,14 @@ HKDF-HMAC-SHA3-512 helpers using RustCrypto libraries. They are preparation
 only: no existing protocol, key derivation, chunk proof or store path uses
 them. Their existence does not fix the deployed legacy construction.
 
+The metadata-layout guard above protects the *layout* of the store, not the
+*algorithm* of a single file. An AES-GCM descriptor file carries its nonce
+and its tag, but nothing names the key or the cipher that produced it: a file
+written by an algorithm-versioned build could not be told apart from a legacy
+one, and a wrong guess is only visible as an authentication failure. The
+reader therefore cannot refuse an unknown algorithm today; the layout version
+is the only version that a file carries.
+
 **How it is proved.** The regression
 `crypto::tests::legacy_keyed_hash_is_not_standard_hmac_sha3_512` compares
 the current output with independently calculated legacy and standard
