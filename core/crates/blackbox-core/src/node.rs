@@ -25,7 +25,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::{derive_key, fill_random, Aead, KeyPair, SeededRng};
+use crate::crypto::{derive_key, fill_random, wipe_key_material, Aead, KeyPair, SeededRng};
 use crate::error::{Error, Result};
 use crate::net::Net;
 use crate::transport::{
@@ -683,7 +683,11 @@ pub struct Node {
     /// Pending requests.
     pending: Mutex<HashMap<u64, Sender<PendingResponse>>>,
     /// Session keys of outgoing requests.
-    sessions: Mutex<HashMap<u64, [u8; 32]>>,
+    ///
+    /// A session key opens the answer of the request: it is wiped when the
+    /// entry is removed, and when the node is dropped with requests still
+    /// pending.
+    sessions: Mutex<HashMap<u64, Zeroizing<[u8; 32]>>>,
     /// Directory role: published route blobs.
     pub directory_routes: Mutex<HashMap<[u8; 32], PublishedRoute>>,
     /// Directory role: known nodes.
@@ -906,10 +910,12 @@ impl Node {
         // but cannot read the route itself.  The public key of the publisher
         // is part of the blob so that the directory can derive the very same
         // shared secret.
-        let shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
-        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let mut shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
+        let mut key = derive_key(&shared, b"blackbox-directory-v1");
+        wipe_key_material(&mut shared);
         let aead = Aead::new(key);
-        let plaintext = serde_json::to_vec(&route)?;
+        wipe_key_material(&mut key);
+        let plaintext = Zeroizing::new(serde_json::to_vec(&route)?);
         let sealed = aead.seal(&plaintext, b"route")?;
         let mut blob = Vec::with_capacity(32 + sealed.len());
         blob.extend_from_slice(&self.identity.keys.public());
@@ -952,6 +958,8 @@ impl Node {
         let mut ephemeral_secret = [0u8; 32];
         fill_random(&mut ephemeral_secret)?;
         let ephemeral = KeyPair::from_secret(ephemeral_secret);
+        // The pair copied the secret: the local copy is wiped.
+        wipe_key_material(&mut ephemeral_secret);
         let request = RequestPayload::FetchRoute {
             route_id,
             ephemeral_pub: ephemeral.public(),
@@ -972,10 +980,12 @@ impl Node {
             }
         };
         // The directory re-sealed the blob to our ephemeral key.
-        let shared = ephemeral.diffie_hellman(&directory.public_key)?;
-        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let mut shared = ephemeral.diffie_hellman(&directory.public_key)?;
+        let mut key = derive_key(&shared, b"blackbox-directory-v1");
+        wipe_key_material(&mut shared);
         let aead = Aead::new(key);
-        let plaintext = aead.open(&blob, b"route")?;
+        wipe_key_material(&mut key);
+        let plaintext = Zeroizing::new(aead.open(&blob, b"route")?);
         let route: PrivateRoute = serde_json::from_slice(&plaintext)?;
         // The receiver chooses the relays and may accidentally pick the
         // sender.  Such a hop is removed when the compiled route is built,
@@ -1121,10 +1131,16 @@ impl Node {
         let request_id = self.allocate_request_id();
         let ephemeral = KeyPair::generate()?;
         let destination_public = hops.last().expect("non empty").public_key;
-        let shared = ephemeral.diffie_hellman(&destination_public)?;
-        let session_key = derive_key(&shared, b"blackbox-session-v1");
+        let mut shared = ephemeral.diffie_hellman(&destination_public)?;
+        let mut session_key = derive_key(&shared, b"blackbox-session-v1");
+        // The shared secret has done its work once the session key exists,
+        // and the local copy of the session key once the map holds it.
+        // Both are wiped; the map wipes its own copy when the entry is
+        // removed.
+        wipe_key_material(&mut shared);
         crate::guard::lock(&self.sessions)
-            .insert(request_id, session_key);
+            .insert(request_id, Zeroizing::new(session_key));
+        wipe_key_material(&mut session_key);
 
         let (tx, rx) = channel();
         crate::guard::lock(&self.pending)
@@ -1461,9 +1477,12 @@ impl Node {
             let request_id = u64::from_be_bytes(id_bytes);
             let session = crate::guard::lock(&self.sessions)
                 .get(&request_id)
-                .copied();
-            if let Some(session_key) = session {
+                .map(|key| **key);
+            if let Some(mut session_key) = session {
                 let aead = Aead::new(session_key);
+                // The cipher wipes its own copy when it is dropped, the
+                // map keeps its own: the local copy is wiped here.
+                wipe_key_material(&mut session_key);
                 let plaintext = Zeroizing::new(aead.open(
                     &payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes(),
                 )?);
@@ -1533,8 +1552,11 @@ impl Node {
                 // answer, a peer of the first protocol version gets the
                 // JSON document it understands.
                 let compact = wire_version >= wire::WIRE_VERSION;
-                let shared = self.identity.keys.diffie_hellman(&session_pub)?;
-                let session_key = derive_key(&shared, b"blackbox-session-v1");
+                let mut shared = self.identity.keys.diffie_hellman(&session_pub)?;
+                let mut session_key = derive_key(&shared, b"blackbox-session-v1");
+                // The shared secret has done its work once the session key
+                // exists; the session key once the answer is sent.
+                wipe_key_material(&mut shared);
                 let response = self.handle_request(&session_key, payload);
                 let reply = WipeResponse(match response {
                     Ok(payload) => Message::Response {
@@ -1546,8 +1568,10 @@ impl Node {
                         message: error.to_string(),
                     },
                 });
-                self.send_response(&reply_path, &reply.0, &session_key, request_id, compact)?;
-                Ok(())
+                let result =
+                    self.send_response(&reply_path, &reply.0, &session_key, request_id, compact);
+                wipe_key_material(&mut session_key);
+                result
             }
             _ => Ok(()),
         }
@@ -1612,10 +1636,14 @@ impl Node {
                 // carries.  A blob that does not open is not published.
                 let mut publisher = [0u8; 32];
                 publisher.copy_from_slice(&blob[0..32]);
-                let shared = self.identity.keys.diffie_hellman(&publisher)?;
-                let key = derive_key(&shared, b"blackbox-directory-v1");
+                let mut shared = self.identity.keys.diffie_hellman(&publisher)?;
+                let mut key = derive_key(&shared, b"blackbox-directory-v1");
+                wipe_key_material(&mut shared);
                 let aead = Aead::new(key);
-                aead.open(&blob[32..], b"route")?;
+                wipe_key_material(&mut key);
+                // The route is only checked, not read: the opened copy is
+                // wiped on drop.
+                let _checked = Zeroizing::new(aead.open(&blob[32..], b"route")?);
                 let mut routes = crate::guard::lock(&self.directory_routes);
                 // A route belongs to the publisher that sealed it.  Another
                 // publisher cannot take a route over: otherwise anybody who
@@ -1702,14 +1730,20 @@ impl Node {
                 // requester.
                 let mut publisher = [0u8; 32];
                 publisher.copy_from_slice(&blob[0..32]);
-                let shared = self.identity.keys.diffie_hellman(&publisher)?;
-                let key = derive_key(&shared, b"blackbox-directory-v1");
+                let mut shared = self.identity.keys.diffie_hellman(&publisher)?;
+                let mut key = derive_key(&shared, b"blackbox-directory-v1");
+                wipe_key_material(&mut shared);
                 let aead = Aead::new(key);
-                let plaintext = aead.open(&blob[32..], b"route")?;
+                wipe_key_material(&mut key);
+                // The route is re-sealed for the requester: the opened copy
+                // is wiped on drop.
+                let plaintext = Zeroizing::new(aead.open(&blob[32..], b"route")?);
 
-                let requester_shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
-                let requester_key = derive_key(&requester_shared, b"blackbox-directory-v1");
+                let mut requester_shared = self.identity.keys.diffie_hellman(ephemeral_pub)?;
+                let mut requester_key = derive_key(&requester_shared, b"blackbox-directory-v1");
+                wipe_key_material(&mut requester_shared);
                 let requester_aead = Aead::new(requester_key);
+                wipe_key_material(&mut requester_key);
                 let sealed = requester_aead.seal(&plaintext, b"route")?;
                 Ok(ResponsePayload::Route { blob: sealed })
             }
@@ -3245,6 +3279,48 @@ mod tests {
             wiped.iter().flatten().all(|byte| *byte == 0),
             "the wipe really zeroes the buffers"
         );
+    }
+
+    #[test]
+    fn a_request_round_trip_leaves_no_key_material_behind() {
+        // A round trip derives key material on both sides: the session of
+        // the requester, the layer keys of the onions, the session of the
+        // answer and the ciphers that work with them.  Every one of these
+        // values is wiped as soon as the value derived from it exists -
+        // the sessions table keeps its own copy and wipes it when the
+        // entry is removed.
+        let network = SimNetwork::new([71u8; 32]);
+        let (client, server) = build_pair(&network);
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let response = client
+            .request(&hops, RequestPayload::DirectoryPing, Duration::from_secs(2))
+            .expect("the request is answered");
+        assert!(matches!(
+            response,
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            }
+        ));
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        // Requester: seed and secret of the session pair, the shared
+        // secret, the local session key, and for the request onion the
+        // seed and the secret of the ephemeral pair, the shared secret,
+        // the layer key and the copy inside the cipher (9).  Server: the
+        // pair of the local secret, the shared secret, the layer key and
+        // the cipher of the request layer (4), then the shared secret of
+        // the answer session, the session cipher, for the answer onion
+        // the seed and the secret of the ephemeral pair, the shared
+        // secret, the layer key and its cipher, and the local session
+        // key (8).  Requester again: the pair of the local secret, the
+        // shared secret, the layer key and the cipher of the answer
+        // layer (4), the session cipher and the copy of the session
+        // key (2).
+        assert_eq!(wiped.len(), 9 + 4 + 8 + 4 + 2, "every derived key is wiped exactly once");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        // The sessions table gave its entry back when the answer arrived.
+        assert!(crate::guard::lock(&client.sessions).is_empty());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sha3::{Digest, Sha3_256, Sha3_512};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 
@@ -300,6 +301,29 @@ fn draw_below<R: rand::RngCore>(rng: &mut R, bound: u64) -> u64 {
     }
 }
 
+// Tests may inspect the allocation after wiping, before it is freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_KEYS: std::cell::RefCell<Option<Vec<[u8; KEY_LEN]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe key material that is no longer needed.
+///
+/// Shared secrets, derived keys and ephemeral seeds are the crown jewels of
+/// a transfer: whoever finds them in a memory dump opens the messages they
+/// protect.  They are wiped as soon as the value derived from them exists.
+/// This covers owned copies only; temporaries that the compiler or the
+/// cryptography crates made are outside of its reach.
+pub(crate) fn wipe_key_material(data: &mut [u8; KEY_LEN]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_KEYS.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(*data);
+        }
+    });
+}
+
 /// An X25519 key pair used for node identities and per hop key agreement.
 #[derive(Clone)]
 pub struct KeyPair {
@@ -313,12 +337,23 @@ impl fmt::Debug for KeyPair {
     }
 }
 
+/// A dropped key pair wipes its secret: an ephemeral pair must not leave
+/// its secret behind, and the pair of a node is wiped when the node ends.
+impl Drop for KeyPair {
+    fn drop(&mut self) {
+        wipe_key_material(&mut self.secret);
+    }
+}
+
 impl KeyPair {
     /// Generate a fresh key pair from operating system entropy.
     pub fn generate() -> Result<Self> {
         let mut seed = [0u8; KEY_LEN];
         fill_random(&mut seed)?;
-        Ok(Self::from_secret(seed))
+        // from_secret copies the seed, so the local one is wiped.
+        let pair = Self::from_secret(seed);
+        wipe_key_material(&mut seed);
+        Ok(pair)
     }
 
     /// Build a key pair from raw secret bytes.
@@ -364,6 +399,14 @@ pub struct Aead {
 impl fmt::Debug for Aead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Aead(redacted)")
+    }
+}
+
+/// A dropped cipher wipes its key: a cipher is built for one operation, so
+/// the key would otherwise stay in memory long after the operation ended.
+impl Drop for Aead {
+    fn drop(&mut self) {
+        wipe_key_material(&mut self.key);
     }
 }
 
@@ -637,5 +680,22 @@ mod tests {
             seen.iter().all(|drawn| *drawn),
             "a value of the range cannot be drawn"
         );
+    }
+
+    #[test]
+    fn dropped_keys_leave_no_key_material_behind() {
+        // The secret of a pair is wiped when the pair is dropped, the key
+        // of a cipher when the cipher is dropped, and the seed of a
+        // generated pair as soon as the pair has copied it.  The observer
+        // sees the material after the wipe and before the free.
+        WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        drop(KeyPair::from_secret([9u8; KEY_LEN]));
+        drop(Aead::new([7u8; KEY_LEN]));
+        drop(KeyPair::generate().expect("the pair is generated"));
+        let wiped = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        // The secret of the first pair, the key of the cipher, and for the
+        // generated pair its seed and its secret.
+        assert_eq!(wiped.len(), 4);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 }
