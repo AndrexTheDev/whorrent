@@ -52,7 +52,10 @@ pub const MAX_DIRECTORY_ROUTES: usize = 4096;
 ///
 /// A descriptor is the chunk plan of a content.  A plan of a large content
 /// is a few kilobytes; the bound keeps a publisher from filling the
-/// registry with one announcement.
+/// registry with one announcement.  The blob that travels is the plan
+/// sealed to the magnet secret and padded up to the next step of
+/// `torrent::DESCRIPTOR_PADDING_STEP`, so the bound has room for the
+/// padding of the largest plan that it admits.
 pub const MAX_DESCRIPTOR_BLOB: usize = 256 * 1024;
 /// Largest number of descriptors that the directory holds.
 pub const MAX_DESCRIPTORS: usize = 4096;

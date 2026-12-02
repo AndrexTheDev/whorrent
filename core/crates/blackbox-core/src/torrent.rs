@@ -292,6 +292,16 @@ pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
     crate::crypto::derive_key(secret, b"blackbox-descriptor-v1")
 }
 
+/// Number of bytes that a descriptor blob grows by per padding step.
+///
+/// The descriptor of a content is sealed to the magnet secret, and the
+/// length of the sealed blob said how big the plan of the content is: a
+/// content with a thousand chunks had a longer answer than one with ten.
+/// The blob is therefore padded up to the next step before it is sealed,
+/// and the padding is part of the sealed plaintext, so a client reads it
+/// back as a part of the document and drops it.
+pub const DESCRIPTOR_PADDING_STEP: usize = 4096;
+
 /// Seal a descriptor with the key that the magnet secret derives.
 ///
 /// The descriptor is the cleartext of the answer of a provider, the key is
@@ -306,8 +316,65 @@ pub fn seal_descriptor(
     let mut key = descriptor_key_from_secret(secret);
     let aead = crate::crypto::Aead::new(key);
     crate::crypto::wipe_key_material(&mut key);
-    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(descriptor)?);
+    let plaintext = padded_descriptor_document(descriptor)?;
+    let plaintext = zeroize::Zeroizing::new(plaintext);
     aead.seal(&plaintext, b"descriptor")
+}
+
+/// The cleartext of a sealed descriptor: the length of the JSON document,
+/// the document itself and random padding up to the next step.
+///
+/// The padding is random, not zero: a padding of zeroes would show where
+/// the document ends as soon as an attacker learns the plaintext of one
+/// blob.  The first four bytes carry the length of the document, so the
+/// client does not have to search for the end of the JSON text.  Every
+/// plaintext is padded, the small ones by a whole step and the big ones by
+/// the rest of their last step: the blob never grows by more than one step,
+/// and it never says more than the step that it falls into.
+fn padded_descriptor_document(descriptor: &TorrentDescriptor) -> crate::error::Result<Vec<u8>> {
+    let document = serde_json::to_vec(descriptor)?;
+    let used = 4 + document.len();
+    let step = DESCRIPTOR_PADDING_STEP;
+    let target = (used / step + 1) * step;
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(&(document.len() as u32).to_be_bytes());
+    out.extend_from_slice(&document);
+    // The padding is random and guarded: it is a part of the plaintext, so
+    // it is wiped with it when the buffer is dropped.
+    let mut padding = zeroize::Zeroizing::new(vec![0u8; target - used]);
+    if !padding.is_empty() {
+        crate::crypto::fill_random(padding.as_mut_slice())?;
+        out.extend_from_slice(&padding);
+    }
+    Ok(out)
+}
+
+/// The JSON document inside the plaintext of a sealed descriptor.
+///
+/// A blob of the first format is the JSON document itself and starts with
+/// `{`.  A blob of the padded format starts with the length of the
+/// document, and that length is far below the value of `{` in the first
+/// byte for every blob that fits the bound of the wire (4 MiB), so the two
+/// formats cannot be mixed up.  The padded format is what this version
+/// seals; the first one is still opened, so that a descriptor that was
+/// sealed by an older seeder stays readable.
+fn descriptor_document(plaintext: &[u8]) -> crate::error::Result<&[u8]> {
+    if plaintext.first() == Some(&b'{') {
+        return Ok(plaintext);
+    }
+    if plaintext.len() < 4 {
+        return Err(Error::Protocol(
+            "the sealed descriptor is shorter than its length field".into(),
+        ));
+    }
+    let len = u32::from_be_bytes([plaintext[0], plaintext[1], plaintext[2], plaintext[3]]) as usize;
+    let end = 4usize
+        .checked_add(len)
+        .filter(|end| *end <= plaintext.len())
+        .ok_or_else(|| {
+            Error::Protocol("the sealed descriptor is shorter than its document".into())
+        })?;
+    Ok(&plaintext[4..end])
 }
 
 /// Open a descriptor with the key that the magnet secret derives.
@@ -323,7 +390,7 @@ pub fn open_descriptor(
     let aead = crate::crypto::Aead::new(key);
     crate::crypto::wipe_key_material(&mut key);
     let plaintext = zeroize::Zeroizing::new(aead.open(blob, b"descriptor")?);
-    Ok(serde_json::from_slice(&plaintext)?)
+    Ok(serde_json::from_slice(descriptor_document(&plaintext)?)?)
 }
 
 /// Prove that a peer knows the secret of a content.
@@ -1028,6 +1095,128 @@ mod tests {
         assert_eq!(opened.name, descriptor.name);
         assert_eq!(opened.chunks.len(), descriptor.chunks.len());
         assert_eq!(opened.compute_info_hash(), descriptor.compute_info_hash());
+    }
+
+    #[test]
+    fn the_length_of_a_sealed_descriptor_does_not_describe_the_content() {
+        // Item 2.4: the length of the answer of a provider said how many
+        // chunks a content has, and with it how big the content is.  The
+        // blob is now padded to a fixed step before it is sealed, so two
+        // plans of a different size give the very same answer as long as
+        // they fall into the same step, and a bigger plan leaks at most one
+        // step of its size.
+        let secret = [5u8; SECRET_LEN];
+        // One chunk against seven of them: both plans are far below one
+        // step, so the two answers have to be one length.
+        let tiny = TorrentDescriptor::from_bytes("a tiny content", &[1u8; 8], 8);
+        let small = TorrentDescriptor::from_bytes("a small content", &[2u8; 56], 8);
+        let big = TorrentDescriptor::from_bytes("a big content", &[3u8; 64 * 1024], 8);
+        // The sealed blob is the nonce, the padded plaintext and the tag.
+        let overhead = crate::crypto::NONCE_LEN + crate::crypto::TAG_LEN;
+        let small_blob = seal_descriptor(&secret, &tiny).expect("the tiny plan is sealed");
+        let other_blob = seal_descriptor(&secret, &small).expect("the small plan is sealed");
+        let big_blob = seal_descriptor(&secret, &big).expect("the big plan is sealed");
+        // Two contents of a different size, one answer.
+        assert_ne!(tiny.chunks.len(), small.chunks.len());
+        assert_eq!(
+            small_blob.len(),
+            other_blob.len(),
+            "plans of a different size in the same step are one length"
+        );
+        // A plan of a very different size still quantises: the answer grows
+        // in whole steps, so an observer learns the step and not the plan.
+        let steps_of = |blob: &[u8]| (blob.len() - overhead) / DESCRIPTOR_PADDING_STEP;
+        assert!(big.chunks.len() > 100 * small.chunks.len());
+        assert!(steps_of(&big_blob) > steps_of(&small_blob));
+        for blob in [&small_blob, &other_blob, &big_blob] {
+            assert_eq!(
+                (blob.len() - overhead) % DESCRIPTOR_PADDING_STEP,
+                0,
+                "the plaintext of a sealed descriptor is a whole number of steps"
+            );
+        }
+        // The padding is a part of the sealed plaintext: it does not break
+        // the opening, and the client gets the plan that was sealed.
+        for (blob, descriptor) in [
+            (&small_blob, &tiny),
+            (&other_blob, &small),
+            (&big_blob, &big),
+        ] {
+            let opened = open_descriptor(&secret, blob).expect("the plan opens");
+            assert_eq!(opened.info_hash, descriptor.info_hash);
+            assert_eq!(opened.chunks.len(), descriptor.chunks.len());
+        }
+    }
+
+    #[test]
+    fn a_descriptor_of_the_first_format_still_opens() {
+        // A seeder of the first format sealed the JSON document itself.
+        // A client of this version has to keep reading it, otherwise an
+        // announced content of an older seeder would stop opening.
+        let secret = [6u8; SECRET_LEN];
+        let descriptor = TorrentDescriptor::from_bytes("a documentary", b"the payload", 8);
+        let mut key = descriptor_key_from_secret(&secret);
+        let aead = crate::crypto::Aead::new(key);
+        crate::crypto::wipe_key_material(&mut key);
+        let document = serde_json::to_vec(&descriptor).expect("the plan is serialized");
+        let blob = aead.seal(&document, b"descriptor").expect("the blob is sealed");
+        let opened = open_descriptor(&secret, &blob).expect("the first format still opens");
+        assert_eq!(opened.info_hash, descriptor.info_hash);
+    }
+
+    #[test]
+    fn every_sealed_descriptor_keeps_the_same_length_across_sealings() {
+        // The padding is what an observer counts: two sealings of the same
+        // plan have to be the same length, and the padding itself has to be
+        // random, otherwise the end of the document is visible in a second
+        // blob whose plaintext is known.
+        let secret = [8u8; SECRET_LEN];
+        let descriptor = TorrentDescriptor::from_bytes("a documentary", b"the payload", 8);
+        let first = seal_descriptor(&secret, &descriptor).expect("the plan is sealed");
+        let second = seal_descriptor(&secret, &descriptor).expect("the plan is sealed again");
+        assert_eq!(first.len(), second.len());
+        assert_ne!(first, second, "every sealing uses a fresh nonce and fresh padding");
+        // The plaintext of one blob is read back through the length field,
+        // and the padding behind the document is random, not a run of
+        // zeroes that would mark where the document ends.
+        let plaintext = open_descriptor(&secret, &first).expect("the plan opens");
+        assert_eq!(plaintext.info_hash, descriptor.info_hash);
+        let document = serde_json::to_vec(&descriptor).expect("the plan is serialized");
+        let mut key = descriptor_key_from_secret(&secret);
+        let aead = crate::crypto::Aead::new(key);
+        crate::crypto::wipe_key_material(&mut key);
+        let plaintext = aead.open(&first, b"descriptor").expect("the blob opens");
+        assert_eq!(&plaintext[4..4 + document.len()], &document[..]);
+        let padding = &plaintext[4 + document.len()..];
+        assert!(!padding.is_empty(), "the plaintext carries padding");
+        assert!(
+            padding.iter().any(|byte| *byte != 0),
+            "the padding is random, not a run of zeroes"
+        );
+        assert_eq!(
+            padding.len(),
+            DESCRIPTOR_PADDING_STEP * ((4 + document.len()) / DESCRIPTOR_PADDING_STEP + 1)
+                - (4 + document.len())
+        );
+    }
+
+    #[test]
+    fn a_padded_blob_with_a_length_beyond_its_plaintext_is_refused() {
+        // The length field is written by the sealer, but a blob can come
+        // from anywhere: a length that points beyond the plaintext is a
+        // broken blob and not a panic.
+        let secret = [7u8; SECRET_LEN];
+        let descriptor = TorrentDescriptor::from_bytes("a documentary", b"the payload", 8);
+        let document = serde_json::to_vec(&descriptor).expect("the plan is serialized");
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&u32::MAX.to_be_bytes());
+        plaintext.extend_from_slice(&document);
+        let mut key = descriptor_key_from_secret(&secret);
+        let aead = crate::crypto::Aead::new(key);
+        crate::crypto::wipe_key_material(&mut key);
+        let blob = aead.seal(&plaintext, b"descriptor").expect("the blob is sealed");
+        let error = open_descriptor(&secret, &blob).expect_err("the length is out of range");
+        assert!(error.to_string().contains("shorter than its document"), "{error}");
     }
 
     #[test]
