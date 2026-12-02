@@ -203,7 +203,12 @@ wiped as well: a dropped key pair zeroes its secret and a dropped cipher
 its key, a generated pair wipes its seed as soon as the pair has copied
 it, and every shared secret, session key and layer key is wiped as soon as
 the value derived from it exists - the sessions table keeps its own copy
-and wipes it when the entry is removed. Serialized descriptor and journal entry buffers,
+and wipes it when the entry is removed.  The sensitive fields of the
+messages themselves are wiped as well: the scalars of a blind query on
+both sides of the overlay (the envelope clone and the handed-over payload
+of the sender, the parsed copy of the shard, also when the query is
+refused), the answer of a shard and the secret of a descriptor when a
+response cannot be delivered or was served. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its
