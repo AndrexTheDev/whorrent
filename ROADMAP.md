@@ -588,9 +588,13 @@ against that announcement before it stores anything.  The secret of an
 announcement is derived from the content id alone
 (`torrent::announcement_secret`), so a magnet link of either shape carries
 everything a client needs to check it, and a search result can check the plan
-before it knows the secret of the content.  A transfer that meets a plan the
-directory does not announce fails with that reason.  This closes the part of
-item 2.3 that was about *the engine trusting its own seeder*.
+before it knows the secret of the content.  The check runs after the
+identity of the plan, so a plan of another content is still named as such,
+and a content that nobody announced is refused with the announcement as the
+reason.  This closes the part of item 2.3 that was about *the engine trusting
+its own seeder* — for the plan that a seeder serves over its route; a plan
+that keeps the content id of the magnet and only changes its public alias is
+still caught, because the alias is part of the content id.
 
 **What it still needs.**  A publisher outside of the engine still cannot put a
 content into the *demonstration*: the catalogue is the fixed list in

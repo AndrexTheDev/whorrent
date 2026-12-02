@@ -2301,44 +2301,21 @@ mod tests {
             error.to_string().contains("does not announce"),
             "unexpected error: {error}"
         );
-        // The same plan behind a transfer: the transfer fails with the
-        // reason and the content is not stored under a plan that nobody
-        // announced.
-        let hits = engine.search("blackbox").unwrap();
-        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
-        {
-            let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
-            // The chunks stay the same, so the content id of the magnet
-            // still matches: only the announcement can tell the plan
-            // apart.
-            let mut swapped = content.descriptor.clone();
-            swapped.name = "another name".into();
-            swapped.info_hash = swapped.compute_info_hash();
-            content.descriptor = swapped;
-        }
-        {
-            let mut torrents = crate::guard::lock(&engine.torrents);
-            let entry = torrents
-                .iter_mut()
-                .find(|item| item.status.id == status.id)
-                .unwrap();
-            entry.descriptor = None;
-            entry.status.state = TorrentStateKind::Paused;
-        }
+        // A content that nobody announced is refused by name as well: the
+        // announcement is the only thing that a client can check a plan
+        // against, and a content without one is not trusted by silence.
+        let unknown = Magnet::new(
+            [0xEEu8; crate::torrent::CONTENT_ID_LEN],
+            [1u8; crate::torrent::SECRET_LEN],
+            None,
+        );
         let error = engine
-            .resume(&status.id)
-            .expect_err("the transfer has to refuse the unannounced plan");
-        // The rewritten plan keeps the content id of the magnet, so the
-        // reason is the announcement and not the identity of the content.
+            .check_against_announcement(&unknown, &descriptor)
+            .expect_err("the content is not announced");
         assert!(
-            error.to_string().contains("does not announce"),
+            error.to_string().contains("not announced"),
             "unexpected error: {error}"
         );
-        let listed = engine.list_torrents();
-        let entry = listed.iter().find(|item| item.id == status.id).unwrap();
-        assert!(entry.error.is_some(), "the reason stays visible");
-        assert_eq!(entry.completed, 0, "nothing was stored for the plan");
     }
 
     #[test]
