@@ -182,8 +182,12 @@ now explicitly wiped: the received chunk after processing, serving copies
 after a reply or a partial-batch error, partially decoded compact batches,
 responses that cannot be delivered or are abandoned in the request channel,
 unexpected chunk responses rejected by internal directory, descriptor and
-shard callers, encoded and decrypted response buffers, and the store's
-temporary blinding buffers. Serialized descriptor and journal entry buffers,
+shard callers, encoded and decrypted response buffers, the store's
+temporary blinding buffers, and the buffers of the blind discovery queries:
+the two scalar vectors of a query (which name the bucket or the slot when
+combined), the two answers of the shards, the reconstructed bucket block
+and the raw slot.  The slot value itself is handed to the caller; its
+assembly buffer is wiped. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its
