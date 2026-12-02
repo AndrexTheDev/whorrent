@@ -122,7 +122,7 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     let out = outer.finalize();
     let mut result = [0u8; HASH512_LEN];
     result.copy_from_slice(&out);
-    wipe_key_material(&mut key_block);
+    wipe_material_bytes(&mut key_block);
     ipad.zeroize();
     opad.zeroize();
     result
@@ -150,10 +150,10 @@ pub fn hkdf_sha3_512(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Ve
         out.extend_from_slice(&block);
         previous.clear();
         previous.extend_from_slice(&block);
-        wipe_key_material(&mut block);
+        wipe_material_bytes(&mut block);
         counter = counter.wrapping_add(1);
     }
-    wipe_key_material(&mut prk);
+    wipe_material_bytes(&mut prk);
     out.truncate(out_len);
     std::mem::take(&mut *out)
 }
@@ -321,7 +321,7 @@ fn draw_below<R: rand::RngCore>(rng: &mut R, bound: u64) -> u64 {
 // Tests may inspect the allocation after wiping, before it is freed.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static WIPED_KEYS: std::cell::RefCell<Option<Vec<[u8; KEY_LEN]>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static WIPED_KEYS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Wipe key material that is no longer needed.
@@ -332,11 +332,20 @@ thread_local! {
 /// This covers owned copies only; temporaries that the compiler or the
 /// cryptography crates made are outside of its reach.
 pub(crate) fn wipe_key_material(data: &mut [u8; KEY_LEN]) {
+    wipe_material_bytes(data);
+}
+
+/// Wipe key material of any length.
+///
+/// A padded key block of a keyed hash is longer than a key, and a block of
+/// a derivation is exactly one digest long.  Both are key material and are
+/// wiped the same way; the observer of the tests sees every length.
+pub(crate) fn wipe_material_bytes(data: &mut [u8]) {
     data.zeroize();
     #[cfg(test)]
     WIPED_KEYS.with(|observed| {
         if let Some(buffers) = observed.borrow_mut().as_mut() {
-            buffers.push(*data);
+            buffers.push(data.to_vec());
         }
     });
 }
@@ -740,10 +749,17 @@ mod tests {
         let stream = hkdf_sha3_512(b"master", b"salt", b"a long label", 200);
         let wiped = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
         assert_eq!(stream.len(), 200);
-        // One padded key block per hash: the extract and the four blocks that
-        // the stream needs.
-        assert_eq!(wiped.len(), 1 + 4);
+        // A stream of 200 bytes needs four blocks of 64 bytes.  Every block
+        // is derived from the pseudo random key, and both the block and the
+        // pseudo random key exist once per round; the extract is one more
+        // hash, which wipes its own padded key block, and the final prk wipe
+        // closes the derivation.
+        assert_eq!(wiped.len(), 2 * 4 + 1 + 1);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        assert!(
+            wiped.iter().any(|buffer| buffer.len() == 128),
+            "the padded key block of the extract is wiped"
+        );
     }
 
     #[test]
