@@ -530,6 +530,18 @@ well.
 descriptor, it is covered by the content id, and a provider that claims an
 alias that is taken is refused with a reason.
 
+**What is there.**  The descriptor carries the alias (format version 4),
+and the content id is computed over it: a content that is reachable under
+a public identifier has an id of its own, a provider cannot move the alias
+of one content onto another without changing the id that the magnet link
+names, and a content without an alias is not the same commitment as one
+whose alias is all zeroes.  An empty alias is refused as a descriptor.
+The refusal of a *taken* alias needs a publishing path that does not exist
+yet (item 2.3): until a provider can announce a content to the directory,
+there is no place at which a claim could be refused.  The alias itself
+arrives with the publishing path as well — the descriptor of the
+demonstration has no public identifier to carry.
+
 **How it is proved.**  Two providers that claim the same alias: the
 second one is refused, and the content id of the first one does not change
 when the second one tries.
