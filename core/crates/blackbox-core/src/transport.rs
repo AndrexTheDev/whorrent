@@ -34,6 +34,30 @@ thread_local! {
     pub(crate) static WIPED_REASSEMBLY: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_ONION: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe a superseded onion layer.
+///
+/// Building an onion seals the payload once per hop: every round replaces
+/// the layer of the round before with a more protected one.  The
+/// superseded layer is a less protected copy of the payload - the first of
+/// them is the plaintext itself - and it is wiped as soon as the next
+/// layer exists.  This wipes owned transient buffers only; it cannot cover
+/// copies that the allocator or the transport made.
+fn wipe_layer_buffer(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_ONION.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
+
 /// Wipe the buffer of a fragment.
 ///
 /// The pieces of a message that is being reassembled hold the plaintext of
@@ -370,7 +394,19 @@ pub fn wrap_onion(hops: &[RouteHop], payload: &[u8]) -> Result<Vec<u8>> {
         } else {
             (hop.addr.clone(), hop.node_id)
         };
-        current = wrap_layer(hop, &next_addr, next_node_id, &current)?;
+        // Every round seals the layer of the round before.  The superseded
+        // layer is a less protected copy of the payload - the first one is
+        // the plaintext itself - so it is wiped as soon as the next layer
+        // exists, and also when the sealing fails.
+        let next = match wrap_layer(hop, &next_addr, next_node_id, &current) {
+            Ok(next) => next,
+            Err(error) => {
+                wipe_layer_buffer(&mut current);
+                return Err(error);
+            }
+        };
+        wipe_layer_buffer(&mut current);
+        current = next;
     }
     Ok(current)
 }
@@ -1368,6 +1404,27 @@ mod tests {
         }
         assert!(refused, "the message was not refused");
         assert_eq!(receiver.pending_messages(), 0);
+    }
+
+    #[test]
+    fn wrap_onion_wipes_the_layers_it_supersedes() {
+        // Every hop of the onion seals the layer of the hop before: the
+        // superseded layers are less protected copies of the payload, and
+        // the first of them is the plaintext itself.  The observer sees
+        // the allocations after the wipe and before the free.
+        WIPED_ONION.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let hops: Vec<RouteHop> = (0..3u8).map(|seed| hop([seed + 40; 32]).0).collect();
+        let payload = [0x5Au8; 64];
+        let onion = wrap_onion(&hops, &payload).expect("the onion is built");
+        assert!(!onion.is_empty());
+        let wiped = WIPED_ONION.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(
+            wiped.len(),
+            3,
+            "one superseded layer per hop: the plaintext copy and two sealed layers"
+        );
+        assert_eq!(wiped[0].len(), payload.len(), "the first superseded layer is the plaintext");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 
     #[test]

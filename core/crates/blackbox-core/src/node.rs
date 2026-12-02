@@ -302,6 +302,31 @@ thread_local! {
     pub(crate) static WIPED_INBOUND: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
+// Tests may inspect the live allocations after wiping, before they are freed.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_OUTBOUND: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wipe an outbound plaintext buffer.
+///
+/// The serialized message of a request and the padded frames that are made
+/// of it hold the cleartext of the request - the reply path with the
+/// identity of the sender, the scalars of a blind query or the requests of
+/// chunks.  They are wiped as soon as the onion is built, whatever the
+/// building decided.  This covers owned transient buffers only; it cannot
+/// cover copies that the allocator, the serialization or the transport
+/// made.
+fn wipe_outbound_buffer(data: &mut [u8]) {
+    data.zeroize();
+    #[cfg(test)]
+    WIPED_OUTBOUND.with(|observed| {
+        if let Some(buffers) = observed.borrow_mut().as_mut() {
+            buffers.push(data.to_vec());
+        }
+    });
+}
+
 /// Wipe an inbound plaintext buffer.
 ///
 /// The payload of an unwrapped onion layer, the payload of a decoded frame
@@ -1206,11 +1231,22 @@ impl Node {
             Ok(payload) => payload,
             Err(_) => serde_json::to_vec(message)?,
         };
-        let frame = Frame {
+        let mut frame = Frame {
             channel: CONTROL_CHANNEL,
             kind: FrameKind::Control,
             payload,
         };
+        // The serialized message is the cleartext of the request: it is
+        // wiped as soon as its frames are on the wire, whatever happens.
+        let result = self.send_frames_as_onions(hops, &frame);
+        wipe_outbound_buffer(&mut frame.payload);
+        result
+    }
+
+    /// Split a message into frames, wrap every frame into an onion and send
+    /// the onions.  Every padded frame is wiped as soon as its onion
+    /// exists.
+    fn send_frames_as_onions(&self, hops: &[RouteHop], frame: &Frame) -> Result<()> {
         // A message that does not fit into a single frame is split into
         // fragments, every fragment is padded like every other frame.
         let frames = {
@@ -1232,14 +1268,25 @@ impl Node {
             let mut stats = crate::guard::lock(&self.stats);
             stats.messages_sent += 1;
         }
-        for padded in frames {
-            let onion = wrap_onion(hops, &padded)?;
+        for mut padded in frames {
+            // The padded frame is a cleartext copy of the message: it is
+            // wiped as soon as its onion exists, also when the wrapping
+            // fails.
+            let padded_len = padded.len();
+            let onion = match wrap_onion(hops, &padded) {
+                Ok(onion) => onion,
+                Err(error) => {
+                    wipe_outbound_buffer(&mut padded);
+                    return Err(error);
+                }
+            };
+            wipe_outbound_buffer(&mut padded);
             {
                 let mut stats = crate::guard::lock(&self.stats);
                 stats.packets_sent += 1;
                 stats.bytes_sent += onion.len() as u64;
                 stats.onion_layers += hops.len() as u64;
-                stats.record_frame(padded.len());
+                stats.record_frame(padded_len);
             }
             self.net.send(&hops[0].addr, &onion);
         }
@@ -3175,6 +3222,28 @@ mod tests {
         assert_eq!(
             stats.packets_dropped, dropped_before,
             "a policy refusal is not a malformed packet"
+        );
+    }
+
+    #[test]
+    fn an_outbound_request_leaves_no_cleartext_behind() {
+        // The cleartext of a request lives in the serialized message and in
+        // every padded frame that is made of it.  Every one of these
+        // buffers is wiped as soon as its onion exists.  The request times
+        // out because the capturing transport never answers: the wiping
+        // must not depend on an answer.
+        let (node, net) = build_capturing_node(21);
+        let (destination, _) = build_capturing_node(22);
+        let hops = vec![RouteHop::from(&destination.identity.info)];
+        WIPED_OUTBOUND.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let _ = node.request(&hops, RequestPayload::DirectoryPing, Duration::ZERO);
+        assert!(!net.packets().is_empty(), "the request reached the transport");
+        let wiped = WIPED_OUTBOUND.with(|watch| watch.borrow_mut().take().unwrap());
+        // Three attempts, one padded frame and one serialized message each.
+        assert_eq!(wiped.len(), 6, "every attempt wipes its padded frame and its message");
+        assert!(
+            wiped.iter().flatten().all(|byte| *byte == 0),
+            "the wipe really zeroes the buffers"
         );
     }
 
