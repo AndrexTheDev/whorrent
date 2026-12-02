@@ -561,8 +561,10 @@ magnet of the publisher.
 announces the descriptor with `Node::publish_descriptor`: the descriptor
 is sealed to the secret of the magnet, so the directory hands it out
 without being able to read the plan, and the sealed blob is bound to the
-publisher through the same envelope that a route uses.  The directory
-refuses a descriptor that is truncated, too large, or sealed to somebody
+publisher through the same envelope that a route uses.  The directory keeps
+the descriptor inside the envelope — sealed to the magnet secret, unreadable
+for the directory — and not the envelope itself, which only it could open.
+It refuses a descriptor that is truncated, too large, or sealed to somebody
 else, it refuses a content id that another publisher already announced, and
 it refuses a public alias that another publisher already claimed — the
 first claim wins and the content id of the first content does not change.

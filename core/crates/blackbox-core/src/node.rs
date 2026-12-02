@@ -2083,9 +2083,15 @@ impl Node {
                 wipe_key_material(&mut shared);
                 let aead = Aead::new(key);
                 wipe_key_material(&mut key);
-                // The sealed copy is only checked, not read: it is wiped on
-                // drop.  What the directory needs is the fact that it opens.
-                let _checked = Zeroizing::new(aead.open(&blob[32..], b"descriptor-announce")?);
+                // What lies inside the envelope is the descriptor, sealed
+                // to the secret of the magnet.  The directory keeps that
+                // copy: it can hand it out, and it still cannot read it.
+                // The fact that the envelope opens is what ties the blob to
+                // the publisher whose public key travels in it.
+                let sealed = aead.open(&blob[32..], b"descriptor-announce")?;
+                if sealed.len() > MAX_DESCRIPTOR_BLOB {
+                    return Err(Error::Protocol("the published descriptor is too large".into()));
+                }
                 // A descriptor belongs to the content that it describes:
                 // the content id in the announcement is checked against the
                 // id that the envelope of the descriptor carries.
@@ -2153,7 +2159,7 @@ impl Node {
                         ));
                     }
                 }
-                if stored - replaced + blob.len() > MAX_DESCRIPTOR_BLOB * 8 {
+                if stored - replaced + sealed.len() > MAX_DESCRIPTOR_BLOB * 8 {
                     return Err(Error::Protocol(
                         "the directory holds too many descriptor bytes".into(),
                     ));
@@ -2174,7 +2180,7 @@ impl Node {
                         content_id: announced,
                         alias: *alias,
                         publisher,
-                        blob: blob.clone(),
+                        blob: sealed,
                     },
                 );
                 Ok(ResponsePayload::Ok)
@@ -2438,6 +2444,31 @@ mod tests {
         let mut blob = Vec::with_capacity(32 + sealed.len());
         blob.extend_from_slice(&publisher.public());
         blob.extend_from_slice(&sealed);
+        blob
+    }
+
+    /// Seal an announcement with a bare key pair.
+    ///
+    /// A test that plays a publisher which does not go through the checks of
+    /// [`Node::publish_descriptor`] needs the blob itself: this is the very
+    /// same envelope that the client builds, only for a key pair that no node
+    /// holds.
+    fn announcement_blob(
+        directory: &Node,
+        publisher: &KeyPair,
+        secret: &[u8; crate::torrent::SECRET_LEN],
+        descriptor: &crate::torrent::TorrentDescriptor,
+    ) -> Vec<u8> {
+        let sealed = crate::torrent::seal_descriptor(secret, descriptor).unwrap();
+        let shared = publisher
+            .diffie_hellman(&directory.identity.keys.public())
+            .unwrap();
+        let key = derive_key(&shared, b"blackbox-directory-v1");
+        let aead = Aead::new(key);
+        let sealed_envelope = aead.seal(&sealed, b"descriptor-announce").unwrap();
+        let mut blob = Vec::with_capacity(32 + sealed_envelope.len());
+        blob.extend_from_slice(&publisher.public());
+        blob.extend_from_slice(&sealed_envelope);
         blob
     }
 
@@ -2789,24 +2820,50 @@ mod tests {
         // the two peers reach it through the simulated network.
         directory.add_node(publisher.identity.info.clone());
         directory.add_node(client.identity.info.clone());
+        // Both directions of a relay: a reply path may use the client as a
+        // relay towards the publisher, so the client has to know the
+        // publisher as well.
         publisher.add_node(client.identity.info.clone());
-        let watched = vec![directory.clone(), publisher.clone(), client.clone()];
-        let handles = watched.clone();
+        client.add_node(publisher.identity.info.clone());
+        watch_all(&[directory.clone(), publisher.clone(), client.clone()]);
+        (directory, publisher, client)
+    }
+
+    /// Let one pump poll every node of a test network.
+    ///
+    /// There is no background worker in a unit test: a node only receives
+    /// what it polls, so every node that takes part in a request has to be
+    /// polled while the request is pending.  A test that adds a publisher
+    /// after the network was built calls this again with the whole set.
+    fn watch_all(nodes: &[Arc<Node>]) {
+        let handles = nodes.to_vec();
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             for node in &handles {
                 node.poll_once();
             }
         });
-        for node in &watched {
+        for node in nodes {
             node.set_pump(pump.clone());
         }
-        (directory, publisher, client)
     }
 
-    fn a_descriptor_of(alias: Option<[u8; crate::torrent::ALIAS_LEN]>) -> (crate::torrent::TorrentDescriptor, [u8; crate::torrent::SECRET_LEN]) {
+    fn a_descriptor_of(
+        alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
+    ) -> (crate::torrent::TorrentDescriptor, [u8; crate::torrent::SECRET_LEN]) {
+        a_descriptor_named(alias, "a published documentary")
+    }
+
+    /// The descriptor of a content with a name of its own.
+    ///
+    /// The name is part of the content id, so two contents that only differ
+    /// in their name are two different contents.
+    fn a_descriptor_named(
+        alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
+        name: &str,
+    ) -> (crate::torrent::TorrentDescriptor, [u8; crate::torrent::SECRET_LEN]) {
         let secret = [7u8; crate::torrent::SECRET_LEN];
         let descriptor = crate::torrent::TorrentDescriptor::from_bytes(
-            "a published documentary",
+            name,
             b"the payload that a publisher outside of the engine puts into the network",
             8,
         );
@@ -2838,7 +2895,7 @@ mod tests {
         assert!(alias.is_none());
         // The client opens the blob with the secret of the magnet and finds
         // the plan that the publisher announced.
-        let opened = crate::torrent::open_descriptor(&secret, &blob[32..])
+        let opened = crate::torrent::open_descriptor(&secret, &blob)
             .expect("the descriptor opens with the secret of the magnet");
         assert_eq!(opened.info_hash, descriptor.info_hash);
         assert_eq!(opened.chunk_count(), descriptor.chunk_count());
@@ -2855,7 +2912,7 @@ mod tests {
         // one is refused with a reason, and the content id of the first one
         // does not change when the second one tries.
         let network = SimNetwork::new([82u8; 32]);
-        let (directory, first, _) = build_publishing_trio(&network);
+        let (directory, first, client) = build_publishing_trio(&network);
         let alias = [0x33u8; crate::torrent::ALIAS_LEN];
         let (descriptor, secret) = a_descriptor_of(Some(alias));
         let first_id = first
@@ -2871,7 +2928,17 @@ mod tests {
         second.set_directory(directory.identity.info.clone());
         second.add_node(directory.identity.info.clone());
         directory.add_node(second.identity.info.clone());
-        let (other, other_secret) = a_descriptor_of(Some(alias));
+        watch_all(&[
+            directory.clone(),
+            first.clone(),
+            client.clone(),
+            second.clone(),
+        ]);
+        let (other, other_secret) = a_descriptor_named(Some(alias), "another documentary");
+        assert_ne!(other.info_hash, first_id);
+        // The client cannot see the claim, so the directory has to refuse:
+        // the two contents are different, only the alias is the same.
+        assert!(other.claims_alias(&alias));
         let error = second
             .publish_descriptor(&other_secret, &other)
             .expect_err("the alias is already claimed");
@@ -2887,7 +2954,7 @@ mod tests {
         assert_eq!(entry.alias, Some(alias));
         assert_eq!(entry.content_id, first_id);
         assert_eq!(
-            crate::torrent::open_descriptor(&secret, &entry.blob[32..]).unwrap().info_hash,
+            crate::torrent::open_descriptor(&secret, &entry.blob).unwrap().info_hash,
             descriptor.info_hash
         );
         // The second content is not announced at all.
@@ -2907,26 +2974,34 @@ mod tests {
         let content_id = first
             .publish_descriptor(&secret, &descriptor)
             .expect("the first announcement is accepted");
-        let thief = build_node(&network, 55);
-        thief.set_directory(directory.identity.info.clone());
-        thief.add_node(directory.identity.info.clone());
-        directory.add_node(thief.identity.info.clone());
-        let (other, other_secret) = a_descriptor_of(None);
-        let mut stolen = other.clone();
-        stolen.info_hash = content_id;
-        let error = thief
-            .publish_descriptor(&other_secret, &stolen)
+
+        // The thief does not go through the client helper: it builds the
+        // blob itself, so the directory is the only check that is left.
+        let thief = publisher_key(55);
+        let (other, other_secret) = a_descriptor_named(None, "the documentary of the thief");
+        let stolen = RequestPayload::PublishDescriptor {
+            content_id,
+            alias: None,
+            blob: announcement_blob(&directory, &thief, &other_secret, &other),
+        };
+        let error = directory
+            .handle_request(&[0u8; 32], stolen)
             .expect_err("another publisher cannot take the content over");
         assert!(
-            error.to_string().contains("another publisher") || error.to_string().contains("does not match"),
+            error.to_string().contains("another publisher"),
             "unexpected error: {error}"
         );
         // The directory still holds the descriptor of the first publisher.
+        let entry = crate::guard::lock(&directory.directory_descriptors)
+            .get(&content_id)
+            .cloned()
+            .expect("the first content is still announced");
+        assert_eq!(entry.publisher, first.identity.keys.public());
         assert_eq!(
-            crate::guard::lock(&directory.directory_descriptors)
-                .get(&content_id)
-                .map(|entry| entry.publisher),
-            Some(first.identity.keys.public())
+            crate::torrent::open_descriptor(&secret, &entry.blob)
+                .unwrap()
+                .info_hash,
+            descriptor.info_hash
         );
     }
 
