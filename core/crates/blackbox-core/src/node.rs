@@ -1662,20 +1662,47 @@ impl Node {
             // frames of that session: the count of the frames says how big
             // the session of this operator is, not how many messages the
             // transfer needed.
-            if sent % self.session_frames() == 0 {
-                self.send_cover_frame(hops)?;
-            }
+            let _ = sent;
+            self.fill_session(hops)?;
         }
         Ok(())
     }
 
-    /// Number of frames that one session of this node carries.
+    /// Send one frame that carries no message, without a session.
+    ///
+    /// This is the frame that a test inspects or that an operator sends on
+    /// its own; the cover traffic of a session goes through
+    /// [`Node::fill_session`], which also counts the frame.
+
+    /// Close the session that the last frame opened.
     ///
     /// A session is the unit that the cover traffic counts: every session
-    /// carries the same number of frames, and the frames that the traffic
-    /// of a client does not fill are cover frames.
-    fn session_frames(&self) -> u64 {
-        (self.config.cover_frames as u64).max(1)
+    /// carries the same number of frames, and the frames that the traffic of
+    /// a client does not fill are cover frames.  A node without a cover
+    /// setting has no sessions: it never sends a cover frame, and the count
+    /// of its frames is the count of the frames of its messages.
+    ///
+    /// The counter counts every frame that leaves the node, cover frames
+    /// included, so the loop stops on its own: at most one session of cover
+    /// frames is sent, and a cover frame that cannot be built ends the
+    /// filling instead of the count.
+    fn fill_session(&self, hops: &[RouteHop]) -> Result<()> {
+        let session = self.config.cover_frames as u64;
+        if session == 0 {
+            return Ok(());
+        }
+        for _ in 0..session {
+            if self.frames_sent.load(Ordering::Relaxed) % session == 0 {
+                return Ok(());
+            }
+            if self.send_cover_frame(hops).is_err() {
+                // The cover is best effort: the frame of the message is on
+                // its way, and a cover frame that cannot be built is not a
+                // reason to report a failed message.
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Send one frame that carries no message.
@@ -1716,6 +1743,9 @@ impl Node {
             stats.cover_frames_sent += 1;
             stats.record_frame(padded.len());
         }
+        // A cover frame is a frame of the session like every other frame:
+        // the counter counts it, otherwise the session would never close.
+        self.frames_sent.fetch_add(1, Ordering::Relaxed);
         wipe_outbound_buffer(&mut padded);
         self.net.send(&hops[0].addr, &onion);
         Ok(())
@@ -2482,12 +2512,8 @@ impl Node {
             // An answer closes a session the same way a request does: the
             // number of the frames of a session is the level that the cover
             // traffic fills up to, whichever side sends the frame.
-            if sent % self.session_frames() == 0 {
-                // The cover frame is best effort: the answer of the request
-                // was sent, and a cover frame that cannot be built is not a
-                // reason to report a failed answer.
-                let _ = self.send_cover_frame(&hops);
-            }
+            let _ = sent;
+            self.fill_session(&hops)?;
         }
         // The hops were built from the reply path of the request: they
         // name the node that asked, and they are wiped as soon as the
