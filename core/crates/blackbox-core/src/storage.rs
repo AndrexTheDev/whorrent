@@ -669,14 +669,18 @@ impl BlindedStore {
 
     /// Deterministic, non guessable name for a chunk file.
     fn chunk_name(torrent_key: &[u8; 32], index: u64) -> String {
-        let mut material = torrent_key.to_vec();
+        // The name is derived with the key of the content: the buffer that
+        // is hashed is key material and is wiped before the name is used.
+        let mut material = Zeroizing::new(torrent_key.to_vec());
         material.extend_from_slice(&index.to_be_bytes());
         hex::encode(&sha3_512(&material)[..16])
     }
 
     /// Deterministic, non guessable name of a descriptor file.
     fn descriptor_name(torrent_key: &[u8; 32]) -> String {
-        let mut material = torrent_key.to_vec();
+        // The name is derived with the key of the content: the buffer that
+        // is hashed is key material and is wiped before the name is used.
+        let mut material = Zeroizing::new(torrent_key.to_vec());
         material.extend_from_slice(b"descriptor");
         hex::encode(&sha3_512(&material)[..16])
     }
@@ -896,14 +900,19 @@ impl BlindedStore {
         let mut plaintext = Zeroizing::new(Vec::new());
         serde_json::to_writer(&mut *plaintext, &file)?;
         let aead = Aead::derive(torrent_key, b"blackbox-descriptor-store");
-        let sealed = aead.seal(&plaintext, b"descriptor")?;
+        let sealed = Zeroizing::new(aead.seal(&plaintext, b"descriptor")?);
         let mut padding = vec![0u8; 32];
         fill_random(&mut padding)?;
-        let mut blinded = sealed.clone();
+        // The copy that is masked towards the disk holds the sealed
+        // descriptor; it is wiped once the file content exists.
+        let mut blinded = Zeroizing::new(sealed.to_vec());
         for (index, byte) in blinded.iter_mut().enumerate() {
             *byte ^= padding[index % padding.len()];
         }
-        let mut file_bytes = Vec::with_capacity(padding.len() + blinded.len());
+        // The file content is the padded, masked ciphertext: it is what the
+        // disk holds, and the copy in memory is wiped once the backend has
+        // taken it.
+        let mut file_bytes = Zeroizing::new(Vec::with_capacity(padding.len() + blinded.len()));
         file_bytes.extend_from_slice(&padding);
         file_bytes.extend_from_slice(&blinded);
         // Keep the v0 descriptor intact until every entry has been appended.
@@ -963,7 +972,8 @@ impl BlindedStore {
             return Err(Error::Protocol("existing descriptor file is truncated".into()));
         }
         let (padding, blinded) = file.split_at(32);
-        let mut sealed = blinded.to_vec();
+        // The unmasked ciphertext is wiped as soon as the plaintext exists.
+        let mut sealed = Zeroizing::new(blinded.to_vec());
         for (index, byte) in sealed.iter_mut().enumerate() {
             *byte ^= padding[index % padding.len()];
         }
@@ -1102,7 +1112,8 @@ impl BlindedStore {
             return Err(Error::Protocol("descriptor file is truncated".into()));
         }
         let (padding, blinded) = file.split_at(32);
-        let mut sealed = blinded.to_vec();
+        // The unmasked ciphertext is wiped as soon as the plaintext exists.
+        let mut sealed = Zeroizing::new(blinded.to_vec());
         for (index, byte) in sealed.iter_mut().enumerate() {
             *byte ^= padding[index % padding.len()];
         }
@@ -2670,5 +2681,33 @@ mod tests {
             // The journal may be refused, it must never panic.
             let _ = store.load_descriptor(&key);
         }
+    }
+
+    #[test]
+    fn the_names_of_a_store_are_derived_from_the_key_and_stay_stable() {
+        // The name of a chunk file and the name of a descriptor file are
+        // derived with the key of the content.  The buffer that is hashed is
+        // key material and is held in a guard that zeroes it when the name
+        // exists; the guard is not observable from a test, so what is
+        // checked here is that the names stay stable and stay apart.  The
+        // wipe itself is covered by the regressions of the key derivation,
+        // which every storage key goes through.
+        let key = crate::storage::storage_key(&[7u8; crate::torrent::SECRET_LEN]);
+        let chunk = BlindedStore::chunk_name(&key, 5);
+        let descriptor = BlindedStore::descriptor_name(&key);
+        // A store that was written by an earlier run is found again: the
+        // same key and the same index always give the same name.
+        assert_eq!(chunk, BlindedStore::chunk_name(&key, 5));
+        assert_eq!(descriptor, BlindedStore::descriptor_name(&key));
+        // Two chunks of a content never share a name, and a descriptor is
+        // not a chunk.
+        assert_ne!(chunk, BlindedStore::chunk_name(&key, 6));
+        assert_ne!(chunk, descriptor);
+        // Another content gives another name.
+        let other = crate::storage::storage_key(&[8u8; crate::torrent::SECRET_LEN]);
+        assert_ne!(chunk, BlindedStore::chunk_name(&other, 5));
+        // The names are short enough for a path and contain no separator.
+        assert_eq!(chunk.len(), 32);
+        assert!(chunk.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

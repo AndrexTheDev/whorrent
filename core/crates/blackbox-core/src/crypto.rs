@@ -14,7 +14,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sha3::{Digest, Sha3_256, Sha3_512};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -95,7 +95,8 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     const BLOCK: usize = 128;
     let mut key_block = [0u8; BLOCK];
     if key.len() > BLOCK {
-        key_block[..HASH512_LEN].copy_from_slice(&sha3_512(key));
+        let hashed = sha3_512(key);
+        key_block[..HASH512_LEN].copy_from_slice(&hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -105,6 +106,12 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
         ipad[i] ^= key_block[i];
         opad[i] ^= key_block[i];
     }
+    // The padded key and the two prepared blocks are key material: they are
+    // wiped as soon as the digests that they feed exist.  For a caller that
+    // hashes with a secret - every keystream block of a content, every
+    // derived key - this is the copy that would otherwise outlive the call.
+    // The state of the digest inside the hash crate is outside of this
+    // reach, like every temporary of a dependency.
     let mut inner = Sha3_512::new();
     inner.update(ipad);
     inner.update(data);
@@ -115,6 +122,9 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
     let out = outer.finalize();
     let mut result = [0u8; HASH512_LEN];
     result.copy_from_slice(&out);
+    wipe_key_material(&mut key_block);
+    ipad.zeroize();
+    opad.zeroize();
     result
 }
 
@@ -123,22 +133,29 @@ pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; HASH512_LEN] {
 /// This is not interoperable HKDF-HMAC-SHA3-512. The counter also wraps
 /// beyond 255 blocks; callers must not rely on RFC 5869 compliance.
 pub fn hkdf_sha3_512(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
-    let prk = hmac_sha3_512(salt, ikm);
-    let mut out = Vec::with_capacity(out_len);
-    let mut previous: Vec<u8> = Vec::new();
+    // The pseudo random key is the key of every block that follows: it is
+    // wiped once the last block is derived, together with the blocks that
+    // build the message of the next block.  Only the requested bytes are
+    // returned to the caller.
+    let mut prk = hmac_sha3_512(salt, ikm);
+    let mut out = Zeroizing::new(Vec::with_capacity(out_len));
+    let mut previous = Zeroizing::new(Vec::new());
     let mut counter: u8 = 1;
     while out.len() < out_len {
-        let mut msg = Vec::with_capacity(previous.len() + info.len() + 1);
+        let mut msg = Zeroizing::new(Vec::with_capacity(previous.len() + info.len() + 1));
         msg.extend_from_slice(&previous);
         msg.extend_from_slice(info);
         msg.push(counter);
-        let block = hmac_sha3_512(&prk, &msg);
+        let mut block = hmac_sha3_512(&prk, &msg);
         out.extend_from_slice(&block);
-        previous = block.to_vec();
+        previous.clear();
+        previous.extend_from_slice(&block);
+        wipe_key_material(&mut block);
         counter = counter.wrapping_add(1);
     }
+    wipe_key_material(&mut prk);
     out.truncate(out_len);
-    out
+    std::mem::take(&mut *out)
 }
 
 /// Derive a 32 byte symmetric key from a master secret and a context label.
@@ -697,5 +714,49 @@ mod tests {
         // generated pair its seed and its secret.
         assert_eq!(wiped.len(), 4);
         assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn deriving_a_key_wipes_the_material_it_is_built_from() {
+        // A key derivation hashes with the master secret and with the pseudo
+        // random key that the first hash produces, and it builds the message
+        // of every following block out of the previous block.  Every one of
+        // these values is wiped before the derived key is returned: the
+        // padded key block, the prepared inner and outer blocks of both
+        // hashes, the pseudo random key and the block that is carried to the
+        // next round.
+        WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let derived = derive_key(b"the master secret of a content", b"blackbox-test-v1");
+        let wiped = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        // The first hash wipes its padded key block, the second one its own:
+        // one derivation of a single 32 byte key hashes exactly twice.
+        assert_eq!(wiped.len(), 2, "the key material of both hashes is wiped");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        // The derived key is still the key that a fresh derivation produces.
+        assert_eq!(derived, derive_key(b"the master secret of a content", b"blackbox-test-v1"));
+        // A stream that needs several blocks wipes every block that it
+        // carries to the next round.
+        WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let stream = hkdf_sha3_512(b"master", b"salt", b"a long label", 200);
+        let wiped = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(stream.len(), 200);
+        // One padded key block per hash: the extract and the four blocks that
+        // the stream needs.
+        assert_eq!(wiped.len(), 1 + 4);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_keystream_block_wipes_the_key_material_of_its_hash() {
+        // The keystream of a chunk is a keyed hash per block: every block
+        // wipes the padded key that its hash built.
+        WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let block = hmac_sha3_512(b"the key of a content", b"the material of one block");
+        let wiped = WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 1, "one hash wipes one padded key block");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        // The digest itself is the answer: it is not wiped and it is the
+        // digest of the same key and the same material.
+        assert_eq!(block, hmac_sha3_512(b"the key of a content", b"the material of one block"));
     }
 }
