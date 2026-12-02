@@ -46,6 +46,11 @@ fn consented_search_warns_and_attempts_direct_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a local shard listens");
     listener.set_nonblocking(true).expect("nonblocking accept");
     let address = listener.local_addr().expect("the address").to_string();
+    // The client refuses two shards that reach the same operator, so the
+    // second shard gets an address of its own. It is never contacted: the
+    // incomplete first shard makes the search fail before that.
+    let second_listener = TcpListener::bind("127.0.0.1:0").expect("a second shard address exists");
+    let second_address = second_listener.local_addr().expect("the address").to_string();
     let shard = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -66,13 +71,14 @@ fn consented_search_warns_and_attempts_direct_connection() {
     let output = node()
         .args([
             "search", "--allow-direct-ip-exposure", "--shard", &address,
-            "--shard", &address, "example",
+            "--shard", &second_address, "example",
         ])
         .output()
         .expect("the node command starts");
     assert!(shard.join().expect("the observer finishes"), "the opted-in search did not reach the shard");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    drop(second_listener);
     let warning = stderr.find("direct TCP search exposes your source IP address")
         .expect("the warning is visible");
     let error = stderr.find("error:").expect("the connection failure is reported");

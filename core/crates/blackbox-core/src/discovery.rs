@@ -656,6 +656,20 @@ pub trait PirBackend: Send + Sync {
     /// The answer is the fixed size block of one bucket of the keyword
     /// directory of the shard.
     fn blind_keyword_query(&self, scalars: &[u8]) -> Result<Vec<u8>>;
+    /// A label that identifies the operator the backend reaches, when the
+    /// backend knows it.
+    ///
+    /// The split PIR protects a query only if its two halves go to two
+    /// independent operators.  A backend that knows which operator it
+    /// reaches (a direct shard knows its address, an overlay shard knows
+    /// the node of the operator) names it here, so that the client can
+    /// refuse a configuration whose two halves provably reach the same
+    /// operator.  The default is `None`: the operator is unknown, and
+    /// nothing is deduced.  The label is only ever compared for equality;
+    /// it is not parsed, and it is never sent anywhere.
+    fn operator_label(&self) -> Option<String> {
+        None
+    }
 }
 
 /// An in-process shard, used by the loopback overlay and by the tests.
@@ -671,6 +685,13 @@ impl InProcessShard {
 }
 
 impl PirBackend for InProcessShard {
+    fn operator_label(&self) -> Option<String> {
+        // Two handles of the same database are the same operator.  The
+        // address of the allocation identifies it inside this process; the
+        // label is never sent anywhere.
+        Some(format!("in-process:{:p}", Arc::as_ptr(&self.db)))
+    }
+
     fn slot_count(&self) -> Result<usize> {
         Ok(self.db.slot_count())
     }
@@ -790,6 +811,12 @@ impl TcpShard {
 }
 
 impl PirBackend for TcpShard {
+    fn operator_label(&self) -> Option<String> {
+        // The address is what the shard connects to: two shards with the
+        // same address reach the same endpoint.
+        Some(format!("tcp:{}", self.address))
+    }
+
     fn slot_count(&self) -> Result<usize> {
         let raw = self.request(OP_SLOT_COUNT, &[])?;
         if raw.len() != 4 {
@@ -1055,6 +1082,12 @@ impl OverlayShard {
 }
 
 impl PirBackend for OverlayShard {
+    fn operator_label(&self) -> Option<String> {
+        // The node of the operator is the one the route ends at: two
+        // shards with the same target are the same operator.
+        Some(format!("overlay:{}", self.target.node_id))
+    }
+
     fn slot_count(&self) -> Result<usize> {
         let raw = self.query(OP_SLOT_COUNT, &[])?;
         if raw.len() != 4 {
@@ -1174,6 +1207,33 @@ impl DiscoveryClient {
             return Err(Error::InvalidArgument(
                 "split PIR needs at least two independent index shards".into(),
             ));
+        }
+        // The two halves of a query must not reach the same operator: one
+        // party that sees both halves can XOR them and read the query.
+        // What can be proved locally is refused here, before anything is
+        // contacted: the same backend configured twice, and two backends
+        // that name the same operator.  Two distinct operators that
+        // secretly collude cannot be detected this way - that remains a
+        // property of the deployment, not of this check.
+        for (first, shard) in shards.iter().enumerate() {
+            for (second, other) in shards.iter().enumerate().skip(first + 1) {
+                if Arc::ptr_eq(shard, other) {
+                    return Err(Error::InvalidArgument(format!(
+                        "index shard {first} and index shard {second} are the same backend \
+                         configured twice: the split PIR needs two independent operators"
+                    )));
+                }
+                if let (Some(one), Some(another)) =
+                    (shard.operator_label(), other.operator_label())
+                {
+                    if one == another {
+                        return Err(Error::InvalidArgument(format!(
+                            "index shard {first} and index shard {second} reach the same \
+                             operator ({one}): the split PIR needs two independent operators"
+                        )));
+                    }
+                }
+            }
         }
         // The public parameters of the keyword directory.  The number of
         // buckets is the length of the blind keyword query, and the number
@@ -1472,9 +1532,9 @@ mod tests {
 
     #[test]
     fn split_pir_recovers_the_requested_slot() {
-        let db = demo_db();
-        let shard_a = Arc::new(InProcessShard::new(db.clone()));
-        let shard_b = Arc::new(InProcessShard::new(db.clone()));
+        // Two operators that hold the same copy of the index.
+        let shard_a = Arc::new(InProcessShard::new(demo_db()));
+        let shard_b = Arc::new(InProcessShard::new(demo_db()));
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![shard_a, shard_b],
@@ -1504,9 +1564,9 @@ mod tests {
         // The client does not know the directory: it asks for the bucket of
         // its keyword with a blind query, and the block of that bucket
         // holds the position of the keyword.
-        let db = demo_db();
-        let shard_a = Arc::new(InProcessShard::new(db.clone()));
-        let shard_b = Arc::new(InProcessShard::new(db.clone()));
+        // Two operators that hold the same copy of the index.
+        let shard_a = Arc::new(InProcessShard::new(demo_db()));
+        let shard_b = Arc::new(InProcessShard::new(demo_db()));
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![shard_a, shard_b],
@@ -1628,6 +1688,86 @@ mod tests {
         let db = demo_db();
         let shard = Arc::new(InProcessShard::new(db));
         assert!(DiscoveryClient::new(DiscoveryMode::SplitPir, vec![shard], [2u8; 32]).is_err());
+    }
+
+    #[test]
+    fn the_same_shard_backend_twice_is_refused() {
+        // Two entries of the list that point at the same backend are one
+        // operator: it would see both halves of the query and could XOR
+        // them. The refusal happens before anything is contacted.
+        let shard = Arc::new(InProcessShard::new(demo_db()));
+        let error = match DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![shard.clone(), shard],
+            [11u8; 32],
+        ) {
+            Ok(_) => panic!("the same operator twice is not a split"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("independent operators"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn two_handles_of_the_same_shard_database_are_refused() {
+        // Two wrappers of one database are still one operator, even though
+        // they are two backends.
+        let db = demo_db();
+        let error = match DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![
+                Arc::new(InProcessShard::new(db.clone())),
+                Arc::new(InProcessShard::new(db)),
+            ],
+            [12u8; 32],
+        ) {
+            Ok(_) => panic!("the same operator twice is not a split"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("same operator"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn two_direct_shards_with_the_same_address_are_refused_before_any_connection() {
+        // Both shards deny direct TCP: they cannot be contacted at all, so
+        // a refusal that names the duplicate proves that the check runs
+        // before anything is contacted.
+        let shards: Vec<Arc<dyn PirBackend>> = vec![
+            Arc::new(TcpShard::new("127.0.0.1:9")),
+            Arc::new(TcpShard::new("127.0.0.1:9")),
+        ];
+        let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [13u8; 32]) {
+            Ok(_) => panic!("the same operator twice is not a split"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("same operator"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn two_distinct_direct_shards_are_not_mistaken_for_one_operator() {
+        // Distinct addresses pass the duplicate check; the construction
+        // then fails at the denied direct connection of the first shard,
+        // not at a wrong duplicate verdict.
+        let shards: Vec<Arc<dyn PirBackend>> = vec![
+            Arc::new(TcpShard::new("127.0.0.1:9")),
+            Arc::new(TcpShard::new("127.0.0.1:10")),
+        ];
+        let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [14u8; 32]) {
+            Ok(_) => panic!("a denied direct shard cannot answer"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("new_allowing_direct_ip_exposure"),
+            "unexpected error: {error}"
+        );
     }
 
     /// A shard that answers with a different number of slots than its
@@ -1827,9 +1967,13 @@ mod tests {
         let db = Arc::new(ShardDb::build(slots.clone(), &keyword_map));
         // The broken keyword is dropped when the database is built.
         assert_eq!(db.keywords.len(), 1);
-        // The intact keyword still resolves.
-        let shard_a = Arc::new(InProcessShard::new(db.clone()));
-        let shard_b = Arc::new(InProcessShard::new(db));
+        // The intact keyword still resolves. The two shards are two
+        // operators that hold the same copy of the index.
+        let shard_a = Arc::new(InProcessShard::new(db));
+        let shard_b = Arc::new(InProcessShard::new(Arc::new(ShardDb::build(
+            slots.clone(),
+            &keyword_map,
+        ))));
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![shard_a, shard_b],
@@ -1842,18 +1986,25 @@ mod tests {
 
         // A database that is built by hand and points outside of the slot
         // vector is refused as well, it does not panic either.
-        let broken = Arc::new(ShardDb {
+        let broken = ShardDb {
+            slots: slots.clone(),
+            keywords: vec![(keyword_hash("broken"), 99)],
+            buckets: vec![vec![(keyword_hash("broken"), 99)]],
+            bucket_count: 1,
+            bucket_capacity: BUCKET_CAPACITY,
+        };
+        let broken_again = ShardDb {
             slots,
             keywords: vec![(keyword_hash("broken"), 99)],
             buckets: vec![vec![(keyword_hash("broken"), 99)]],
             bucket_count: 1,
             bucket_capacity: BUCKET_CAPACITY,
-        });
+        };
         let client = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![
-                Arc::new(InProcessShard::new(broken.clone())),
-                Arc::new(InProcessShard::new(broken)),
+                Arc::new(InProcessShard::new(Arc::new(broken))),
+                Arc::new(InProcessShard::new(Arc::new(broken_again))),
             ],
             [7u8; 32],
         )
@@ -1895,10 +2046,9 @@ mod tests {
                 Ok(vec![0u8; BUCKET_CAPACITY * KEYWORD_ENTRY_LEN])
             }
         }
-        let shard = Arc::new(HugeDirectory);
         let error = match DiscoveryClient::new(
             DiscoveryMode::SplitPir,
-            vec![shard.clone(), shard],
+            vec![Arc::new(HugeDirectory), Arc::new(HugeDirectory)],
             [5u8; 32],
         ) {
             Ok(_) => panic!("the directory is too large"),
@@ -2057,9 +2207,12 @@ mod tests {
             assert!(matches!(&error, Error::Unsupported(_)));
             assert!(error.to_string().contains("new_allowing_direct_ip_exposure"));
         }
+        // Two different addresses: the duplicate-operator check passes, and
+        // the construction has to fail at the consent guard of the first
+        // shard instead.
         let shards: Vec<Arc<dyn PirBackend>> = vec![
             Arc::new(TcpShard::new(address.clone())),
-            Arc::new(TcpShard::new(address)),
+            Arc::new(TcpShard::new("127.0.0.1:1")),
         ];
         let error = match DiscoveryClient::new(DiscoveryMode::SplitPir, shards, [1u8; 32]) {
             Ok(_) => panic!("constructing a discovery client must not bypass the guard"),

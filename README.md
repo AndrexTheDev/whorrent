@@ -431,7 +431,12 @@ configuration that asks for a million nodes would reserve a million keys and
 queues — neither is a value the engine honours.  A configuration that asks
 for fewer than two index shards is refused as well: the split PIR is only
 private with two independent operators, and a client that was raised to two
-shards in silence would believe in a privacy it does not have.  Every index
+shards in silence would believe in a privacy it does not have.  The
+discovery client also refuses two shards that provably reach the same
+operator (the same backend twice, the same address, the same overlay node,
+the same in-process database) before anything is contacted; collusion
+between distinct operators cannot be detected and stays the property of
+the deployment.  Every index
 shard needs a node of the overlay of its own — the blind query travels
 through the overlay, and a shard that was reached directly would see the
 address of the client — so an overlay that is too small for its shards is
@@ -911,6 +916,10 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::a_shard_that_holds_another_number_of_slots_is_refused` | the shards have to hold the same number of slots: the blind query carries one scalar per slot, and a shard that holds another number of slots would answer with a vector of another length |
 | `discovery::tests::a_shard_that_holds_another_copy_of_the_slots_is_refused` | the shards have to hold the same slots and not only the same directory: the commitment of the slot vector names a shard that drifted before the client asks for anything |
 | `discovery::tests::the_blind_keyword_query_finds_the_keyword` | the client does not know the directory: it asks for the bucket of its keyword with a blind query, and the block of that bucket holds the position of the keyword |
+| `discovery::tests::the_same_shard_backend_twice_is_refused` | the same backend configured twice is one operator that would see both halves of the query: the configuration is refused before anything is contacted |
+| `discovery::tests::two_handles_of_the_same_shard_database_are_refused` | two wrappers of one database are still one operator: the split over two operators is refused |
+| `discovery::tests::two_direct_shards_with_the_same_address_are_refused_before_any_connection` | two direct shards with the same address reach the same endpoint: refused before anything is contacted, even though both shards deny direct connections |
+| `discovery::tests::two_distinct_direct_shards_are_not_mistaken_for_one_operator` | distinct addresses pass the duplicate check: the construction then fails at the consent guard of the shard, not at a wrong duplicate verdict |
 | `discovery::tests::the_two_answers_of_the_buckets_add_up_to_the_block_that_was_asked_for` | the construction of the split PIR over the buckets: the client sends the same random vector to the two shards and flips the scalar of the bucket it wants in one of them, and the combination of the two answers is the block of that bucket |
 | `discovery::tests::the_answer_of_one_shard_is_not_the_block_of_the_bucket` | every shard sees a mixture of all the buckets: the block of the bucket that was asked for is there only once the two answers are combined |
 | `discovery::tests::a_directory_with_too_many_buckets_is_refused` | the number of buckets is the length of the blind keyword query: a shard that announces a huge number of buckets is refused before anything is allocated |
@@ -1039,7 +1048,13 @@ These are not footnotes, they are the most important part of this document.
    found again by trying the words of a dictionary.  A configuration that
    asks for fewer than two shards is refused with a reason: a single
    operator sees the whole query, and a client that was raised to two
-   shards in silence would believe in a privacy it does not have.
+   shards in silence would believe in a privacy it does not have.  A
+   configuration whose shards provably reach the same operator is refused
+   as well, before anything is contacted: the same backend twice, or two
+   backends that name the same operator (the address of a direct shard, the
+   node of an overlay shard, the database of an in-process shard).  Two
+   distinct operators that secretly collude cannot be detected this way —
+   that remains a property of the deployment, not of the check.
 6. **The network operator still sees the addresses of the first hop.**  A
    safety route hides the sender from the *relays of the request*, not from
    the operator that observes the first packet — and not from the peer that
