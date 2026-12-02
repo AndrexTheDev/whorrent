@@ -647,6 +647,9 @@ impl Engine {
             // protection for a real network deployment.
             allow_relaying: true,
             allow_answering: true,
+            // The engine does not send cover traffic yet: the count of the
+            // frames of a transfer still describes it (item 2.4).
+            cover_frames: 0,
         };
 
         // The overlay: one directory, one seeder, the index shards and a

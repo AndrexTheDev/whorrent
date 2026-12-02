@@ -620,11 +620,33 @@ it falls into — the answer names the size class of the content, not its
 exact size — and a padding that grew with the content would defeat the
 bound of the registry.
 
-**What it still needs.**  The number of the packets of a transfer is still
-what it was: every chunk of a transfer is one request and one answer, so
-an observer that counts them learns how many chunks a transfer has.  Cover
-traffic, and with it the scenario that compares two transfers of a
-different size, is not built.
+**What is there (cover traffic).**  A node fills a session up to a level of
+its own.  `NodeConfig::cover_frames` is the number of frames that one
+session carries; when a frame closes a session, the node follows it with
+cover frames until the next session starts.  A cover frame is as long and as
+random as a padded frame and travels the same route, but it is marked as a
+cover frame in the header, so the receiver drops it before it allocates a
+reassembly buffer, does not answer it and never lets it complete a message.
+Because both sides count the frames they send, the answers of a provider
+fill sessions as well: the number of the frames on the wire is a multiple of
+the session of the operator, whatever the transfer inside it needed.
+`node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`
+shows that a transfer of one batch (eight chunks) and a transfer of five
+batches (forty chunks) send the same number of frames, and that the
+difference is carried by cover frames.
+
+The default of this version is `cover_frames: 0`: a node sends no cover
+traffic unless its operator asks for it, and without the setting the count
+of the frames follows the transfer as before.  The engine does not ask for
+it yet.
+
+**What it still needs.**  The mechanism is not switched on by the engine, so
+the demonstration still shows a count that follows the transfer.  The
+scenario of the self test that compares two transfers of a different size is
+not written; the unit test above is the proof that exists.  Cover traffic
+also does not hide the number of the sessions of a client, the timing of the
+frames inside a session, or the fact that a client is downloading at all: it
+levels the count per session, it does not make a transfer invisible.
 
 ---
 

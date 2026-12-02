@@ -516,6 +516,17 @@ pub enum FrameKind {
     Data = 1,
     /// One fragment of a message that does not fit into a single frame.
     Fragment = 2,
+    /// A frame that carries no message.
+    ///
+    /// The padding of a frame hides the length of one message, but a
+    /// session that is counted by its frames still describes the transfer
+    /// that runs in it: a content of a hundred chunks is a hundred answers.
+    /// A cover frame carries a payload that is as random and as long as
+    /// every other frame and that no handler reads; a session is filled up
+    /// to a level with them, so that the number of the frames of a session
+    /// says how much traffic a client *chose to look like* and not how many
+    /// chunks a content has.
+    Cover = 3,
 }
 
 impl FrameKind {
@@ -524,6 +535,7 @@ impl FrameKind {
             0 => Ok(FrameKind::Control),
             1 => Ok(FrameKind::Data),
             2 => Ok(FrameKind::Fragment),
+            3 => Ok(FrameKind::Cover),
             other => Err(Error::Protocol(format!("unknown frame kind {other}"))),
         }
     }
@@ -926,6 +938,11 @@ impl Mux {
     /// fragments are expected.  The fragments of a message may arrive in any
     /// order, they are collected until the whole message is covered.
     pub fn accept(&mut self, frame: &Frame) -> Result<Option<Vec<u8>>> {
+        // A cover frame carries no message: it is dropped here, before any
+        // buffer is allocated for it, and it never completes one.
+        if frame.kind == FrameKind::Cover {
+            return Ok(None);
+        }
         if frame.kind != FrameKind::Fragment {
             return Ok(Some(frame.payload.clone()));
         }
@@ -1205,6 +1222,33 @@ mod tests {
             error.to_string().contains("onion header"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_cover_frame_never_completes_a_message() {
+        // A cover frame carries no message: the receiver drops it before it
+        // allocates a buffer, and it cannot be mistaken for the end of a
+        // fragmented message of the same channel.
+        let mut mux = Mux::new();
+        let cover = Frame {
+            channel: 7,
+            kind: FrameKind::Cover,
+            payload: vec![0xAB; DEFAULT_FRAME_SIZE - FRAME_HEADER_LEN],
+        };
+        assert!(mux.accept(&cover).unwrap().is_none());
+        // The frame kind survives the encoding round trip, so a cover frame
+        // of the wire is recognised as one.
+        let encoded = encode_frame(&cover, Some(DEFAULT_FRAME_SIZE)).expect("the frame is encoded");
+        assert_eq!(encoded.len(), DEFAULT_FRAME_SIZE);
+        let (decoded, _) = decode_frame(&encoded).expect("the frame is decoded");
+        assert_eq!(decoded.kind as u8, FrameKind::Cover as u8);
+        assert!(mux.accept(&decoded).unwrap().is_none());
+        // A message of the same channel still arrives.
+        let frames = mux
+            .encode_frames(7, FrameKind::Data, b"a message", Some(DEFAULT_FRAME_SIZE))
+            .unwrap();
+        let (frame, _) = decode_frame(&frames[0]).unwrap();
+        assert_eq!(mux.accept(&frame).unwrap().as_deref(), Some(&b"a message"[..]));
     }
 
     #[test]

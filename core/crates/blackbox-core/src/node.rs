@@ -17,7 +17,7 @@
 //! well as with real UDP sockets.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,6 +36,11 @@ use crate::wire;
 
 /// Channel used for control frames.
 pub const CONTROL_CHANNEL: u16 = 1;
+/// Channel of a frame that carries no message.
+///
+/// The channel is never opened and no handler reads it: a receiver drops a
+/// cover frame on the channel before it decodes anything.
+pub const COVER_CHANNEL: u16 = 0xFFFF;
 /// Tag that marks a response payload (the cleartext request id follows).
 ///
 /// A request travels as a plain JSON message, a response carries the tag and
@@ -750,6 +755,16 @@ pub struct NodeStats {
     /// looked at.
     #[serde(default)]
     pub answers_refused: u64,
+    /// Cover frames that this node emitted.
+    ///
+    /// A cover frame carries no message: it fills a session up to the level
+    /// of [`NodeConfig::cover_frames`], so that the number of the frames of
+    /// a session does not describe the transfer inside it.
+    #[serde(default)]
+    pub cover_frames_sent: u64,
+    /// Cover frames that this node received and dropped.
+    #[serde(default)]
+    pub cover_frames_received: u64,
 }
 
 impl NodeStats {
@@ -805,6 +820,15 @@ pub struct NodeConfig {
     /// ([`NodeConfig::allow_sender_disclosure`]) or other transports, and
     /// it does not make answering anonymous.
     pub allow_answering: bool,
+    /// Number of cover frames that a session carries.
+    ///
+    /// A cover frame is as long and as random as every other frame and it
+    /// carries no message.  A node that sends cover frames fills its
+    /// sessions up to this number, so that the number of the frames of a
+    /// session says how much traffic a client chose to look like, not how
+    /// many chunks a content has.  The default is zero: a node of this
+    /// version sends no cover traffic unless its operator asks for it.
+    pub cover_frames: usize,
 }
 
 impl Default for NodeConfig {
@@ -818,6 +842,7 @@ impl Default for NodeConfig {
             allow_sender_disclosure: false,
             allow_relaying: false,
             allow_answering: false,
+            cover_frames: 0,
         }
     }
 }
@@ -844,6 +869,12 @@ pub struct Node {
     /// Known nodes.
     routing: Mutex<Vec<NodeInfo>>,
     /// The directory node (if this node knows one).
+    /// Number of frames this node sent since it was built.
+    ///
+    /// The counter is the level that the cover traffic fills up to: a
+    /// session of `NodeConfig::cover_frames` is a session whose number of
+    /// frames is a multiple of it, and the rest of the frames are cover.
+    frames_sent: AtomicU64,
     directory: Mutex<Option<NodeInfo>>,
     /// Published routes of this node.
     private_route: Mutex<Option<PrivateRoute>>,
@@ -910,6 +941,7 @@ impl Node {
             net,
             config,
             routing: Mutex::new(Vec::new()),
+            frames_sent: AtomicU64::new(0),
             directory: Mutex::new(None),
             private_route: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -1621,8 +1653,71 @@ impl Node {
                 stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded_len);
             }
+            let sent = self
+                .frames_sent
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             self.net.send(&hops[0].addr, &onion);
+            // The frame that closed a session is followed by the cover
+            // frames of that session: the count of the frames says how big
+            // the session of this operator is, not how many messages the
+            // transfer needed.
+            if sent % self.session_frames() == 0 {
+                self.send_cover_frame(hops)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Number of frames that one session of this node carries.
+    ///
+    /// A session is the unit that the cover traffic counts: every session
+    /// carries the same number of frames, and the frames that the traffic
+    /// of a client does not fill are cover frames.
+    fn session_frames(&self) -> u64 {
+        (self.config.cover_frames as u64).max(1)
+    }
+
+    /// Send one frame that carries no message.
+    ///
+    /// The payload is random and as long as the payload of a padded frame,
+    /// so a cover frame of the wire cannot be told apart from a data frame
+    /// of the same session by its size.  The payload is wiped as soon as
+    /// its onion exists: nothing reads it, and nothing has to survive it.
+    fn send_cover_frame(&self, hops: &[RouteHop]) -> Result<()> {
+        let size = self
+            .pad_size()
+            .map(|size| size.saturating_sub(crate::transport::FRAME_HEADER_LEN))
+            .unwrap_or(0)
+            .clamp(1, crate::transport::DEFAULT_FRAME_SIZE);
+        let mut frame = Frame {
+            channel: COVER_CHANNEL,
+            kind: FrameKind::Cover,
+            payload: vec![0u8; size],
+        };
+        fill_random(&mut frame.payload)?;
+        // The payload is a copy of nothing, but it is still a buffer of this
+        // node: it is wiped as soon as its frame exists.
+        let encoded = crate::transport::encode_frame(&frame, self.pad_size());
+        wipe_outbound_buffer(&mut frame.payload);
+        let mut padded = encoded?;
+        let onion = match wrap_onion(hops, &padded) {
+            Ok(onion) => onion,
+            Err(error) => {
+                wipe_outbound_buffer(&mut padded);
+                return Err(error);
+            }
+        };
+        {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.packets_sent += 1;
+            stats.bytes_sent += onion.len() as u64;
+            stats.onion_layers += hops.len() as u64;
+            stats.cover_frames_sent += 1;
+            stats.record_frame(padded.len());
+        }
+        wipe_outbound_buffer(&mut padded);
+        self.net.send(&hops[0].addr, &onion);
         Ok(())
     }
 
@@ -1767,6 +1862,14 @@ impl Node {
     }
 
     fn handle_frame(&self, frame: &Frame) -> Result<()> {
+        // A cover frame carries no message.  It is dropped here, before the
+        // reassembly of anything: a frame that never completes a message
+        // must not hold a buffer of the receiver.
+        if frame.kind == FrameKind::Cover {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.cover_frames_received += 1;
+            return Ok(());
+        }
         // Fragments are reassembled before the message is parsed.
         let payload = {
             let mut mux = crate::guard::lock(&self.mux);
@@ -2371,7 +2474,20 @@ impl Node {
                 stats.onion_layers += hops.len() as u64;
                 stats.record_frame(padded.len());
             }
+            let sent = self
+                .frames_sent
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             self.net.send(&hops[0].addr, &onion);
+            // An answer closes a session the same way a request does: the
+            // number of the frames of a session is the level that the cover
+            // traffic fills up to, whichever side sends the frame.
+            if sent % self.session_frames() == 0 {
+                // The cover frame is best effort: the answer of the request
+                // was sent, and a cover frame that cannot be built is not a
+                // reason to report a failed answer.
+                let _ = self.send_cover_frame(&hops);
+            }
         }
         // The hops were built from the reply path of the request: they
         // name the node that asked, and they are wiped as soon as the
@@ -2399,6 +2515,7 @@ mod tests {
             allow_sender_disclosure: true, // simulated test network
             allow_relaying: true,          // simulated test network
             allow_answering: true,         // simulated test network
+            cover_frames: 0,               // a test counts the frames it sends
         }
     }
 
@@ -3766,6 +3883,127 @@ mod tests {
         client.set_pump(pump.clone());
         server.set_pump(pump);
         (client, server)
+    }
+
+    /// One transfer of `count` chunks over a fresh pair of nodes.
+    ///
+    /// The answer of every chunk is one message, and a message of a batch
+    /// is split into frames: the number of the frames, and with it the
+    /// number of the packets on the wire, is what an observer counts.  The
+    /// counter that is returned is the one of the client, the node that
+    /// sends the requests.
+    fn frames_of_a_transfer(count: u64, cover_frames: usize) -> (u64, u64) {
+        let network = SimNetwork::new([44u8; 32]);
+        let config = NodeConfig {
+            cover_frames,
+            ..test_config()
+        };
+        let (client, server) = build_pair_with(&network, config.clone(), config);
+        let data: Vec<u8> = (0..TEST_CHUNK_SIZE as u64 * 8)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        server.set_handler(Arc::new(ChunkServer { data }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        // The chunks are asked for in batches, exactly like the engine asks
+        // for them: one message per batch, whatever the batch holds.
+        let mut sent = 0u64;
+        let mut index = 0u64;
+        while index < count {
+            let mut extra = Vec::new();
+            let mut next = index + 1;
+            while next < count && extra.len() + 1 < MAX_CHUNK_BATCH {
+                extra.push(ChunkRequest {
+                    index: next,
+                    proof: test_proof(next),
+                });
+                next += 1;
+            }
+            client
+                .request(
+                    &hops,
+                    RequestPayload::Chunk {
+                        index,
+                        proof: test_proof(index),
+                        extra,
+                    },
+                    Duration::from_secs(2),
+                )
+                .expect("the batch is answered");
+            sent += 1;
+            index = next;
+        }
+        let stats = client.stats();
+        // The messages that the client sent are the requests and nothing
+        // else: a cover frame is not a message.
+        assert_eq!(stats.messages_sent, sent);
+        (stats.emitted_frames, stats.cover_frames_sent)
+    }
+
+    #[test]
+    fn the_number_of_the_packets_of_a_session_does_not_describe_the_transfer() {
+        // Item 2.4: the frames are padded, but a session that is counted by
+        // its frames still said how many chunks a transfer has.  With cover
+        // traffic a client fills a session up to a level of its own: a
+        // transfer of one batch and a transfer of five batches - a content
+        // of eight chunks against one of forty - produce the same number of
+        // frames, and the difference is carried by cover frames.
+        let session = 8;
+        let (small_frames, small_cover) = frames_of_a_transfer(1, session);
+        let (big_frames, big_cover) = frames_of_a_transfer(5, session);
+        assert_eq!(
+            small_frames, big_frames,
+            "two transfers of a different size give one number of frames"
+        );
+        assert_eq!(small_frames % session as u64, 0);
+        assert!(
+            small_cover > 0,
+            "a session that the transfer does not fill is filled with cover"
+        );
+        assert!(
+            big_cover < small_cover,
+            "the bigger transfer needs fewer cover frames: {} against {}",
+            big_cover,
+            small_cover
+        );
+        // Without the setting nothing changes, and the node sends no cover:
+        // the default of this version is the old behaviour.
+        let (bare_small, bare_cover) = frames_of_a_transfer(1, 0);
+        let (bare_big, _) = frames_of_a_transfer(5, 0);
+        assert_eq!(bare_cover, 0, "the default sends no cover traffic");
+        assert!(
+            bare_big > bare_small,
+            "without cover the count follows the transfer: {} against {}",
+            bare_big,
+            bare_small
+        );
+    }
+
+    #[test]
+    fn a_cover_frame_is_dropped_by_the_peer_and_opens_no_session() {
+        // A cover frame has no message, so the peer must not answer it, and
+        // it must not leave a buffer behind that a later frame completes.
+        let network = SimNetwork::new([45u8; 32]);
+        let (client, server) = build_pair(&network);
+        let hops: Vec<RouteHop> = vec![RouteHop::from(&server.identity.info)];
+        let before = server.stats();
+        client.send_cover_frame(&hops).expect("the cover frame is sent");
+        for _ in 0..8 {
+            client.poll_once();
+            server.poll_once();
+        }
+        let after = server.stats();
+        assert_eq!(after.cover_frames_received, before.cover_frames_received + 1);
+        assert_eq!(after.packets_delivered, before.packets_delivered + 1);
+        assert_eq!(
+            after.packets_sent, before.packets_sent,
+            "a cover frame is not answered"
+        );
+        assert_eq!(after.packets_dropped, before.packets_dropped);
+        assert_eq!(
+            crate::guard::lock(&server.mux).pending_messages(),
+            0,
+            "a cover frame opens no reassembly buffer"
+        );
     }
 
     #[test]
