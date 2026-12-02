@@ -334,6 +334,21 @@ pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
 /// back as a part of the document and drops it.
 pub const DESCRIPTOR_PADDING_STEP: usize = 4096;
 
+/// The identifier of a descriptor, as the index carries it.
+///
+/// The index does not hold the descriptor, only the slot of it, and the
+/// slot needs an identifier that a client can compare with what the plan
+/// says.  It is the digest of the plan's commitment - the content id - so
+/// it is a function of the plan alone and every party that holds the plan
+/// computes the same one.  It is not a secret: the content id is carried by
+/// the magnet link, and this is a shorter spelling of it that fits a slot.
+pub fn descriptor_id(descriptor: &TorrentDescriptor) -> [u8; 16] {
+    let digest = descriptor.compute_info_hash();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
 /// Seal a descriptor with the key that the magnet secret derives.
 ///
 /// The descriptor is the cleartext of the answer of a provider, the key is

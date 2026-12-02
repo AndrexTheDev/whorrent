@@ -596,21 +596,46 @@ its own seeder* — for the plan that a seeder serves over its route; a plan
 that keeps the content id of the magnet and only changes its public alias is
 still caught, because the alias is part of the content id.
 
-**What it still needs.**  A publisher outside of the engine still cannot put a
-content into the *demonstration*: the catalogue is the fixed list in
-`build_demo_catalogue`, and an announcement that the index does not know is
-reachable by its content id but not by a keyword search — a shard does not
-index an announced descriptor, its keyword index is built from the catalogue.  A
-publishing path that a user can drive end to end therefore needs the
-engine to announce, index and serve a content of its own.
+**The announcement is indexed.**  The directory hands the slot of every
+announcement that it takes to the shards of the index
+(`Node::set_index_shards`), so an announced content is no longer reachable by
+its content id alone: the lookup of the content id answers with the slot, and
+the keywords of the announcement go into the keyword directory, which is what
+a blind search finds a content by.  The directory cannot read the sealed plan,
+so the publisher states the size, the identifier of the sealed plan
+(`torrent::descriptor_id`, a function of the plan alone) and the keywords; a
+client trusts none of them and checks the plan it opens against the content
+id.  The shard grew for this: `ShardDb` keeps the entries and derives the
+layout from them, `publish_slot` appends a slot and the keywords that point at
+it, and the layout — the buckets, the capacity, the position of every content
+id — is derived again, so the two commitments of a shard follow an
+announcement the same way on every shard.  A slot is appended and never moved,
+because its position is the PIR index of it; a content that a shard already
+holds is not appended twice, so a repeated announcement moves nothing.  The
+order of the announcements is the order that the directory took them in, which
+is the only order that every shard sees; a publisher that wrote to the shards
+itself would race with the next one and the shards would commit to different
+indexes.  The shard is bounded at the query (`MAX_SLOTS`), it appends only a
+slot that a directory handed over, and a directory that hands out an
+announcement the shard refuses names the shard and the reason.
 
-**How it is proved.**  A provider outside of the engine publishes a
-content, and a client that knows the magnet link of that content receives
-the chunks of it.  Today: `node::tests::a_publisher_announces_a_descriptor_and_a_client_fetches_it`
-publishes from a node that is not the engine and opens the received plan,
-and the two regressions next to it prove the refusal of a taken alias and
-of a took-over content id.  The transfer of the chunks of such a content is
-the part that needs the engine.
+**What it still needs.**  The engine still serves the catalogue of the
+demonstration and only the catalogue: `build_demo_catalogue` is the fixed list,
+no engine call announces a content of its own, and there is no way for a user
+to publish or to serve one.  The index can grow now, the publishing path that a
+user can drive end to end — announce, index, serve, and find again after a
+restart — is the part that is left.
+
+**How it is proved.**  `node::tests::an_announced_content_is_found_by_its_content_id_and_by_a_search`
+publishes from a node that is not the engine, checks that the slot landed in
+every shard with the same commitment, and resolves the content afterwards both
+by its content id and by a word of its title over a client that never searched
+for it.  `a_repeated_announcement_moves_no_slot_and_a_second_publisher_cannot_take_one`
+proves that a second announcement appends nothing, and
+`a_publisher_announces_a_descriptor_and_a_client_fetches_it` with the two
+regressions next to it keep the directory itself in check — the sealed plan,
+the taken alias and the took-over content id.  The transfer of the chunks of
+such a content is still the part that needs the engine.
 
 ### 2.4 The traffic of the overlay leaks the number of the chunks
 
