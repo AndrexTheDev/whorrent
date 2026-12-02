@@ -238,7 +238,11 @@ number of the shard that was chosen.
 
 **How it is proved.**  The algebra of the new scheme is proved over
 `GF(2^8)` like the split scheme, and the configuration keeps refusing a
-single shard until the new scheme is in place.
+single shard until the new scheme is in place.  It also refuses shards
+that provably reach the same operator (the same backend twice, the same
+direct address, the same overlay node or the same in-process database)
+before anything is contacted; two distinct operators that secretly collude
+cannot be detected this way and remain a property of the deployment.
 
 ### 1.7 Nobody outside the project has read the protocol
 
