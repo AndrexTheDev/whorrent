@@ -465,6 +465,7 @@ web/                       the site: the landing page and the browser QA console
 assets/brand/              the mark of the project and the intro animation
 assets/brand/source/       the delivered animation, the source of the brand
 tools/build_brand.py       builds every artefact of the brand
+tools/check_rust_syntax.mjs  balances the delimiters of a Rust source for environments without a Rust toolchain (not a compiler)
 .github/workflows/ci.yml   the build and validation pipeline
 scripts/emit-annotations.py  turns cargo logs into compact check annotations
 scripts/check-abi.py       checks the header of the C ABI against the crate
