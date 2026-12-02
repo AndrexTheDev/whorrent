@@ -283,6 +283,40 @@ pub fn descriptor_key_from_secret(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
     crate::crypto::derive_key(secret, b"blackbox-descriptor-v1")
 }
 
+/// Seal a descriptor with the key that the magnet secret derives.
+///
+/// The descriptor is the cleartext of the answer of a provider, the key is
+/// derived from the secret of the content.  Both exist only until the
+/// cipher has sealed the descriptor: the serialized copy is wiped right
+/// after, and the local copy of the key once the cipher holds it.  The
+/// sealed blob is the answer itself and stays untouched.
+pub fn seal_descriptor(
+    secret: &[u8; SECRET_LEN],
+    descriptor: &TorrentDescriptor,
+) -> crate::error::Result<Vec<u8>> {
+    let mut key = descriptor_key_from_secret(secret);
+    let aead = crate::crypto::Aead::new(key);
+    crate::crypto::wipe_key_material(&mut key);
+    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(descriptor)?);
+    aead.seal(&plaintext, b"descriptor")
+}
+
+/// Open a descriptor with the key that the magnet secret derives.
+///
+/// The counterpart of [`seal_descriptor`]: the local copy of the key is
+/// wiped once the cipher holds it, and the buffer of the cleartext is
+/// wiped right after the descriptor was parsed out of it.
+pub fn open_descriptor(
+    secret: &[u8; SECRET_LEN],
+    blob: &[u8],
+) -> crate::error::Result<TorrentDescriptor> {
+    let mut key = descriptor_key_from_secret(secret);
+    let aead = crate::crypto::Aead::new(key);
+    crate::crypto::wipe_key_material(&mut key);
+    let plaintext = zeroize::Zeroizing::new(aead.open(blob, b"descriptor")?);
+    Ok(serde_json::from_slice(&plaintext)?)
+}
+
 /// Prove that a peer knows the secret of a content.
 ///
 /// The route of a content is **not** a secret: the directory stores it and
@@ -858,5 +892,48 @@ mod tests {
         // The multiplication must not overflow.
         assert_eq!(chunk_range(u64::MAX, 4, 10), None);
         assert_eq!(chunk_range(1 << 40, 1 << 20, 10), None);
+    }
+
+    #[test]
+    fn sealing_and_opening_a_descriptor_leaves_no_key_material_behind() {
+        // The descriptor is the cleartext of the answer of a provider.  It
+        // is serialized into an owned buffer, sealed with a key that is
+        // derived from the magnet secret, and the buffer and the local copy
+        // of the key are wiped once the cipher holds them.  Opening does the
+        // same on the other side, and the descriptor survives both ways.
+        let secret = [4u8; SECRET_LEN];
+        let descriptor = TorrentDescriptor::from_bytes("a documentary", b"the payload of the content", 8);
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let blob = seal_descriptor(&secret, &descriptor).expect("the descriptor is sealed");
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        // Exactly the derived key: the cipher keeps its own copy and wipes
+        // that one on drop, the local copy is wiped here.
+        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped");
+        assert_eq!(wiped[0].len(), 32, "the wiped copy is a derived key");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        let opened = open_descriptor(&secret, &blob).expect("the descriptor opens");
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped");
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
+        assert_eq!(opened.name, descriptor.name);
+        assert_eq!(opened.chunks.len(), descriptor.chunks.len());
+        assert_eq!(opened.compute_info_hash(), descriptor.compute_info_hash());
+    }
+
+    #[test]
+    fn a_descriptor_that_does_not_open_wipes_its_key() {
+        // A wrong secret produces a key that does not open the blob: the
+        // local copy of that key is wiped as well, so a refusal does not
+        // leave key material behind.
+        let descriptor = TorrentDescriptor::from_bytes("a documentary", b"the payload", 8);
+        let blob = seal_descriptor(&[1u8; SECRET_LEN], &descriptor).expect("the descriptor is sealed");
+        crate::crypto::WIPED_KEYS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        open_descriptor(&[2u8; SECRET_LEN], &blob).expect_err("the wrong secret cannot open the blob");
+        let wiped = crate::crypto::WIPED_KEYS.with(|watch| watch.borrow_mut().take().unwrap());
+        assert_eq!(wiped.len(), 1, "the local copy of the key is wiped before the failure");
+        assert_eq!(wiped[0].len(), 32);
+        assert!(wiped.iter().flatten().all(|byte| *byte == 0));
     }
 }

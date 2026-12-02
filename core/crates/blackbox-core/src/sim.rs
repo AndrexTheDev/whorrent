@@ -25,7 +25,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::Aead;
 use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
 use crate::node::{
@@ -221,9 +220,11 @@ impl TestOverlay {
                 let secret = secret.ok_or_else(|| {
                     Error::Protocol("the provider did not deliver the magnet secret".into())
                 })?;
-                let aead = Aead::new(crate::torrent::descriptor_key_from_secret(&secret));
-                let plaintext = aead.open(&blob, b"descriptor")?;
-                let descriptor: TorrentDescriptor = serde_json::from_slice(&plaintext)?;
+                // The helper wipes the local copy of the derived key and
+                // the buffer of the cleartext once the descriptor has been
+                // parsed out of it.
+                let descriptor: TorrentDescriptor =
+                    crate::torrent::open_descriptor(&secret, &blob)?;
                 if descriptor.version != crate::torrent::DESCRIPTOR_VERSION {
                     return Err(Error::Protocol(format!(
                         "the descriptor has version {}, this client speaks version {}",
@@ -308,9 +309,10 @@ impl RequestHandler for QaProvider {
                     return Err(Error::NotFound("unknown descriptor".into()));
                 }
                 let magnet = Magnet::new([0u8; crate::torrent::CONTENT_ID_LEN], self.secret, None);
-                let aead = Aead::new(magnet.descriptor_key());
-                let plaintext = serde_json::to_vec(&self.descriptor)?;
-                let blob = aead.seal(&plaintext, b"descriptor")?;
+                // The descriptor is the cleartext of the answer: the
+                // helper wipes its serialized copy and the local copy of
+                // the derived key as soon as the cipher has sealed it.
+                let blob = crate::torrent::seal_descriptor(&magnet.secret, &self.descriptor)?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
                     // A content that is not discoverable never hands out its

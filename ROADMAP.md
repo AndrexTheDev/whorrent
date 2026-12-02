@@ -212,7 +212,11 @@ response cannot be delivered or was served.  The reply path of a request -
 the list of relays that ends at the node that asked - is wiped as soon as
 the answer is on its way or the request is refused, together with the
 route hops that were built from it, so that a node does not keep the
-description of the peer that asked. Serialized descriptor and journal entry buffers,
+description of the peer that asked.  The descriptor itself is the
+cleartext of a provider answer: sealing and opening it go through one
+helper each, so that every seeder and every client wipes the serialized
+copy and the local copy of the descriptor key as soon as the cipher holds
+them, on the refusal path as well. Serialized descriptor and journal entry buffers,
 the unmasked journal, its mask and keystream blocks are guarded on drop;
 the descriptor writer also borrows rather than cloning the descriptor. Chunk
 keystream generation avoids overshooting its requested length and wipes its
