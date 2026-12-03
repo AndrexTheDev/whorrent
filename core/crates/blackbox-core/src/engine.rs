@@ -24,7 +24,9 @@ use crate::net::{Net, SimNetwork};
 use crate::node::{Message, Node, NodeConfig, RequestHandler, RequestPayload, ResponsePayload};
 use crate::storage::{BlindedStore, ChunkEntry, ForensicsReport, StoreStats, StoredTorrent};
 use crate::torrent::{Magnet, TorrentDescriptor};
-use crate::transport::{CompiledRoute, LatencyPolicy, NodeId, NodeInfo, PaddingPolicy, PrivateRoute};
+use crate::transport::{
+    CompiledRoute, LatencyPolicy, NodeId, NodeInfo, PaddingPolicy, PrivateRoute,
+};
 
 /// Privacy level of the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,6 +794,9 @@ impl Engine {
             cover_frames: 0,
         };
 
+        // The stop flag is shared with the background workers.
+        let stop = Arc::new(AtomicBool::new(false));
+
         // The nodes of this engine inside the overlay.  An engine that joins
         // the overlay of another one brings a single node: its client.  The
         // directory, the shards and the seeder belong to the engine that
@@ -816,6 +821,9 @@ impl Engine {
                     node_seed,
                 )?);
                 nodes.push(node);
+                // The node has to be moved while the requests below wait
+                // for their answer.
+                start_network(&nodes, &stop, config.background_threads);
                 (
                     overlay.directory.clone(),
                     overlay.shards.clone(),
@@ -852,6 +860,9 @@ impl Engine {
                 for node in &nodes {
                     directory.register_node(node.identity.info.clone());
                 }
+                // The nodes answer the requests of the builder below, and
+                // the packets of a node that nobody moves never leave.
+                start_network(&nodes, &stop, config.background_threads);
 
                 // The seeder publishes its private route.
                 let provider_route = provider.publish_private_route(node_config.private_hops)?;
@@ -924,7 +935,10 @@ impl Engine {
                 directory.set_index_shards(shard_backends);
                 (
                     directory.identity.info.clone(),
-                    shard_nodes.iter().map(|node| node.identity.info.clone()).collect(),
+                    shard_nodes
+                        .iter()
+                        .map(|node| node.identity.info.clone())
+                        .collect(),
                     shard_routes,
                     Some((provider.clone(), catalogue)),
                 )
@@ -977,29 +991,6 @@ impl Engine {
             seed_bytes,
         )?);
 
-        // The stop flag is shared with the background workers.
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Without threads the caller drives the network with `tick`; the pump
-        // below makes the blocking requests work in that mode as well.  A
-        // client that joins an overlay pumps its own node and the nodes of
-        // the engine that built the overlay: the demo seeder answers only
-        // when somebody moves its packets.
-        if !config.background_threads {
-            // Only the nodes of this engine: a node that is polled twice in
-            // one round would pump itself while it is being pumped.  The
-            // nodes of an overlay that this engine joined belong to the
-            // engine that built it, and that engine moves them.
-            let handles: Vec<Arc<Node>> = nodes.clone();
-            let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                for node in &handles {
-                    node.poll_once();
-                }
-            });
-            for node in &nodes {
-                node.set_pump(pump.clone());
-            }
-        }
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
         let store = Arc::new(if cfg!(target_arch = "wasm32") {
@@ -1009,10 +1000,15 @@ impl Engine {
         });
 
         let background_threads = config.background_threads;
-        let known_nodes: Vec<crate::transport::NodeInfo> = nodes
+        let mut known_nodes: Vec<crate::transport::NodeInfo> = nodes
             .iter()
             .map(|node| node.identity.info.clone())
             .collect();
+        if let Some(overlay) = &joining {
+            // An engine that joined an overlay knows the nodes of that
+            // overlay as well, and it hands them on with its own handle.
+            known_nodes.extend(overlay.known_nodes.iter().cloned());
+        }
         let engine = Arc::new(Engine {
             config,
             joined: if joining.is_some() {
@@ -1373,7 +1369,9 @@ impl Engine {
         // The route first: the announcement carries its identifier.
         let route = match self.node.private_route() {
             Some(route) => route,
-            None => self.node.publish_private_route(self.config.privacy.private_hops())?,
+            None => self
+                .node
+                .publish_private_route(self.config.privacy.private_hops())?,
         };
         magnet.provider_node = Some(self.node.identity.node_id);
         magnet.provider_route = Some(route.route_id);
@@ -1423,10 +1421,9 @@ impl Engine {
         // The node answers chunks as well, not only descriptors: a publisher
         // that announced a content and cannot serve a chunk of it would be a
         // slot that leads nowhere.
-        self.node
-            .set_handler(Arc::new(SeederHandler {
-                content: self.provider.clone(),
-            }));
+        self.node.set_handler(Arc::new(SeederHandler {
+            content: self.provider.clone(),
+        }));
         Ok(PublishOutcome {
             magnet_uri,
             content_id,
@@ -1640,9 +1637,7 @@ impl Engine {
         let version = self.store.version();
         let mut cache = crate::guard::lock(&self.audit);
         if let Some(cached) = cache.as_ref() {
-            if cached.version == version
-                && cached.hashes == known_hashes
-                && cached.names == names
+            if cached.version == version && cached.hashes == known_hashes && cached.names == names
             {
                 return cached.report.clone();
             }
@@ -1707,15 +1702,18 @@ impl Engine {
         magnet: &Magnet,
         descriptor: &TorrentDescriptor,
     ) -> Result<()> {
-        let (blob, alias) = self.node.fetch_descriptor(magnet.info_hash).map_err(|error| {
-            Error::Protocol(format!(
-                "the content is not announced to the directory: {error}"
-            ))
-        })?;
+        let (blob, alias) = self
+            .node
+            .fetch_descriptor(magnet.info_hash)
+            .map_err(|error| {
+                Error::Protocol(format!(
+                    "the content is not announced to the directory: {error}"
+                ))
+            })?;
         // The secret of an announcement is derived from the content id
         // alone, so the client does not need the magnet secret to check it.
-        let announced = crate::torrent::open_descriptor(&magnet.descriptor_secret, &blob)
-            .map_err(|error| {
+        let announced =
+            crate::torrent::open_descriptor(&magnet.descriptor_secret, &blob).map_err(|error| {
                 Error::Protocol(format!(
                     "the announcement does not open with the secret of the content: {error}"
                 ))
@@ -2339,6 +2337,48 @@ static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// and the caller learns that the step failed.
 ///
 /// The answer is `true` when the step survived.
+/// Let the nodes of an engine answer each other.
+///
+/// Without threads the caller drives the network with [`Engine::tick`], and
+/// the blocking requests of the builder would never see an answer if nobody
+/// moved the packets in the meantime: every node gets a pump that moves the
+/// nodes of this engine.  With threads a worker does the same in a loop.
+/// The nodes of another engine are never moved here - they belong to the
+/// engine that built them.
+fn start_network(nodes: &[Arc<Node>], stop: &Arc<AtomicBool>, background_threads: bool) {
+    let handles: Vec<Arc<Node>> = nodes.to_vec();
+    if !background_threads {
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        for node in nodes {
+            node.set_pump(pump.clone());
+        }
+        return;
+    }
+    let engine_flag = stop.clone();
+    std::thread::spawn(move || {
+        let mut index = 0usize;
+        while !engine_flag.load(Ordering::Relaxed) {
+            // A panic inside a worker must not end the thread: the engine
+            // would silently stop working, the transfers would not move any
+            // more and nobody would know why.  The step is guarded and the
+            // worker carries on.
+            let survived = worker_step(|| {
+                let _ = handles[index % handles.len()].poll_once();
+            });
+            index += 1;
+            if !survived {
+                crate::net::sleep(Duration::from_millis(50));
+            } else if index % 32 == 0 {
+                crate::net::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+}
+
 fn worker_step(step: impl FnOnce()) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
         Ok(()) => true,
