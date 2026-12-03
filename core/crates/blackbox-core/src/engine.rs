@@ -383,8 +383,8 @@ pub struct PublishOutcome {
     /// The content id of the plan.
     #[serde(with = "crate::crypto::digest")]
     pub content_id: [u8; crate::torrent::CONTENT_ID_LEN],
-    /// The identifier of the sealed descriptor.
-    #[serde(with = "crate::crypto::digest")]
+    /// The identifier of the sealed descriptor.  It is 16 bytes, so it is
+    /// not a SHA3-512 digest and it is serialised as a plain array.
     pub descriptor_id: [u8; 16],
     /// The size of the content in bytes.
     pub size: u64,
@@ -2411,8 +2411,13 @@ impl RequestHandler for EngineHandler {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let provider = crate::guard::lock(&*self.engine.provider);
+                // The client answers with the content that its own store
+                // holds, for the identifier that was asked for: a client
+                // that downloaded a content serves it again, and a client
+                // that never held it has nothing to hand out.
                 let content = provider
-                    .as_ref()
+                    .resolve(Some(descriptor_id), None)
+                    .or_else(|| provider.single())
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
                 let expected = content
                     .magnet
