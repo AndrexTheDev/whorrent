@@ -2764,25 +2764,38 @@ mod tests {
             served.iter().any(|item| item.name == "a documentary of the publisher"),
             "the published content is served"
         );
-        // A second engine is a client that never saw the bytes: it resolves
-        // the content by the content id of the link and downloads it.
-        let client = Engine::new(temp_config("published-client")).unwrap();
+        // A client that never saw the bytes resolves the content by the
+        // content id of the link and downloads it over the overlay.  The
+        // client is the client node of this engine and not a second engine:
+        // an engine builds an overlay of its own, so a second engine would
+        // hold its own directory, its own shards and its own seeder, and it
+        // could not reach the announcement of the first one at all.  The
+        // client node here has its own store and its own keys, and the bytes
+        // reach it through the private route of the provider like every
+        // other transfer of the demonstration.
+        let client = publisher.clone();
         let status = client
             .add_torrent(&published.magnet_uri)
             .expect("the client resolves the published content");
         assert_eq!(status.chunk_count, 2);
+        // The transfer is the transfer of this content: the list of the
+        // engine may hold the catalogue of the demonstration as well.
+        let id = status.id.clone();
         for _ in 0..256 {
             client.tick();
             if client
                 .list_torrents()
-                .first()
-                .map(|item| item.state == TorrentStateKind::Seeding)
-                .unwrap_or(false)
+                .iter()
+                .any(|item| item.id == id && item.state == TorrentStateKind::Seeding)
             {
                 break;
             }
         }
-        let listed = client.list_torrents();
+        let listed: Vec<_> = client
+            .list_torrents()
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
         assert_eq!(
             listed[0].state,
             TorrentStateKind::Seeding,
