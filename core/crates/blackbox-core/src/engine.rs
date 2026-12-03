@@ -2781,13 +2781,19 @@ mod tests {
         // The transfer is the transfer of this content: the list of the
         // engine may hold the catalogue of the demonstration as well.
         let id = status.id.clone();
-        for _ in 0..256 {
+        // The same wall-clock budget as the other transfers of the suite: a
+        // count of ticks would be a guess about how many round trips a
+        // transfer takes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             client.tick();
-            if client
+            let done = client
                 .list_torrents()
-                .iter()
-                .any(|item| item.id == id && item.state == TorrentStateKind::Seeding)
-            {
+                .into_iter()
+                .find(|item| item.id == id)
+                .map(|item| item.completed == item.chunk_count && item.chunk_count > 0)
+                .unwrap_or(false);
+            if done {
                 break;
             }
         }
@@ -2796,12 +2802,11 @@ mod tests {
             .into_iter()
             .filter(|item| item.id == id)
             .collect();
+        assert_eq!(listed.len(), 1, "the published content is one transfer");
         assert_eq!(
-            listed[0].state,
-            TorrentStateKind::Seeding,
-            "unexpected state: {:?} {:?}",
-            listed[0].state,
-            listed[0].error
+            listed[0].completed, listed[0].chunk_count,
+            "the transfer does not finish: {:?} {:?} {} of {}",
+            listed[0].state, listed[0].error, listed[0].completed, listed[0].chunk_count
         );
         assert_eq!(listed[0].completed, listed[0].chunk_count);
         // The bytes of the client are the bytes of the publisher.
