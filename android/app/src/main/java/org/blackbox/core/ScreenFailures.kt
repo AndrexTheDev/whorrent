@@ -38,6 +38,12 @@ enum class FailureTopic {
 
     /** The self test that did not answer. */
     SELF_TEST,
+
+    /** A publication that the core refused. */
+    PUBLISH,
+
+    /** The list of the served contents that could not be read. */
+    SERVED,
 }
 
 /**

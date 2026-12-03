@@ -61,6 +61,16 @@ test.describe('BlackBox core in the browser', () => {
         expect(about).toContain('never contacted');
         expect(about).toContain('sees your address');
 
+        // The panel of the publications names its own limits, next to the
+        // button that publishes: a publication cannot be withdrawn, the
+        // node that published it is its only seeder, and a search result
+        // carries no secret.
+        await page.locator('.tab[data-tab="publish"]').click();
+        const publish = await text('#panel-publish');
+        expect(publish).toContain('cannot be withdrawn');
+        expect(publish).toContain('only seeder');
+        expect(publish).toContain('carries no secret');
+
         // The console offers no public mode: the privacy level that
         // offers the least privacy is called `fast`, and not `standard`,
         // because the word belonged to the public mode of BitTorrent.
@@ -428,5 +438,56 @@ test.describe('BlackBox core in the browser', () => {
         const running = page.locator('#transfer-list .result').filter({ hasText: 'a content that runs' });
         await expect(running.locator('button[data-action="pause"]')).toHaveText('Pause');
         await expect(running.locator('button[data-action="resume"]')).toHaveCount(0);
+    });
+
+    test('a content is published and the node serves it', async ({ page }) => {
+        // The publishing path of the core, driven through the same
+        // WebAssembly binding that the browser uses: the node announces
+        // the plan, indexes the words and serves the content, and the
+        // answer of the call is the magnet link of the content.
+        await page.locator('.tab[data-tab="publish"]').click();
+        await page.locator('#publish-name').fill('a documentary of the console');
+        await page.locator('#publish-payload').fill(
+            'the bytes of a content that a node publishes, and that another ' +
+            'client downloads over the private route of the publisher'
+        );
+        await page.locator('#publish-keywords').fill('documentary, console');
+        await page.locator('#publish-button').click();
+
+        await expect(page.locator('#publish-notice')).toContainText('published');
+        const outcome = page.locator('#publish-outcome');
+        await expect(outcome).toContainText('Magnet link');
+        const link = await page.locator('#publish-outcome dd').first().innerText();
+        // The link is the answer of the publication: it names the content
+        // and it opens the plan, so it is the whole link and not a part of
+        // it.
+        expect(link).toContain('magnet:?xt=');
+
+        // The node serves what it published, and the panel shows it.
+        await expect(page.locator('#served-list')).toContainText(
+            'a documentary of the console'
+        );
+        await expect(page.locator('#served-list')).toContainText('only with the magnet link');
+
+        // The words of the publication reach the index: a blind search
+        // finds the content by the word that the user gave it.
+        const hits = await page.evaluate((word) => {
+            const payload = JSON.parse(window.__blackboxState.engine.search(word));
+            return payload.value || [];
+        }, 'documentary');
+        expect(hits.length).toBeGreaterThan(0);
+        expect(hits[0].magnet_uri).toContain('magnet:?xt=');
+    });
+
+    test('a publication without a payload is refused with a reason', async ({ page }) => {
+        // The reason of a refused publication belongs to the publication:
+        // an empty payload is named, and the panel does not claim that a
+        // content was published.
+        await page.locator('.tab[data-tab="publish"]').click();
+        await page.locator('#publish-name').fill('a content without bytes');
+        await page.locator('#publish-button').click();
+        await expect(page.locator('#publish-notice')).toContainText('payload');
+        // Nothing was published, so the panel of the link stays empty.
+        await expect(page.locator('#publish-outcome dd')).toHaveCount(0);
     });
 });

@@ -292,4 +292,70 @@ class ParsersTest {
         assertTrue(parsed is NativeResult.Failure)
         assertTrue((parsed as NativeResult.Failure).message.isNotBlank())
     }
+
+    @Test
+    fun `a publication answer carries the link and the plan id`() {
+        // The content id is a digest and arrives as hexadecimal text, the
+        // identifier of the plan is a plain array of 16 numbers.
+        val raw = """
+            {"ok": true, "publication": {
+              "magnet_uri": "magnet:?xt=urn:whr:0084aabb",
+              "content_id": "aabbcc",
+              "descriptor_id": [1, 2, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+              "size": 98304,
+              "chunk_count": 2,
+              "keywords": ["film", "documentary"]
+            }}
+        """.trimIndent()
+        val parsed = Parsers.parsePublication(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val value = (parsed as NativeResult.Success).value
+        assertEquals("magnet:?xt=urn:whr:0084aabb", value.magnetUri)
+        assertEquals("aabbcc", value.contentId)
+        // Sixteen bytes, so thirty-two characters: the field is a plain
+        // array and not a digest.
+        assertEquals("0102ff" + "00".repeat(12) + "09", value.descriptorId)
+        assertEquals(32, value.descriptorId.length)
+        assertEquals(98304L, value.size)
+        assertEquals(2L, value.chunkCount)
+        assertEquals(listOf("film", "documentary"), value.keywords)
+    }
+
+    @Test
+    fun `a refused publication carries its reason`() {
+        val parsed = Parsers.parsePublication(
+            """{"ok": false, "code": "invalid_argument", "message": "a content without bytes cannot be published"}"""
+        )
+        assertTrue(parsed is NativeResult.Failure)
+        assertEquals("invalid_argument", (parsed as NativeResult.Failure).code)
+        assertTrue(parsed.message.contains("without bytes"))
+    }
+
+    @Test
+    fun `a publication without a document is a failure`() {
+        // The core answered that the call worked and did not carry the
+        // publication: the client does not invent one.
+        val parsed = Parsers.parsePublication("""{"ok": true}""")
+        assertTrue(parsed is NativeResult.Failure)
+        assertTrue((parsed as NativeResult.Failure).message.contains("no publication"))
+    }
+
+    @Test
+    fun `served contents are translated and a failure is not an empty list`() {
+        val ok = Parsers.parseServed(
+            """{"ok": true, "served": [{"magnet_uri": "magnet:?xt=urn:whr:00", "name": "a film",
+               "size": 12, "chunk_count": 1, "discoverable": false}]}"""
+        )
+        assertTrue(ok is NativeResult.Success)
+        val list = (ok as NativeResult.Success).value
+        assertEquals(1, list.size)
+        assertEquals("a film", list[0].name)
+        assertEquals(false, list[0].discoverable)
+
+        val refused = Parsers.parseServed(
+            """{"ok": false, "code": "not_found", "message": "invalid handle"}"""
+        )
+        assertTrue(refused is NativeResult.Failure)
+        assertEquals("not_found", (refused as NativeResult.Failure).code)
+    }
 }

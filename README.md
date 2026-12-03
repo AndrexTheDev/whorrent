@@ -40,12 +40,15 @@ before you rely on any of it.
 * A **Rust core** that implements the whole protocol.  The Android application
   only renders state; every cryptographic and network decision is taken in
   Rust and reached through a small JNI bridge.
-* A **publisher** in the core.  `Engine::publish` takes the bytes of a file,
-  cuts them in the blocks of the blinded store, announces the plan to the
-  directory — which hands the slot and the keywords to the shards of the
-  index — and serves the content from that moment on; the returned magnet
-  link is the whole answer.  The path is driven by the tests and **not yet
-  reachable from the user interface**; see limitation 23.
+* A **publisher** in the core and on both screens.  `Engine::publish` takes
+  the bytes of a file, cuts them in the blocks of the blinded store, announces
+  the plan to the directory — which hands the slot and the keywords to the
+  shards of the index — and serves the content from that moment on; the
+  returned magnet link is the whole answer.  The Android application has a
+  screen of its own for it (a file picker, a title, the words for the blind
+  search and the discoverable switch), the browser QA console has the same
+  panel, and the C ABI exports `bb_publish` and `bb_served` for a consumer
+  that does not use the Rust API.
 * A **browser QA console** that runs the very same core through a WebAssembly
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
@@ -734,8 +737,8 @@ environment that can compile Rust, Kotlin and WebAssembly.
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
-`bb_search`, `bb_wipe`, `bb_last_start_failure`, …) for the consumers that
-cannot use the Rust API.  The header of that ABI is
+`bb_search`, `bb_add_torrent`, `bb_publish`, `bb_served`, `bb_wipe`,
+`bb_last_start_failure`, …) for the consumers that cannot use the Rust API.  The header of that ABI is
 `core/crates/blackbox-core/include/blackbox.h`: it declares every function
 with its contract, and the pipeline checks that the header and the crate
 that exports the functions agree, so that a consumer never reads a header
@@ -1323,15 +1326,16 @@ These are not footnotes, they are the most important part of this document.
     independently reviewed. Changing it in place would break existing
     protocol keys and stored data; a versioned replacement and migration
     are needed (roadmap §1.11).
-23. **Publishing exists in the core and not in the app.**  `Engine::publish`
-    announces a content, indexes it and serves it, and the tests drive the
-    whole path from a link to an exported file.  The Android application has
-    no screen, no FFI function and no JNI export for it, so a user of the app
-    cannot publish yet.  A publication also cannot be withdrawn: an
-    announcement stays in the directory and its slot stays in the index until
-    the directory is rebuilt.  A search hit does not download a content that
-    was published without `discoverable`: the hit carries no magnet secret,
-    and the secret is what the holder of a link has.
+23. **A publication cannot be withdrawn.**  The announcement stays in the
+    directory and its slot stays in the index until the directory is rebuilt;
+    there is no call that takes a content back, and a client that found the
+    title keeps its hit.  A search hit does not download a content that was
+    published without the discoverable switch either: the hit carries no
+    magnet secret, and the secret is what the holder of a link has.
+    Publishing is reachable from the app and from the QA console, and the
+    whole file is read into the memory of the process before it is published
+    — a file that does not fit into the memory of the device cannot be
+    published.
 24. **Publishing requires this node to be the seeder.**  A published content
     is served by the node that published it, out of the memory of that node,
     over its private route.  There is no swarm: if the publisher goes offline

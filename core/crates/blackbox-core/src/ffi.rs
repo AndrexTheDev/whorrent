@@ -347,6 +347,93 @@ pub unsafe extern "C" fn bb_list_torrents(handle: i64, out_len: *mut usize) -> *
     }
 }
 
+/// Publish a content of this node and serve it.
+///
+/// `data` is the payload, `name` is the title that is indexed, `keywords`
+/// is a JSON array of additional words and `discoverable` decides whether
+/// the secret travels with the descriptor.
+///
+/// The document of a successful call is `{"ok":true,"publication":{...}}`
+/// with the magnet link, the content id, the identifier of the plan, the
+/// size, the number of the chunks and the keywords that were indexed.
+///
+/// The payload is handed over as the bytes of the call: a caller that
+/// publishes a file reads it and passes the buffer.  Nothing of the
+/// payload is copied into the answer, and the core keeps its own copy in
+/// the store of the served contents.
+///
+/// # Safety
+///
+/// The pointers have to point to `len` readable bytes that stay valid for
+/// the duration of the call, the pointer `out_len` has to point to a
+/// writable `usize` that stays valid for the duration of the call, and
+/// the name and the keywords have to be UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn bb_publish(
+    handle: i64,
+    data: *const u8,
+    data_len: usize,
+    name: *const u8,
+    name_len: usize,
+    keywords: *const u8,
+    keywords_len: usize,
+    discoverable: i32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let payload = slice_from(data, data_len).to_vec();
+    let name = String::from_utf8_lossy(slice_from(name, name_len)).to_string();
+    // The keywords are a JSON array: a caller that sends something else
+    // is told so instead of having its words guessed.
+    let keywords: Vec<String> = if keywords_len == 0 {
+        Vec::new()
+    } else {
+        match serde_json::from_slice::<Vec<String>>(slice_from(keywords, keywords_len)) {
+            Ok(list) => list,
+            Err(error) => {
+                let error = Error::InvalidArgument(format!(
+                    "the keywords are not a JSON array of strings: {error}"
+                ));
+                return return_error(&error, out_len);
+            }
+        }
+    };
+    let outcome = crate::guard::guard(|| -> Result<crate::engine::PublishOutcome> {
+        let engine = engine_of(handle)?;
+        engine.publish(&name, payload, &keywords, discoverable != 0)
+    });
+    match outcome {
+        Ok(publication) => {
+            let payload = serde_json::json!({ "ok": true, "publication": publication });
+            return_json(&payload, out_len)
+        }
+        Err(error) => return_error(&error, out_len),
+    }
+}
+
+/// The contents that this node serves.
+///
+/// The document is `{"ok":true,"served":[...]}`.  A node that serves
+/// nothing answers with an empty list and not with a failure.
+///
+/// # Safety
+///
+/// The pointer `out_len` has to point to a writable `usize` that stays
+/// valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn bb_served(handle: i64, out_len: *mut usize) -> *mut u8 {
+    let outcome = crate::guard::guard(|| -> Result<Vec<crate::engine::ServedSummary>> {
+        let engine = engine_of(handle)?;
+        Ok(engine.served())
+    });
+    match outcome {
+        Ok(served) => {
+            let payload = serde_json::json!({ "ok": true, "served": served });
+            return_json(&payload, out_len)
+        }
+        Err(error) => return_error(&error, out_len),
+    }
+}
+
 /// Diagnostics of the running engine as JSON.
 ///
 /// # Safety
@@ -734,6 +821,122 @@ mod tests {
             let answer = call(|len| bb_version(len));
             assert_eq!(answer["ok"], serde_json::json!(true));
             assert_eq!(answer["name"], serde_json::json!("blackbox-core"));
+        }
+        bb_engine_stop(handle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_publication_over_the_c_abi_answers_with_its_link() {
+        // The publishing path is part of the C ABI: a consumer that does
+        // not use the Rust API has to be able to publish and to ask what
+        // the node serves, and the two calls have to agree with the
+        // engine.  The payload is a block of the store plus a half, so
+        // that the plan of the publication has two chunks.
+        let directory = std::env::temp_dir().join("blackbox-ffi-publish");
+        let _ = std::fs::remove_dir_all(&directory);
+        let config = serde_json::json!({
+            "data_dir": directory.to_string_lossy(),
+            "privacy": "balanced",
+            "frame_size": 1024,
+            "jitter_rate": 6.0,
+            "discovery_mode": "split_pir",
+            "index_shards": 2,
+            "seed": 43,
+            "overlay": true,
+            "overlay_nodes": 8,
+            "background_threads": false,
+        });
+        let raw = serde_json::to_vec(&config).unwrap();
+        let handle = unsafe { bb_engine_start(raw.as_ptr(), raw.len()) };
+        assert!(handle > 0, "the engine has to start");
+
+        let block = crate::storage::POOL_BLOCK_SIZE;
+        let payload: Vec<u8> = (0..block + block / 2).map(|i| (i % 251) as u8).collect();
+        let name = "a documentary of the publisher";
+        let keywords = serde_json::to_vec(&["documentary".to_string()]).unwrap();
+        unsafe {
+            let answer = call(|len| {
+                bb_publish(
+                    handle,
+                    payload.as_ptr(),
+                    payload.len(),
+                    name.as_ptr(),
+                    name.len(),
+                    keywords.as_ptr(),
+                    keywords.len(),
+                    0,
+                    len,
+                )
+            });
+            assert_eq!(answer["ok"], serde_json::json!(true), "{answer}");
+            let publication = &answer["publication"];
+            let link = publication["magnet_uri"]
+                .as_str()
+                .expect("the publication carries its link");
+            assert!(
+                link.starts_with(&crate::torrent::magnet_scheme()),
+                "the link opens with the scheme of the overlay: {link}"
+            );
+            assert_eq!(publication["size"], serde_json::json!(payload.len()));
+            assert_eq!(publication["chunk_count"], serde_json::json!(2));
+            assert!(
+                !publication["keywords"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "the words of the title are indexed"
+            );
+
+            // What the node serves is what the call published, and the
+            // link of the list is the link of the answer.
+            let answer = call(|len| bb_served(handle, len));
+            assert_eq!(answer["ok"], serde_json::json!(true));
+            let served = answer["served"].as_array().unwrap();
+            assert!(
+                served
+                    .iter()
+                    .any(|content| content["magnet_uri"] == serde_json::json!(link)),
+                "the published content is served: {served:?}"
+            );
+
+            // A publication without bytes is refused with a reason: the
+            // caller does not have to guess what went wrong.
+            let answer = call(|len| {
+                bb_publish(
+                    handle,
+                    b"".as_ptr(),
+                    0,
+                    name.as_ptr(),
+                    name.len(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    len,
+                )
+            });
+            assert_eq!(answer["ok"], serde_json::json!(false));
+            assert!(answer["message"].as_str().unwrap().contains("without bytes"));
+
+            // Keywords that are not an array of strings are named as such.
+            let answer = call(|len| {
+                bb_publish(
+                    handle,
+                    payload.as_ptr(),
+                    payload.len(),
+                    name.as_ptr(),
+                    name.len(),
+                    b"not json".as_ptr(),
+                    8,
+                    0,
+                    len,
+                )
+            });
+            assert_eq!(answer["ok"], serde_json::json!(false));
+            assert!(answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("JSON array of strings"));
         }
         bb_engine_stop(handle);
         let _ = std::fs::remove_dir_all(&directory);

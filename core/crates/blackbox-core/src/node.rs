@@ -180,6 +180,12 @@ fn zero_route_id() -> [u8; 32] {
     [0u8; 32]
 }
 
+/// What a node asks another node for.
+///
+/// The variant is the operation and the fields are its arguments.  A
+/// request travels inside the envelope of a compiled route, so the peer
+/// that reads it does not learn where it came from; the payload is wiped
+/// on every path the request can take before it is released.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RequestPayload {
     /// Ask the directory for a published private route.
@@ -1038,6 +1044,12 @@ impl Node {
         crate::guard::lock(&self.index_shards).clone()
     }
 
+    /// Install the handler that answers the requests of this node.
+    ///
+    /// A node answers one handler at a time: the bridge of the engine
+    /// installs the seeder of a content, and the engine installs the
+    /// handler that serves the contents of a client.  A node without a
+    /// handler answers nothing, which is the state of a relay.
     pub fn set_handler(&self, handler: Arc<dyn RequestHandler>) {
         *crate::guard::lock(&self.handler) = Some(handler);
     }
