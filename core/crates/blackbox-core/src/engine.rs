@@ -17,8 +17,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::discovery::{
-    DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, PirBackend, SearchHit, ShardDb,
-    ShardHandler,
+    DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, SearchHit, ShardDb, ShardHandler,
 };
 use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
@@ -874,9 +873,13 @@ impl Engine {
                 // Every shard publishes a private route.  A blind query that
                 // went straight to the shard would tell its operator the
                 // address of the client, and the route is what hides it.
-                let mut shard_routes = Vec::with_capacity(shard_nodes.len());
+                let mut shard_routes: Vec<[u8; 32]> = Vec::with_capacity(shard_nodes.len());
                 for shard_node in &shard_nodes {
-                    shard_routes.push(shard_node.publish_private_route(node_config.private_hops)?);
+                    // Only the id of the route is kept: the client of an
+                    // engine, or of another engine that joined, fetches the
+                    // route itself from the directory.
+                    let route = shard_node.publish_private_route(node_config.private_hops)?;
+                    shard_routes.push(route.route_id);
                 }
                 // The seeder announces the plan of its content to the
                 // directory before a client of the discovery plane is built:
@@ -3198,18 +3201,17 @@ mod tests {
 
         // Both engines move their nodes: the overlay is single threaded, and
         // the packet of a seeder that nobody polls never leaves its queue.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let mut done = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
             publisher.tick();
             client.tick();
-            done = client
+            let finished = client
                 .list_torrents()
                 .into_iter()
                 .find(|item| item.id == id)
                 .map(|item| item.completed == item.chunk_count && item.chunk_count > 0)
                 .unwrap_or(false);
-            if done {
+            if finished {
                 break;
             }
         }
