@@ -3359,7 +3359,26 @@ mod tests {
             "the client is a node of its own"
         );
 
-        let status = match client.add_torrent(&published.magnet_uri) {
+        // The magnet link of a publication names the content id and the
+        // identifier of the plan, and not the provider: the provider is the
+        // node that publishes, and a link travels further than a table of
+        // nodes.  The client found the content of the demonstration by a
+        // blind search, and the search cache of the engine of the publisher
+        // knows the content - but the cache of the *client* does not, and
+        // the index of the overlay does not hold a publication (see the
+        // limits of item 2.3).  The provider is therefore named here, which
+        // is what a deployment would do with a link that carries it.
+        let provider_route = publisher
+            .node
+            .private_route()
+            .expect("the publisher has a private route")
+            .route_id;
+        let mut with_provider = Magnet::parse(&published.magnet_uri)
+            .expect("the link of the publication parses");
+        with_provider.provider_node = Some(publisher.node.identity.node_id);
+        with_provider.provider_route = Some(provider_route);
+        with_provider.descriptor_id = Some(published.descriptor_id);
+        let status = match client.add_torrent(&with_provider.to_uri()) {
             Ok(status) => status,
             Err(error) => panic!("the client does not resolve the content: {error}"),
         };
@@ -3582,8 +3601,12 @@ mod tests {
         // chunks.  The test compares the same download with and without
         // the setting, and then a download of a second content: two
         // transfers of the same catalogue are the same count.
+        // The width of the session is a constant of this test and not the
+        // cap: a session of the cap would hide a whole download in a single
+        // grid step, and the test would pass without measuring anything.
+        let level = 16;
         let bare = frames_of_a_download("count-bare", 0);
-        let covered = frames_of_a_download("count-covered", MAX_COVER_FRAMES);
+        let covered = frames_of_a_download("count-covered", level);
         assert!(bare > 0, "the download emitted frames");
         assert!(
             covered >= bare,
@@ -3591,13 +3614,13 @@ mod tests {
              {covered} < {bare}"
         );
         assert_eq!(
-            covered % MAX_COVER_FRAMES as u64,
+            covered % level as u64,
             0,
             "the frames of the download land on the grid of the session"
         );
         // Without the setting the grid is not there - that is the leak.
         assert_ne!(
-            bare % MAX_COVER_FRAMES as u64,
+            bare % level as u64,
             0,
             "without cover the count is the count of the chunks"
         );

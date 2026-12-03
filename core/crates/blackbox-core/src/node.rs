@@ -2160,9 +2160,11 @@ impl Node {
                     .filter(|info| info.node_id != self.identity.node_id)
                     .map(crate::transport::RouteHop::from)
                     .collect();
+                // A request without a reply path reaches the node only over
+                // the direct way of a test: the answer travels back the way
+                // it came, and the cover frames follow its hops.
                 let levelled = self.config.cover_frames > 0
-                    && matches!(payload, RequestPayload::Chunk { .. })
-                    && !answer_hops.is_empty();
+                    && matches!(payload, RequestPayload::Chunk { .. });
                 if levelled {
                     self.begin_session();
                 }
@@ -2186,7 +2188,22 @@ impl Node {
                     // cover is best effort - the answer is already on its
                     // way, and a frame that cannot be built must not turn
                     // it into an error.
-                    let _ = self.close_session(&answer_hops);
+                    // Without a reply path the answer went back the way it
+                    // came: the hops of the requester are not known here,
+                    // so the cover frames follow the reply path if there is
+                    // one and the first known node of the network otherwise.
+                    let hops = if answer_hops.is_empty() {
+                        self.routing_table()
+                            .first()
+                            .map(crate::transport::RouteHop::from)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        answer_hops
+                    };
+                    if !hops.is_empty() {
+                        let _ = self.close_session(&hops);
+                    }
                 }
                 wipe_key_material(&mut session_key);
                 // The answer is on its way: the node forgets who asked.
@@ -4374,6 +4391,10 @@ mod tests {
             cover_frames,
             ..test_config()
         };
+        // The level of the session is the same on both sides: a provider
+        // that answers with a different level would land on a different
+        // grid, and the count of the exchange would describe the transfer
+        // through the side with the finer grid.
         let (client, server) = build_pair_with(&network, config.clone(), config);
         server.set_handler(Arc::new(Serving {
             chunk: vec![7u8; 16],
