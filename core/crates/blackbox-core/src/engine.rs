@@ -3801,6 +3801,7 @@ mod tests {
             request_id: 1,
             payload: RequestPayload::NodeList,
             wire_version: 0,
+            reply_box: None,
         });
         assert!(
             matches!(answer, ProviderAnswer::Unexpected),

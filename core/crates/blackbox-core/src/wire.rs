@@ -1083,6 +1083,7 @@ mod tests {
                 scalars: scalars.clone(),
             },
             wire_version: WIRE_VERSION,
+            reply_box: None,
         };
         let compact = encode(&message).expect("the message can be encoded");
         let json = serde_json::to_vec(&message).expect("the message can be encoded");
@@ -1099,6 +1100,7 @@ mod tests {
                 request_id,
                 payload: RequestPayload::BlindQuery { kind, scalars: decoded },
                 wire_version,
+                reply_box: None,
             } => {
                 assert_eq!(request_id, 77);
                 assert_eq!(session_pub, [7u8; 32]);
@@ -1155,6 +1157,7 @@ mod tests {
                 scalars: vec![1u8; 64],
             },
             wire_version: WIRE_VERSION,
+            reply_box: None,
         };
         let compact = encode(&message).expect("the message can be encoded");
         for length in 0..compact.len() {

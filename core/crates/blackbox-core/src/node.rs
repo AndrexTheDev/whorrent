@@ -168,11 +168,6 @@ pub struct PublishedRoute {
 /// key of the box, and the key never leaves the sender.
 #[derive(Clone, Debug)]
 struct Letter {
-    /// Ephemeral public key of the peer that wrote the letter.
-    ///
-    /// The sender needs it to open the body: it is the peer's half of the
-    /// seal, and it belongs to no identity.
-    ephemeral_pub: [u8; 32],
     /// The answer, sealed to the key of the box.
     body: Vec<u8>,
     /// When the letter was left, in milliseconds of the node clock.
@@ -504,12 +499,11 @@ pub enum Message {
     Letter {
         /// Identifier of the box that the letter belongs to.
         box_id: [u8; 32],
-        /// Ephemeral public key of the peer that wrote the letter.
-        ///
-        /// It is the half of the seal that the sender needs to open the
-        /// body, and nothing else: it is not the key of an identity.
-        ephemeral_pub: [u8; 32],
         /// The answer, sealed to the key of the box.
+        ///
+        /// The ephemeral key of the peer travels in front of the seal: it is
+        /// the half that the sender needs to open the letter, and it belongs
+        /// to no identity.
         body: Vec<u8>,
         /// How long the letter may wait, in seconds.
         ///
@@ -4651,7 +4645,7 @@ mod tests {
         // The answer was sent to a relay of the box, and it opens with the
         // key of that relay: the header of the layer names the relay itself,
         // so the letter stops there - it does not travel on to the sender.
-        let (relay, packet) = reply_box
+        let (relay_info, packet) = reply_box
             .relays
             .iter()
             .find_map(|relay| {
@@ -4661,11 +4655,16 @@ mod tests {
                     .map(|(_, packet)| (relay, packet))
             })
             .expect("the letter goes to a relay of the box");
+        // The node that keeps the box: the relays of the network, by id.
+        let relay = [&first_relay, &second_relay]
+            .into_iter()
+            .find(|node| node.identity.node_id == relay_info.node_id)
+            .expect("the relay of the box is a node of the test network");
         let (next_addr, next_id, inner) =
             unwrap_onion(&relay.identity.keys.secret_bytes(), relay.node_id, packet)
                 .expect("the layer of the letter opens for the relay");
-        assert_eq!(next_id, relay.node_id, "the letter stops at the relay");
-        assert_eq!(next_addr, relay.addr);
+        assert_eq!(next_id, relay_info.node_id, "the letter stops at the relay");
+        assert_eq!(next_addr, relay_info.addr);
         // The relay reads a letter and a box id, and it cannot read the
         // answer: the answer is sealed to the key of the box.
         let letter: Message =
@@ -4683,8 +4682,8 @@ mod tests {
             other => panic!("the relay does not receive a letter: {other:?}"),
         }
         // Nothing that the server sent names the sender.
-        assert_ne!(relay.node_id, client.identity.node_id);
-        assert_ne!(relay.addr, client.identity.info.addr);
+        assert_ne!(relay_info.node_id, client.identity.node_id);
+        assert_ne!(relay_info.addr, client.identity.info.addr);
     }
 
     #[test]
@@ -5182,8 +5181,9 @@ mod tests {
             node.add_node(other.identity.info.clone());
         }
         let handles = vec![client.clone(), relay.clone(), server.clone()];
+        let driven = handles.clone();
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            for node in &handles {
+            for node in &driven {
                 node.poll_once();
             }
         });
@@ -5655,6 +5655,7 @@ mod tests {
             request_id: 0x1234,
             payload,
             wire_version,
+            reply_box: None,
         };
         let bytes = serde_json::to_vec(&message).expect("the message is serialisable");
         let mut mux = Mux::new();

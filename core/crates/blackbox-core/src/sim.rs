@@ -1069,6 +1069,7 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
         // The peer of the first protocol version does not know the compact
         // format, the answer stays a JSON document.
         wire_version: 0,
+        reply_box: None,
     };
     let payload = serde_json::to_vec(&message)?;
     let mut mux = Mux::new();
@@ -1244,6 +1245,7 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
         // The peer of the first protocol version does not know the compact
         // format, the answer stays a JSON document.
         wire_version: 0,
+        reply_box: None,
     };
     let payload = serde_json::to_vec(&message)?;
     let mut mux = Mux::new();
