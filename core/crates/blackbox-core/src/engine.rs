@@ -171,6 +171,16 @@ impl From<&OverlayFacts> for OverlayHandle {
     }
 }
 
+/// The handle of an overlay, for an engine that joins it.
+///
+/// The engine that builds an overlay owns its directory, its index shards and
+/// the routes over which they are reached.  A second engine that wants to
+/// download what the first one serves has to be a node of the same overlay
+/// with the same shape; [`Engine::overlay_handle`] hands that out and
+/// [`Engine::join`] takes it.  The handle names the overlay; it holds no
+/// store, no key and no content, and it is not a setting: it is a handle of
+/// the running process.  It is skipped when a configuration is written or
+/// read as a document, so a document can never name an overlay.
 #[derive(Clone)]
 pub struct OverlayHandle {
     /// The network that carries the packets of the overlay.
