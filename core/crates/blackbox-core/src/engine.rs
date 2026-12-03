@@ -1120,22 +1120,6 @@ impl Engine {
             transfer_rounds: AtomicU64::new(0),
         });
 
-        // Every node of the overlay answers the requests of the clients:
-        // a client that downloaded a content serves it again, and a node
-        // that never held it says so.  The handler is installed on all of
-        // them before the seeder of the demonstration replaces the one of
-        // the provider - without it a request that reached a node of the
-        // overlay that is not the seeder would go unanswered, and the
-        // client would wait for a timeout instead of for an answer.  The
-        // nodes of the pump of a single threaded overlay need it as well:
-        // a handler of a node that the client asks through the overlay is
-        // not optional.
-        for node in &nodes {
-            node.set_handler(Arc::new(EngineHandler {
-                engine: engine.clone(),
-            }));
-        }
-
         // The seeder of the demonstration serves the catalogue.  The handler
         // shares the content with the engine, so there is only one state: a
         // change of the served descriptor is seen by both the seeder and the
@@ -1150,6 +1134,11 @@ impl Engine {
                 }));
             }
         }
+
+        // The client answers requests as well (it is a normal node).
+        client.set_handler(Arc::new(EngineHandler {
+            engine: engine.clone(),
+        }));
 
         // The transfer worker requests the missing chunks.  The browser build
         // has no threads, there the caller drives the transfers with
