@@ -457,16 +457,17 @@ which are as long and as random as a padded frame, are dropped by the
 receiver before any buffer is allocated and never complete a message — and
 the engine can switch it on: `EngineConfig::cover_frames` is the level of one
 session, the client opens a session before the first request of a round of
-the transfer and closes it after the last one, and the provider levels the
-frames of its own answer the same way.  A value of one is refused (it would
-make every message a session of its own, and the count would follow the
+the transfer and closes it after the last one.  A value of one is refused (it
+would make every message a session of its own, and the count would follow the
 transfer again), and the level is capped at 512.  The default is **zero**: a
 node that was not asked for cover traffic sends none, and the app does not
-ask for it, so the count of the frames of a default transfer still follows
-the transfer.  The invariants are checked by
+ask for it, so the count of the frames of a default transfer still follows the
+transfer.  The levelling covers the side of the **client**: a provider cannot
+know where a round of a client starts, so the frames of its answers are still
+one per answer.  The invariants are checked by
 `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`,
-`node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` (both sides
-of a round land on the grid of the session) and
+`node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` (two rounds
+of a different size are the same count from the client) and
 `engine::tests::the_frames_of_a_download_do_not_describe_the_transfer` (a
 download of the engine lands on the grid).
 
@@ -874,7 +875,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 | `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
 | `reply_path_to_a_stranger` | a reply path names a host that is not a node of the network | the request is refused and counted, the provider sends no packet to the host of the attacker and keeps serving the overlay |
-| `packet_count` | three transfers of a very different size, with and without cover traffic | without cover the count of the frames follows the transfer; with cover the two transfers that fit into one session produce the same count, and every count is a multiple of the session, which the scenario measures as twice the cost of one chunk; the count is the one of **both** sides, because the provider levels its answer as well |
+| `packet_count` | three transfers of a very different size, with and without cover traffic | without cover the count of the frames follows the transfer; with cover the two transfers that fit into one session produce the same count, and every count is a multiple of the session, which the scenario measures as twice the cost of one chunk; the count is the one of the client, and the answers of the provider are frames of their own |
 
 ### The throughput regressions
 
@@ -899,7 +900,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::an_answer_that_the_compact_format_does_not_know_falls_back_to_json` | an answer that the compact format does not know is written as a JSON document and the peer still receives it |
 | `node::tests::a_batch_of_chunks_is_answered_in_one_message` | the chunks of a batch travel in a single answer |
 | `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer` | with cover traffic a transfer of one batch and a transfer of five batches send the same number of frames, and the difference is carried by cover frames; without the setting the count follows the transfer |
-| `node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` | a round of one chunk and a round of two chunks are the same count on the wire, both sides of the exchange land on the grid of the session, and the side that sent less covers exactly the difference |
+| `node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` | a round of one chunk and a round of two chunks are the same count from the client, the round lands on the grid of the session, and the message that the smaller round has less is one more cover frame |
 | `engine::tests::the_frames_of_a_download_do_not_describe_the_transfer` | a download of the engine with cover traffic lands on the grid of the session, the same download without the setting does not |
 | `engine::tests::a_session_of_one_frame_is_refused` | a level of one (every message its own session) and a level above the cap are refused with a reason |
 | `node::tests::a_cover_frame_is_dropped_by_the_peer_and_opens_no_session` | a cover frame is counted and dropped by the peer, is not answered and leaves no reassembly buffer |

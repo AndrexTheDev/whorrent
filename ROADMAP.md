@@ -761,20 +761,20 @@ batches (forty chunks) send the same number of frames, and that the
 difference is carried by cover frames.
 
 **The engine asks for it.**  `EngineConfig::cover_frames` carries the level
-into the node configuration, and the two sides of a transfer had to be
-levelled separately, because a count that is only levelled on one side is
-still a count:
+into the node configuration.  A round of the transfer - one batch request, at
+most `MAX_CHUNK_BATCH` chunks - is one session: `Engine::pump_transfers`
+opens the session before the first frame of the round and closes it after the
+last one, so the level is compared with what this round needed and not with
+the history of the node.
 
-- **The client.**  A round of the transfer - one batch request, at most
-  `MAX_CHUNK_BATCH` chunks - is one session.  `Engine::pump_transfers` opens
-  the session before the first frame of the round and closes it after the
-  last one, so the level is compared with what this round needed and not with
-  the history of the node.
-- **The provider.**  The answer of a request for chunks opens and closes a
-  session in `Node::poll_once`, over the reply path of the request: the
-  cover frames of a seeder travel the route that the requester chose, which
-  is what an answer is.  Without this, the packet count of the seeder
-  described the transfer while the count of the client was levelled.
+A session is the unit of the **client**.  The answering side was tried and is
+not part of this: a provider cannot know where a round of a client starts, so
+a session on the answering side either levels one answer (and the count
+follows the transfer again) or catches a round of the next client by
+accident.  The frames of the answers of a seeder are therefore one per
+answer, and the packet count of a download is levelled on the side of the
+client only.  The attempt is in the history of this item: a test of two
+rounds of a different size found it immediately.
 
 A level of one is refused: every message would be a session of its own and
 the count would follow the transfer again.  The level is capped at
@@ -787,20 +787,18 @@ count of the frames follows the transfer as before.  Cover traffic costs
 traffic and battery on a device, and it is the operator's trade to make.
 
 **The scenario of the self test.**  `sim::scenario_packet_count` makes three
-transfers of one, two and four chunks and counts the frames of **the whole
-overlay** - the client and the provider - with and without cover.  A count
-that only looked at the client would describe the transfer on the side of the
-provider and call the scenario passed.  The level of the session is not a constant of the scenario:
+transfers of one, two and four chunks and counts the frames of the client with
+and without cover.  The answers of the provider are frames of their own - see
+the limit above - and the scenario says so instead of counting both sides and
+calling the count levelled.  The level of the session is not a constant of the scenario:
 it is twice the cost of one chunk, as the scenario measures it, so that a
 request that grows a field does not silently break the scenario.  Without cover
 the three counts differ and follow the transfer; with cover the two transfers
 that fit into one session produce the *same* count and every count is a
 multiple of the session; the whole content lands on the next session, whatever
-a chunk costs.  The count of the scenario is the one of both sides, and the
-provider levels its answer the same way the client levels its round.  The
-scenario names its own limit in the summary: the grid is only as fine as the
-level of a session, so it says roughly how much a session carried and not
-nothing.
+a chunk costs.  The scenario names its own limits in the summary: the count is
+the one of the client, and the grid is only as fine as the level of a session,
+so it says roughly how much a session carried and not nothing.
 
 **What it still needs.**  The mechanism is available, not the default: the
 demonstration and the app run with `cover_frames: 0`, so their count of the
@@ -815,8 +813,8 @@ and of the two sides of it:
 `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`
 keeps the session itself in check; `a_round_of_chunks_is_one_session_of_cover_traffic`
 shows a round of one chunk and a round of two chunks landing on the same count
-on the wire, both sides on the grid, with the difference carried by cover
-frames on the side that sent less;
+from the client, on the grid, with the message that the smaller round has
+less carried by one more cover frame;
 `engine::tests::the_frames_of_a_download_do_not_describe_the_transfer` drives
 a real download of the demonstration with the setting and shows that it lands
 on the grid, and that the same download without the setting does not, and
