@@ -47,8 +47,8 @@ before you rely on any of it.
   returned magnet link is the whole answer.  The Android application has a
   screen of its own for it (a file picker, a title, the words for the blind
   search and the discoverable switch), the browser QA console has the same
-  panel, and the C ABI exports `bb_publish` and `bb_served` for a consumer
-  that does not use the Rust API.
+  panel, and the C ABI exports `bb_publish`, `bb_served` and `bb_withdraw`
+  for a consumer that does not use the Rust API.
 * A **browser QA console** that runs the very same core through a WebAssembly
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
@@ -748,7 +748,8 @@ environment that can compile Rust, Kotlin and WebAssembly.
 ### The C ABI of the core
 
 `blackbox-core` exposes a small C ABI (`bb_alloc`, `bb_free`, `bb_engine_start`,
-`bb_search`, `bb_add_torrent`, `bb_publish`, `bb_served`, `bb_wipe`,
+`bb_search`, `bb_add_torrent`, `bb_publish`, `bb_served`, `bb_withdraw`,
+`bb_wipe`,
 `bb_last_start_failure`, …) for the consumers that cannot use the Rust API.  The header of that ABI is
 `core/crates/blackbox-core/include/blackbox.h`: it declares every function
 with its contract, and the pipeline checks that the header and the crate
@@ -817,13 +818,25 @@ of being reserved, and the answer of a shard names the operation it belongs
 to — an answer of another operation is refused by the client instead of
 being read as the answer of the query.
 
-The shard answers six operations: the number of the slots (`0x01`), a
+The shard answers nine operations: the number of the slots (`0x01`), a
 blind query over the slots (`0x02`), the commitment of the slot vector
 (`0x05`), the public parameters of the keyword directory (`0x06`), the
-commitment of the keyword directory (`0x07`) and a blind query over the
-buckets of the keyword directory (`0x08`).  The commitments are digests: they
+commitment of the keyword directory (`0x07`), a blind query over the
+buckets of the keyword directory (`0x08`), the slot of a content id
+(`0x09`), the announcement of a slot of the directory (`0x0a`) and the
+withdrawal of a slot (`0x0b`).  The commitments are digests: they
 reveal nothing about the slots or about the keywords, and they let the client
-see that the shards hold the same index before it asks for anything.
+see that the shards hold the same index before it asks for anything.  The
+lookup of a content id is not blind — the id travels in the link that the
+client pasted — and it answers with the slot of the content, with nothing,
+or with the marker of a withdrawal, so a client tells a content that nobody
+announced from one that its publisher took back.  The announcement and the
+withdrawal are handed over by the directory in one order and never by a
+client: a slot that a client wrote would race with the next publisher and
+the two shards would commit to two indexes.  The withdrawal appends a slot
+of the same content id with the withdrawal flag and moves nothing, because
+the position of a slot is the PIR index and the commitment covers the slot
+vector.
 
 The first version of the protocol had two more operations: the public
 keyword directory (`0x03`) and the slot of a keyword hash (`0x04`).  They are
@@ -941,6 +954,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::an_unresolvable_reply_path_is_wiped_before_the_refusal` | a reply path whose first hop is not in the routing table is wiped before the refusal is returned |
 | `torrent::tests::sealing_and_opening_a_descriptor_leaves_no_key_material_behind` | the descriptor is the cleartext of a provider answer: sealing and opening wipe the local copy of the derived key, and the descriptor survives both ways |
 | `node::tests::a_publisher_announces_a_descriptor_and_a_client_fetches_it` | a publisher outside of the engine announces a content, the directory holds it sealed and hands it out, and the client opens the plan with the secret of the magnet |
+| `node::tests::a_publisher_withdraws_its_content_and_another_one_cannot` | a publisher withdraws its own content — the registry, the alias and the index answer are gone — while a second publisher that tries the same is refused, and a repeated withdrawal is answered like the first |
 | `node::tests::a_taken_public_alias_is_refused_and_the_first_content_keeps_its_id` | the first claim of a public alias wins; the second publisher is refused and the content id and blob of the first one do not change |
 | `node::tests::a_content_of_another_publisher_cannot_be_taken_over` | a second publisher that builds its own envelope is refused by the directory for a content id that is already taken, so the plan of a content cannot be replaced |
 | `torrent::tests::the_length_of_a_sealed_descriptor_does_not_describe_the_content` | a sealed descriptor is padded to a fixed step, so two plans of a different size give one answer length and a bigger plan leaks at most one step of its size |
@@ -1011,9 +1025,13 @@ The transport and the store have their own regressions, they are part of
 | `discovery::tests::two_handles_of_the_same_shard_database_are_refused` | two wrappers of one database are still one operator: the split over two operators is refused |
 | `discovery::tests::a_content_id_is_resolved_without_a_prior_search` | a content id alone resolves the slot of a content, and an id that the index does not know is answered with "nothing" instead of an error |
 | `discovery::tests::a_content_lookup_answers_with_the_slot_of_the_content` | the lookup answers with the slot of the content, counts one entry per content and keeps the first announcement of a content that is announced twice |
+| `discovery::tests::a_withdrawal_takes_the_content_out_without_shrinking_the_index` | a withdrawal appends one slot with the withdrawal flag, leaves every position where it was, answers the lookup with the withdrawal, takes the keywords out of the directory and answers a repeated withdrawal with nothing to do |
+| `discovery::tests::a_content_that_is_announced_again_after_a_withdrawal_is_live_again` | a withdrawal is the withdrawal of one publication: the same content announced again resolves again, with its new route |
+| `discovery::tests::the_shards_of_the_index_withdraw_a_content_together` | two shards of one index take the withdrawal in the same order and commit to the same slot vector |
 | `discovery::tests::a_deployment_without_the_lookup_says_so` | a shard of the first protocol version turns a missing feature into a reason, not into a protocol error |
 | `discovery::tests::a_lookup_that_answers_with_another_content_is_refused` | a shard that answers a lookup with another content is refused |
 | `engine::tests::a_link_that_was_never_searched_for_is_resolved_by_its_content_id` | a link without a provider is resolved by its content id, the resolved slot is remembered, and an unknown id names the missing provider |
+| `engine::tests::a_withdrawn_publication_is_not_served_and_not_found` | a published content is served and found, a withdrawal stops the chunks, takes the title out of the search and answers the link with the withdrawal, and a repeated withdrawal is answered like the first |
 | `discovery::tests::the_identity_of_an_endpoint_is_its_parsed_form` | the spellings of one endpoint fold into one identity: the mapped IPv6 form, the expanded IPv6 form and the parsed IPv4 form; a name, a missing port and a broken port yield no identity |
 | `discovery::tests::a_name_and_its_literal_endpoint_are_the_same_operator` | `localhost:9` and `127.0.0.1:9` provably reach the same operator, a name that stands for nothing provable does not, and a non-collision fails at the denied connection instead |
 | `discovery::tests::a_name_and_the_address_it_stands_for_are_refused` | `localhost:9` next to `[::1]:9` is refused as the same operator before anything is contacted |
@@ -1364,16 +1382,38 @@ These are not footnotes, they are the most important part of this document.
     independently reviewed. Changing it in place would break existing
     protocol keys and stored data; a versioned replacement and migration
     are needed (roadmap §1.11).
-23. **A publication cannot be withdrawn.**  The announcement stays in the
-    directory and its slot stays in the index until the directory is rebuilt;
-    there is no call that takes a content back, and a client that found the
-    title keeps its hit.  A search hit does not download a content that was
-    published without the discoverable switch either: the hit carries no
-    magnet secret, and the secret is what the holder of a link has.
-    Publishing is reachable from the app and from the QA console, and the
-    whole file is read into the memory of the process before it is published
-    — a file that does not fit into the memory of the device cannot be
-    published.
+23. **A withdrawn publication is withdrawn from this directory, not from
+    the world.**  `Engine::withdraw` and `Node::withdraw_descriptor` take a
+    publication back: the directory drops the sealed plan and releases the
+    alias, every shard of the index records the withdrawal as a slot of its
+    own, and the node stops serving the chunks.  What that does **not** do is
+    stated here, because the three gaps are what a publisher would otherwise
+    assume away:
+    * A client that already downloaded the bytes keeps them.  They are on
+      its disk, no request reaches them, and the overlay has no notion of a
+      copy that has to be destroyed.
+    * A magnet link is not revoked.  It carries the content id, the secret
+      and possibly a provider route, and a link that is pasted somewhere
+      stays a link.  What changes is the answer: a client that resolves such
+      a link is told that the content was withdrawn instead of being sent to
+      a provider that no longer serves it.
+    * A shard that does not hear the withdrawal keeps its index.  The
+      directory hands the withdrawal to the shards in the same order as the
+      announcements, and it refuses the withdrawal when a shard refuses it —
+      but a shard that is offline at that moment, or that is rebuilt from an
+      older copy, answers with the old slot until it hears the withdrawal
+      again.  There is no gossip: the shard of an index only learns what its
+      directory hands over.
+    A withdrawal is the withdrawal of *one publication*, not a ban of the
+    content id: the same publisher can announce the content again, and the
+    index resolves it again at a new position.  A client that fights a
+    withdrawal — the bytes are on its disk after all — is not prevented.
+    A search hit does not download a content that was published without the
+    discoverable switch either: the hit carries no magnet secret, and the
+    secret is what the holder of a link has.  Publishing is reachable from
+    the app and from the QA console, and the whole file is read into the
+    memory of the process before it is published — a file that does not fit
+    into the memory of the device cannot be published.
 24. **Publishing requires this node to be the seeder.**  A published content
     is served by the node that published it, out of the memory of that node,
     over its private route.  There is no swarm: if the publisher goes offline

@@ -62,12 +62,13 @@ test.describe('BlackBox core in the browser', () => {
         expect(about).toContain('sees your address');
 
         // The panel of the publications names its own limits, next to the
-        // button that publishes: a publication cannot be withdrawn, the
-        // node that published it is its only seeder, and a search result
-        // carries no secret.
+        // button that publishes: a withdrawal is a withdrawal of this
+        // directory, the node that published the content is its only
+        // seeder, and a search result carries no secret.
         await page.locator('.tab[data-tab="publish"]').click();
         const publish = await text('#panel-publish');
-        expect(publish).toContain('cannot be withdrawn');
+        expect(publish).toContain('withdrawal takes the announcement out');
+        expect(publish).toContain('does not revoke the magnet link');
         expect(publish).toContain('only seeder');
         expect(publish).toContain('carries no secret');
 
@@ -477,6 +478,41 @@ test.describe('BlackBox core in the browser', () => {
         }, 'documentary');
         expect(hits.length).toBeGreaterThan(0);
         expect(hits[0].magnet_uri).toContain('magnet:?xt=');
+    });
+
+    test('a publication is withdrawn and stops being served', async ({ page }) => {
+        // The way back, driven through the same binding: the node stops
+        // serving the bytes, the title leaves the index, and the panel says
+        // that the publication was taken back.  A withdrawal of this
+        // directory is not a revocation, and the panel says so.
+        await page.locator('.tab[data-tab="publish"]').click();
+        await page.locator('#publish-name').fill('a publication that is taken back');
+        await page.locator('#publish-payload').fill(
+            'the bytes of a content that its publisher withdraws from the index'
+        );
+        await page.locator('#publish-keywords').fill('taken-back-console');
+        await page.locator('#publish-button').click();
+        await expect(page.locator('#served-list')).toContainText(
+            'a publication that is taken back'
+        );
+
+        await page
+            .locator('#served-list .result')
+            .filter({ hasText: 'a publication that is taken back' })
+            .locator('button')
+            .click();
+
+        // The answer of the core reached the user, the publication left the
+        // list, and the word of its title finds nothing any more.
+        await expect(page.locator('#publish-notice')).toContainText('withdrawn');
+        await expect(page.locator('#served-list')).not.toContainText(
+            'a publication that is taken back'
+        );
+        const hits = await page.evaluate(() => {
+            const payload = JSON.parse(window.__blackboxState.engine.search('taken-back-console'));
+            return payload.value || [];
+        });
+        expect(hits.length).toBe(0);
     });
 
     test('a publication without a payload is refused with a reason', async ({ page }) => {

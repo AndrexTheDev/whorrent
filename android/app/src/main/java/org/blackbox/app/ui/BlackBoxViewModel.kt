@@ -64,6 +64,9 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
     /** The reason why the served contents could not be read. */
     val servedFailure = repository.servedFailure
 
+    /** The reason why the last withdrawal was refused. */
+    val withdrawFailure = repository.withdrawFailure
+
     /** The publication of this run, once the core accepted it. */
     private val _publication = MutableStateFlow<Publication?>(null)
     val publication: StateFlow<Publication?> = _publication.asStateFlow()
@@ -155,6 +158,24 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
                 keywordsJson = PublishKeywords.of(keywords),
                 discoverable = discoverable
             )
+        }
+    }
+
+    /**
+     * Take a publication back.
+     *
+     * The content id is the one that the publication answered with.  The
+     * publication on the screen is cleared only when the core withdrew it:
+     * a refusal leaves it there with its reason in [withdrawFailure], and a
+     * content that was gone already is not a refusal.
+     */
+    fun withdraw(contentId: String) {
+        viewModelScope.launch {
+            if (repository.withdraw(contentId)) {
+                if (_publication.value?.contentId == contentId) {
+                    _publication.value = null
+                }
+            }
         }
     }
 

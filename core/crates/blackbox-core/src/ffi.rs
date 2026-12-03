@@ -90,6 +90,27 @@ unsafe fn slice_from<'a>(pointer: *const u8, len: usize) -> &'a [u8] {
     std::slice::from_raw_parts(pointer, len)
 }
 
+/// Read a content id from its hexadecimal spelling.
+///
+/// The spelling is what a publication answered with and what a caller
+/// stores: a content id of the wrong length is refused before anything is
+/// withdrawn, so a typo cannot take another publication back.
+fn parse_content_id(text: &str) -> Result<[u8; crate::torrent::CONTENT_ID_LEN]> {
+    let bytes = hex::decode(text.trim()).map_err(|error| {
+        Error::InvalidArgument(format!("the content id is not hexadecimal text: {error}"))
+    })?;
+    if bytes.len() != crate::torrent::CONTENT_ID_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "a content id carries {} bytes, it has to carry {}",
+            bytes.len(),
+            crate::torrent::CONTENT_ID_LEN
+        )));
+    }
+    let mut content_id = [0u8; crate::torrent::CONTENT_ID_LEN];
+    content_id.copy_from_slice(&bytes);
+    Ok(content_id)
+}
+
 fn engine_of(handle: i64) -> Result<Arc<Engine>> {
     let map = engines()
         .lock()
@@ -410,6 +431,46 @@ pub unsafe extern "C" fn bb_publish(
     }
 }
 
+/// Withdraw a content that this node published.
+///
+/// The content id is the hexadecimal spelling that `bb_publish` answered
+/// with.  The document is `{"ok":true,"withdrawn":true}`; a content that was
+/// withdrawn already answers `{"ok":true,"withdrawn":false}`, because the
+/// publication is gone either way.
+///
+/// A withdrawal is the withdrawal of *this directory*: it does not reach a
+/// client that already downloaded the bytes, and it does not revoke the
+/// magnet link — a client that resolves the link afterwards is told that the
+/// content was withdrawn.  README item 23 states the rest.
+///
+/// # Safety
+///
+/// The pointer has to point to `content_id_len` readable bytes that stay
+/// valid for the duration of the call, and the pointer `out_len` has to
+/// point to a writable `usize` that stays valid for the duration of the call.
+/// The content id has to be UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn bb_withdraw(
+    handle: i64,
+    content_id: *const u8,
+    content_id_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let text = String::from_utf8_lossy(slice_from(content_id, content_id_len)).to_string();
+    let outcome = crate::guard::guard(|| -> Result<bool> {
+        let content_id = parse_content_id(&text)?;
+        let engine = engine_of(handle)?;
+        engine.withdraw(content_id)
+    });
+    match outcome {
+        Ok(withdrawn) => {
+            let payload = serde_json::json!({ "ok": true, "withdrawn": withdrawn });
+            return_json(&payload, out_len)
+        }
+        Err(error) => return_error(&error, out_len),
+    }
+}
+
 /// The contents that this node serves.
 ///
 /// The document is `{"ok":true,"served":[...]}`.  A node that serves
@@ -427,6 +488,23 @@ pub unsafe extern "C" fn bb_served(handle: i64, out_len: *mut usize) -> *mut u8 
     });
     match outcome {
         Ok(served) => {
+            // The content id is spelled the way `bb_publish` spelled it, so
+            // that a caller takes a publication back with the id it already
+            // has: a list of bytes would need the caller to spell it itself,
+            // and one wrong spelling would withdraw nothing.
+            let served: Vec<serde_json::Value> = served
+                .into_iter()
+                .map(|content| {
+                    serde_json::json!({
+                        "magnet_uri": content.magnet_uri,
+                        "name": content.name,
+                        "content_id": hex::encode(content.content_id),
+                        "size": content.size,
+                        "chunk_count": content.chunk_count,
+                        "discoverable": content.discoverable,
+                    })
+                })
+                .collect();
             let payload = serde_json::json!({ "ok": true, "served": served });
             return_json(&payload, out_len)
         }

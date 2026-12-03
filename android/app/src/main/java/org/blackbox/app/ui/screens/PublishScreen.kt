@@ -61,6 +61,7 @@ fun PublishScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
     val publication by viewModel.publication.collectAsStateWithLifecycle()
     val writeError by viewModel.publishFailure.collectAsStateWithLifecycle()
     val readError by viewModel.servedFailure.collectAsStateWithLifecycle()
+    val withdrawError by viewModel.withdrawFailure.collectAsStateWithLifecycle()
 
     var title by remember { mutableStateOf("") }
     var keywords by remember { mutableStateOf("") }
@@ -250,6 +251,13 @@ fun PublishScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (withdrawError != null) {
+                Text(
+                    text = withdrawError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             served.forEach { content ->
                 Column(modifier = Modifier.padding(vertical = 6.dp)) {
                     Text(text = content.name, style = MaterialTheme.typography.bodyLarge)
@@ -263,6 +271,17 @@ fun PublishScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    // The way back: the content id is the one the link
+                    // carries, so a withdrawal names the publication that is
+                    // on the screen.  A withdrawal of this directory is not
+                    // a revocation - the text of the screen says what it
+                    // does not do.
+                    Button(
+                        onClick = { viewModel.withdraw(content.contentId) },
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        Text("Withdraw this publication")
+                    }
                 }
             }
         }
@@ -272,8 +291,11 @@ fun PublishScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
             subtitle = "The limits are part of the screen, not a footnote."
         ) {
             Text(
-                text = "A publication cannot be withdrawn: the announcement stays in " +
-                    "the directory and its slot stays in the index.",
+                text = "A withdrawal takes the announcement out of this directory, " +
+                    "releases the alias and stops the chunks of this node. It does not " +
+                    "reach a client that already downloaded the bytes, and it does not " +
+                    "revoke the magnet link: a client that resolves the link afterwards " +
+                    "is told that the content was withdrawn.",
                 style = MaterialTheme.typography.bodySmall
             )
             Text(

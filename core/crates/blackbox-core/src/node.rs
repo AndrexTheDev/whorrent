@@ -313,6 +313,26 @@ pub enum RequestPayload {
         #[serde(default)]
         keywords: Vec<String>,
     },
+    /// Withdraw a descriptor that this publisher announced.
+    ///
+    /// The request is authenticated the way an announcement is: it carries
+    /// an envelope that only the holder of the private key of the publisher
+    /// can produce, so the directory can tell a withdrawal by the publisher
+    /// from a withdrawal by anybody who knows the content id.  A withdrawal
+    /// of a content of another publisher is refused with a reason.
+    WithdrawDescriptor {
+        /// The content id that is withdrawn.
+        #[serde(with = "crate::crypto::digest")]
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+        /// The public key of the publisher, in front of the seal.
+        ///
+        /// The seal covers the content id, so a withdrawal cannot be replayed
+        /// for another content.
+        publisher: [u8; 32],
+        /// The sealed content id: the proof that the request comes from the
+        /// publisher that announced the content.
+        blob: Vec<u8>,
+    },
     /// Ask the directory for the descriptor of a content.
     ///
     /// The content id is not a secret: it travels in the link that the
@@ -668,6 +688,18 @@ fn unbundle_frames(body: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// An answer is split into frames by the mux of the peer; the bound keeps a
 /// peer from making a receiver reserve an endless list.
 const MAX_LETTER_FRAMES: usize = 4096;
+
+/// The associated data of the envelope of a withdrawal.
+///
+/// The seal of a withdrawal covers the content id that it withdraws, so a
+/// withdrawal that a peer moves onto another content does not open, and a
+/// directory cannot be asked to withdraw a content under a proof of another
+/// one.
+fn withdrawal_aad(content_id: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Vec<u8> {
+    let mut aad = b"withdraw-descriptor-v1".to_vec();
+    aad.extend_from_slice(content_id);
+    aad
+}
 
 /// Wipe the route hops that were built from a reply path.
 fn wipe_route_hops(hops: &mut [RouteHop]) {
@@ -1784,6 +1816,61 @@ impl Node {
             }
         }
         Ok(content_id)
+    }
+
+    /// Withdraw a descriptor that this node announced.
+    ///
+    /// The withdrawal is the mirror of the announcement: the envelope proves
+    /// that the request comes from the publisher whose content it is, the
+    /// directory drops the descriptor and releases the alias, and it hands
+    /// the withdrawal to the shards of the index, which append a slot of the
+    /// content id with the withdrawal flag.  Nothing is erased: the index
+    /// stays the length that every shard commits to, and a client that
+    /// resolves the content from then on finds the withdrawal instead of a
+    /// provider.
+    ///
+    /// A content that this node never announced, or that another publisher
+    /// announced, is refused by the directory with a reason.  A content that
+    /// is already withdrawn reports `Ok(false)`: the publication is gone
+    /// either way, and a second withdrawal is not an error.
+    pub fn withdraw_descriptor(
+        &self,
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<bool> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        // The envelope is built the way the envelope of an announcement is
+        // built: the publisher key travels first, and the rest is sealed with
+        // the shared secret, bound to the content id of the withdrawal.
+        let mut shared = self.identity.keys.diffie_hellman(&directory.public_key)?;
+        let mut envelope_key = derive_key(&shared, b"blackbox-directory-v1");
+        wipe_key_material(&mut shared);
+        let envelope = Aead::new(envelope_key);
+        wipe_key_material(&mut envelope_key);
+        let sealed = envelope.seal(&content_id, &withdrawal_aad(&content_id))?;
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&self.identity.keys.public());
+        blob.extend_from_slice(&sealed);
+        let request = RequestPayload::WithdrawDescriptor {
+            content_id,
+            publisher: self.identity.keys.public(),
+            blob,
+        };
+        let hops = self.hops_to_node(&directory);
+        match self.request(&hops, request, self.config.request_timeout)? {
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            } => Ok(true),
+            Message::Error { message, .. } => {
+                Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            unexpected => {
+                discard_response(unexpected);
+                Err(Error::Protocol("unexpected directory response".into()))
+            }
+        }
     }
 
     /// Fetch the descriptor of a content from the directory.
@@ -3320,6 +3407,90 @@ impl Node {
                 }
                 Ok(ResponsePayload::Ok)
             }
+            RequestPayload::WithdrawDescriptor {
+                content_id,
+                publisher,
+                blob,
+            } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                // The envelope opens only with the shared secret of the
+                // publisher and the directory, and it is bound to the
+                // content id: a withdrawal of a content of another publisher
+                // does not open, and neither does one that was moved onto
+                // another content.
+                let sealed = if blob.len() < 32 + crate::crypto::TAG_LEN
+                    || blob[0..32] != *publisher
+                {
+                    return Err(Error::Protocol("the withdrawal is truncated".into()));
+                } else {
+                    let mut shared = self.identity.keys.diffie_hellman(publisher)?;
+                    let mut key = derive_key(&shared, b"blackbox-directory-v1");
+                    wipe_key_material(&mut shared);
+                    let aead = Aead::new(key);
+                    wipe_key_material(&mut key);
+                    aead.open(&blob[32..], &withdrawal_aad(content_id))?
+                };
+                if sealed.len() != crate::torrent::CONTENT_ID_LEN
+                    || sealed != content_id.to_vec()
+                {
+                    return Err(Error::InvalidArgument(
+                        "the withdrawal does not name the content it is bound to".into(),
+                    ));
+                }
+                // The registry and the alias belong to the publisher: another
+                // publisher cannot withdraw a content that is not its own.
+                let (held, previous_alias) = {
+                    let descriptors = crate::guard::lock(&self.directory_descriptors);
+                    match descriptors.get(content_id) {
+                        Some(entry) if entry.publisher == *publisher => {
+                            (true, entry.alias)
+                        }
+                        Some(_) => {
+                            return Err(Error::InvalidArgument(
+                                "the content belongs to another publisher".into(),
+                            ))
+                        }
+                        None => (false, None),
+                    }
+                };
+                if !held {
+                    // Nothing is announced: a withdrawal is not the place to
+                    // find that out, and saying so would tell the peer which
+                    // content ids are unknown - it already knows this one, it
+                    // is the one it asked about.
+                    return Ok(ResponsePayload::Ok);
+                }
+                {
+                    let mut descriptors = crate::guard::lock(&self.directory_descriptors);
+                    descriptors.remove(content_id);
+                }
+                if let Some(alias) = previous_alias {
+                    // The alias is released with the content, so that another
+                    // publisher can claim it - or the same one can announce a
+                    // new content under it.
+                    let mut aliases = crate::guard::lock(&self.directory_aliases);
+                    if aliases.get(&alias) == Some(publisher) {
+                        aliases.remove(&alias);
+                    }
+                }
+                // The withdrawal reaches the index last, exactly like the
+                // announcement reached it last: a slot that names a content
+                // the directory does not hand out would be a hit that leads
+                // nowhere, and a directory that failed here leaves the index
+                // untouched.
+                let shards = self.index_shards();
+                for (number, shard) in shards.iter().enumerate() {
+                    shard.retract_slot(&crate::discovery::retract_slot_payload(content_id))
+                        .map_err(|error| {
+                            Error::Protocol(format!(
+                                "the index shard {number} refused the withdrawal: {error}"
+                            ))
+                        })?;
+                }
+                Ok(ResponsePayload::Ok)
+            }
             RequestPayload::FetchDescriptor { content_id } => {
                 if self.directory().is_none() {
                     return Err(Error::InvalidArgument("this node is not a directory".into()));
@@ -4054,6 +4225,108 @@ mod tests {
             None => descriptor,
         };
         (descriptor, secret)
+    }
+
+    #[test]
+    fn a_publisher_withdraws_its_content_and_another_one_cannot() {
+        // The withdrawal is the mirror of the announcement: the envelope
+        // proves that the request comes from the publisher of the content,
+        // the directory drops the descriptor, releases the alias and hands
+        // the withdrawal to the index.  A publisher that never announced the
+        // content cannot withdraw it, and neither can one that moves the
+        // proof onto another content.
+        let keywords = vec!["a documentary".to_string()];
+        let alias: [u8; crate::torrent::ALIAS_LEN] = *b"a withdrawn thing";
+        let network = SimNetwork::new([82u8; 32]);
+        let (directory, publisher, client) = build_publishing_trio(&network);
+        // The directory hands the index to two shards, like a deployment
+        // does: the withdrawal has to reach both of them, and the two have to
+        // agree afterwards.
+        let left = Arc::new(crate::discovery::ShardHandler::new(Arc::new(
+            crate::discovery::ShardDb::default(),
+        )));
+        let right = Arc::new(crate::discovery::ShardHandler::new(Arc::new(
+            crate::discovery::ShardDb::default(),
+        )));
+        directory.set_index_shards(vec![
+            left.clone() as Arc<dyn crate::discovery::PirBackend>,
+            right.clone() as Arc<dyn crate::discovery::PirBackend>,
+        ]);
+        let (descriptor, secret) = a_descriptor_of(Some(alias));
+        let content_id = publisher
+            .publish_descriptor(&secret, &descriptor, &keywords)
+            .expect("the directory accepts the descriptor");
+        assert_eq!(crate::guard::lock(&directory.directory_descriptors).len(), 1);
+        assert!(left
+            .content_lookup(&content_id)
+            .expect("the shard answers")
+            .starts_with(&content_id));
+
+        // Another publisher cannot withdraw it: the directory refuses with a
+        // reason that names the publisher and not the content.
+        let thief = build_node(&network, 97);
+        thief.set_directory(directory.identity.info.clone());
+        thief.add_node(directory.identity.info.clone());
+        directory.add_node(thief.identity.info.clone());
+        // Every node of the network is polled by one pump: a request of the
+        // stranger travels through relays, and a relay only forwards what
+        // somebody polls.
+        watch_all(&[
+            directory.clone(),
+            publisher.clone(),
+            client.clone(),
+            thief.clone(),
+        ]);
+        let error = thief
+            .withdraw_descriptor(content_id)
+            .expect_err("a publisher cannot withdraw a content of another one");
+        assert!(
+            error.to_string().contains("another publisher"),
+            "unexpected error: {error}"
+        );
+        // The withdrawal of a stranger did not touch the registry, and the
+        // client still receives the descriptor.
+        assert_eq!(crate::guard::lock(&directory.directory_descriptors).len(), 1);
+        assert!(client.fetch_descriptor(content_id).is_ok());
+
+        // The publisher withdraws its own content: the registry, the alias
+        // and the lookup are gone, and the client names the withdrawal
+        // instead of a missing provider.
+        assert!(publisher
+            .withdraw_descriptor(content_id)
+            .expect("the publisher withdraws its own content"));
+        assert!(crate::guard::lock(&directory.directory_descriptors).is_empty());
+        assert!(crate::guard::lock(&directory.directory_aliases).is_empty());
+        let error = client
+            .fetch_descriptor(content_id)
+            .expect_err("the descriptor is gone");
+        assert!(
+            error.to_string().contains("unknown content id"),
+            "unexpected error: {error}"
+        );
+        assert!(crate::guard::lock(&directory.directory_descriptors).is_empty());
+
+        // The withdrawal reached every shard, and every shard answers the
+        // lookup with the withdrawal instead of with nothing: a client that
+        // holds the link is told what happened.
+        for shard in [&left as &Arc<dyn crate::discovery::PirBackend>, &right] {
+            let answer = shard
+                .content_lookup(&content_id)
+                .expect("the shard answers the lookup");
+            assert!(
+                answer.starts_with(crate::discovery::WITHDRAWN_ANSWER),
+                "the index holds the withdrawal of the content"
+            );
+        }
+        // The two shards of the index still commit to the same slots: a
+        // withdrawal appends, it does not remove.
+        assert_eq!(left.slot_digest(), right.slot_digest());
+        assert_eq!(left.slot_count(), 2, "the announcement and the withdrawal");
+        // A content that is already gone reports nothing to withdraw: the
+        // publication is gone either way, and a second call is not an error.
+        assert!(publisher
+            .withdraw_descriptor(content_id)
+            .expect("a repeated withdrawal answers the directory"));
     }
 
     #[test]

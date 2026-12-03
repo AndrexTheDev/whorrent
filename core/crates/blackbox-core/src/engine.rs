@@ -543,6 +543,15 @@ pub struct ServedSummary {
     pub magnet_uri: String,
     /// The title of the plan.
     pub name: String,
+    /// The content id of the plan.
+    ///
+    /// The id is what a withdrawal names: a caller that shows the served
+    /// contents has to be able to take one of them back without asking
+    /// another surface for the id.  The id travels as a list of bytes, the
+    /// way it travels in `PublishOutcome`; the surface spells it in
+    /// hexadecimal, like the id of a publication.
+    #[serde(with = "crate::crypto::digest")]
+    pub content_id: [u8; crate::torrent::CONTENT_ID_LEN],
     /// The size in bytes.
     pub size: u64,
     /// The number of chunks.
@@ -1318,6 +1327,16 @@ impl Engine {
         }
     }
 
+    /// Whether the index withdrew a content.
+    ///
+    /// A withdrawn content is not an unknown one: the link names a content
+    /// that somebody published and took back, and a client that waited for a
+    /// provider would wait for nobody.  The question is only asked when the
+    /// lookup found nothing, so a live content costs no second query.
+    fn content_withdrawn(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> bool {
+        self.discovery.content_withdrawn(content).unwrap_or(false)
+    }
+
     /// Add a torrent by magnet link and start the transfer.
     pub fn add_torrent(&self, magnet_uri: &str) -> Result<TorrentStatus> {
         let magnet = Magnet::parse(magnet_uri)?;
@@ -1333,6 +1352,8 @@ impl Engine {
         // index for it reveals nothing that the client did not bring.  A
         // deployment whose shards do not answer the lookup falls back to
         // the cache and fails later with a reason the user can see.
+        // A link that carries a provider is used as it is.  A link without
+        // one needs the index.
         let (provider_node, provider_route, descriptor_id) = match magnet_provider(&magnet) {
             Some(info) => info,
             None => {
@@ -1355,7 +1376,16 @@ impl Engine {
                             Some(slot.descriptor_id),
                         )
                     }
-                    None => (None, None, None),
+                    None => {
+                        // Nothing to resolve: either the index never held
+                        // the content or the publisher took it back.  The
+                        // two are different answers, and only one of them
+                        // tells the user to wait for a provider.
+                        if self.content_withdrawn(&magnet.info_hash) {
+                            return Err(crate::discovery::withdrawn_error(None));
+                        }
+                        (None, None, None)
+                    }
                 }
             }
         };
@@ -1525,6 +1555,39 @@ impl Engine {
         })
     }
 
+    /// Withdraw a content that this node published.
+    ///
+    /// The order is the mirror of the order of a publication: the directory
+    /// drops the announcement and hands the withdrawal to the shards, and
+    /// only then does the node stop serving the content.  A withdrawal that
+    /// the directory refuses leaves the content served and indexed, which is
+    /// the truth about it: a publisher that is told that its content is gone
+    /// while a client can still download it would act on a lie.
+    ///
+    /// What a withdrawal does **not** do: it does not reach a client that
+    /// already downloaded the bytes - they are on its disk - and it does not
+    /// revoke a magnet link, which carries the content id and the secret of
+    /// a content that no longer has a provider.  A client that resolves such
+    /// a link from then on is told that the content was withdrawn.
+    pub fn withdraw(&self, content_id: [u8; crate::torrent::CONTENT_ID_LEN]) -> Result<bool> {
+        let withdrew = self.node.withdraw_descriptor(content_id)?;
+        {
+            let mut served = crate::guard::lock(&*self.provider);
+            served.remove(&content_id);
+        }
+        // The index shrank by the withdrawal?  It did not: a withdrawal is a
+        // slot of its own, so the shape of the index did not change.  The
+        // client reads it again anyway, because a shard that a withdrawal
+        // reached is a shard whose index a search has to see.
+        self.refresh_index()?;
+        Ok(withdrew)
+    }
+
+    /// Whether this node still serves a content.
+    pub fn serves(&self, content_id: &[u8; crate::torrent::CONTENT_ID_LEN]) -> bool {
+        crate::guard::lock(&*self.provider).get(content_id).is_some()
+    }
+
     /// Read the shape of the index again.
     ///
     /// The discovery client is shared behind an `Arc`, so its shape is
@@ -1545,6 +1608,7 @@ impl Engine {
             .map(|content| ServedSummary {
                 magnet_uri: content.magnet.to_uri(),
                 name: content.descriptor.name.clone(),
+                content_id: content.descriptor.info_hash,
                 size: content.descriptor.size,
                 chunk_count: content.descriptor.chunk_count(),
                 discoverable: content.discoverable,
@@ -1840,7 +1904,29 @@ impl Engine {
     fn resolve_descriptor(&self, id: &str) -> Result<TorrentStatus> {
         // The reason of a failure is stored on the torrent, the user can see
         // why the transfer did not start and can try again.
-        match self.resolve_descriptor_inner(id) {
+        let outcome = self.resolve_descriptor_inner(id).map_err(|error| {
+            // A transfer of a withdrawn content fails at the provider long
+            // before it could name the withdrawal: the route of the provider
+            // is gone, and the descriptor that the directory held is gone
+            // with it.  The index is asked once, and only for a transfer that
+            // failed already, so that the user reads the reason that is true
+            // instead of the reason that happens to come first.
+            // The magnet carries the content id; the guard is released
+            // before the index is asked, because a query is a round trip.
+            let content = {
+                let torrents = crate::guard::lock(&self.torrents);
+                torrents
+                    .iter()
+                    .find(|item| item.status.id == id)
+                    .map(|item| item.magnet.info_hash)
+            };
+            if content.is_some_and(|content| self.content_withdrawn(&content)) {
+                crate::discovery::withdrawn_error(None)
+            } else {
+                error
+            }
+        });
+        match outcome {
             Ok(status) => Ok(status),
             Err(error) => {
                 let mut torrents = crate::guard::lock(&self.torrents);
@@ -2737,6 +2823,21 @@ impl ServedContent {
         self.order.first().and_then(|id| self.contents.get(id))
     }
 
+    /// Take a content out of the store.
+    ///
+    /// A withdrawn content is not served any more: the handler of the node
+    /// finds nothing for it, so a client that kept the magnet link of the
+    /// content is refused with a reason instead of being served the bytes of
+    /// a publication that the publisher took back.
+    pub fn remove(
+        &mut self,
+        id: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<ProviderContent> {
+        let removed = self.contents.remove(id)?;
+        self.order.retain(|held| held != id);
+        Some(removed)
+    }
+
     /// The content with this id, when the store holds it.
     pub fn get(
         &self,
@@ -3493,6 +3594,70 @@ mod tests {
             .search("no-such-word-in-the-index")
             .expect("the search is answered");
         assert!(hits.is_empty(), "an unknown keyword finds nothing");
+    }
+
+    #[test]
+    fn a_withdrawn_publication_is_not_served_and_not_found() {
+        // The withdrawal of a publication is the end of it on this node: the
+        // bytes are no longer served, the title is no longer found, and a
+        // link to the content names the withdrawal instead of waiting for a
+        // provider that is gone.
+        let engine = Engine::new(temp_config("withdrawn-publication")).unwrap();
+        let published = engine
+            .publish(
+                "a documentary that will be taken back",
+                vec![9u8; 4096],
+                &["taken-back".to_string()],
+                false,
+            )
+            .expect("the content is published");
+        let content_id = published.content_id;
+        let magnet_uri = published.magnet_uri.clone();
+        assert!(engine.serves(&content_id));
+        assert!(!engine
+            .search("taken-back")
+            .expect("the search is answered")
+            .is_empty());
+
+        assert!(engine
+            .withdraw(&content_id)
+            .expect("the publisher withdraws its own content"));
+        // The node does not serve the bytes any more: a peer that asks for a
+        // chunk of the content finds nothing.
+        assert!(!engine.serves(&content_id));
+        assert!(
+            engine.served().is_empty(),
+            "the withdrawn content is not served any more"
+        );
+        // The title is gone from the search, so a user who does not have the
+        // link cannot find it.
+        let hits = engine.search("taken-back").expect("the search is answered");
+        assert!(
+            hits.iter().all(|hit| hit.magnet != hex::encode(content_id)),
+            "a withdrawn content is not a search result: {hits:?}"
+        );
+        // The link says what happened, and it says it plainly: a client that
+        // waited for a provider would wait for nobody.  A second engine is a
+        // client that never published anything and only holds the link.
+        let client = crate::engine::Engine::join(
+            temp_config("withdrawn-publication-client"),
+            engine.overlay_handle(),
+        )
+        .expect("the client joins the overlay");
+        let error = client
+            .add_torrent(&magnet_uri)
+            .expect_err("a withdrawn content is not a transfer");
+        assert!(
+            error.to_string().contains("withdrawn"),
+            "unexpected error: {error}"
+        );
+        // A second withdrawal is answered like the first: a directory that
+        // said "there was nothing to withdraw" would be an oracle for who
+        // announced what, and of two publishers that both withdraw, each one
+        // would learn something about the other.
+        assert!(engine
+            .withdraw(&content_id)
+            .expect("a repeated withdrawal answers the directory"));
     }
 
     #[test]

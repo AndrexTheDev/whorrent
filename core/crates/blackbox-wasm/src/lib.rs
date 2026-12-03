@@ -198,9 +198,60 @@ impl BlackBoxEngine {
         }
     }
 
+    /// Withdraw a content that this node published.
+    ///
+    /// `content_id_hex` is the spelling that `publish` answered with.  A
+    /// withdrawal of this directory does not revoke a magnet link and does
+    /// not reach a client that already has the bytes.
+    pub fn withdraw(&self, content_id_hex: &str) -> String {
+        let bytes = match hex::decode(content_id_hex.trim()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "invalid_argument",
+                    "message": format!("the content id is not hexadecimal text: {error}"),
+                })
+                .to_string()
+            }
+        };
+        if bytes.len() != blackbox_core::torrent::CONTENT_ID_LEN {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_argument",
+                "message": "invalid content id",
+            })
+            .to_string();
+        }
+        let mut content_id = [0u8; blackbox_core::torrent::CONTENT_ID_LEN];
+        content_id.copy_from_slice(&bytes);
+        match self.engine.withdraw(content_id) {
+            Ok(withdrawn) => ok_json(&serde_json::json!({ "withdrawn": withdrawn })),
+            Err(error) => error_json(&error),
+        }
+    }
+
     /// The contents that this node serves.
+    ///
+    /// The content id is spelled in hexadecimal, the way `publish` spells
+    /// it, so that `withdraw` takes the id the caller already has.
     pub fn served(&self) -> String {
-        ok_json(&self.engine.served())
+        let served: Vec<serde_json::Value> = self
+            .engine
+            .served()
+            .into_iter()
+            .map(|content| {
+                serde_json::json!({
+                    "magnet_uri": content.magnet_uri,
+                    "name": content.name,
+                    "content_id": hex::encode(content.content_id),
+                    "size": content.size,
+                    "chunk_count": content.chunk_count,
+                    "discoverable": content.discoverable,
+                })
+            })
+            .collect();
+        ok_json(&served)
     }
 
     /// Run the adversarial self test.
