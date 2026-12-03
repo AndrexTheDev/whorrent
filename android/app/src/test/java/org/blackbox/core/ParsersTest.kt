@@ -312,7 +312,10 @@ class ParsersTest {
         val value = (parsed as NativeResult.Success).value
         assertEquals("magnet:?xt=urn:whr:0084aabb", value.magnetUri)
         assertEquals("aabbcc", value.contentId)
-        assertEquals("0102ff0000000000000000000000000009", value.descriptorId)
+        // Sixteen bytes, so thirty-two characters: the field is a plain
+        // array and not a digest.
+        assertEquals("0102ff" + "00".repeat(12) + "09", value.descriptorId)
+        assertEquals(32, value.descriptorId.length)
         assertEquals(98304L, value.size)
         assertEquals(2L, value.chunkCount)
         assertEquals(listOf("film", "documentary"), value.keywords)
