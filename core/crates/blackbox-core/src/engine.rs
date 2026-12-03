@@ -3189,12 +3189,14 @@ mod tests {
         // A client that never saw the bytes resolves the content by the
         // content id of the link and downloads it over the overlay.  The
         // client is the client node of this engine and not a second engine:
-        // an engine builds an overlay of its own, so a second engine would
-        // hold its own directory, its own shards and its own seeder, and it
-        // could not reach the announcement of the first one at all.  The
-        // client node here has its own store and its own keys, and the bytes
-        // reach it through the private route of the provider like every
-        // other transfer of the demonstration.
+        // an engine that is built without a handle carries an overlay of its
+        // own, and a client of that overlay could not reach the announcement
+        // of this one at all.  A second engine joins over
+        // `Engine::join`, which is what
+        // `a_second_client_downloads_a_published_content_over_the_overlay`
+        // drives.  The client node here has its own store and its own keys,
+        // and the bytes reach it through the private route of the provider
+        // like every other transfer of the demonstration.
         let client = publisher.clone();
         let status = match client.add_torrent(&published.magnet_uri) {
             Ok(status) => status,

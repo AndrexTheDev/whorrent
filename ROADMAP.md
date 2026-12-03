@@ -658,6 +658,25 @@ crosses the JNI bridge as hexadecimal text — the bridge is a text surface, and
 a byte array would need a second copy of the same size on both sides of the
 boundary.
 
+**A second engine downloads it over the overlay.**  The transfer of a
+publication was proved on the engine that published it, which is the node
+that already holds the bytes; a download it is not.  Two engines that were
+built on their own share nothing — each has its own directory, its own shards
+and its own seeder — and a client of the second one cannot reach an
+announcement of the first one.  `Engine::overlay_handle` hands the shape of a
+running overlay out (the network, the directory, the shards with the ids of
+their private routes, the nodes) and `Engine::join(config, handle)` builds an
+engine that is one node of *that* overlay, with its own store, its own keys
+and its own seed.  The joining node is registered at the directory and in the
+routing tables of the overlay, because a reply travels back over a blind path
+whose relays only forward to nodes they know; without a thread the pump of the
+joining engine moves the nodes of the overlay as well, because a packet of the
+seeder leaves its queue only when somebody polls it.  This is where the
+simulation shows: the handle carries the in-process network, so the path runs
+inside one process and it is not reachable from the C ABI, the JNI bridge or
+the WebAssembly build.  Two devices still do not form one overlay — that is
+the deployment of the network, and it stays open.
+
 **What it still needs.**  There is no way to remove a published content from
 the directory: an announcement stays until the directory is rebuilt.  The
 keywords are indexed, but a search hit alone does not download a content that
@@ -677,7 +696,12 @@ the whole path — publish, parse the link, serve, add the link, transfer,
 compare the exported bytes with the published ones — and
 `engine::tests::a_published_content_is_found_by_a_blind_search` proves that the
 word of the title and the keyword of the caller both reach the index while an
-unknown word finds nothing, and
+unknown word finds nothing,
+`engine::tests::a_second_client_downloads_a_published_content_over_the_overlay`
+builds a second engine over the handle of the first one, adds the link there,
+moves both engines and compares the exported bytes of the second engine with
+the published ones (and checks that the publisher's own list of transfers
+stayed empty), and
 `engine::tests::a_publication_that_the_node_cannot_serve_is_refused` keeps an
 empty publication out, `ffi::tests::a_publication_over_the_c_abi_answers_with_its_link`
 drives the C ABI — publish, list what is served, refuse an empty payload, name
@@ -693,7 +717,9 @@ grows by a slot and the shape is the length of a blind query, and
 `a_publisher_announces_a_descriptor_and_a_client_fetches_it` with the two
 regressions next to it keep the directory itself in check — the sealed plan,
 the taken alias and the took-over content id.  The transfer of the chunks of
-such a content is still the part that needs the engine.
+such a content is the part that the engine drives, and the second engine of
+`a_second_client_downloads_a_published_content_over_the_overlay` is the proof
+that the chunks travel from the publisher to somebody else.
 
 ### 2.4 The traffic of the overlay leaks the number of the chunks
 
