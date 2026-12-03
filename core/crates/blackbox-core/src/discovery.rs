@@ -278,7 +278,7 @@ pub const RETRACT_SLOT_LEN: usize = crate::torrent::CONTENT_ID_LEN;
 /// what tells the two apart - a content id could begin with those sixteen
 /// bytes - the length is: an answer of a slot is [`SLOT_LEN`] bytes and the
 /// answer of a withdrawal is twenty, so the reader never has to guess.
-pub const WITHDRAWN_ANSWER: &[u8; 16] = b"blackbox-retract-";
+pub const WITHDRAWN_ANSWER: &[u8; 17] = b"blackbox-retract-";
 
 /// Build the answer of a content that was withdrawn.
 pub fn withdrawn_answer(position: u32) -> Vec<u8> {
@@ -1777,7 +1777,7 @@ impl ShardHandler {
                 // A withdrawal appends a slot of the same content id: the
                 // answer says where it landed, and nothing moved.
                 let content = decode_retract_slot(scalars)?;
-                match crate::guard::lock(&self.db).retract_slot(&content)? {
+                match crate::guard::write(&self.db).retract_slot(&content)? {
                     Some(position) => Ok(position.to_le_bytes().to_vec()),
                     // The shard holds no live slot of the content: there is
                     // nothing to withdraw.
@@ -1797,7 +1797,7 @@ impl PirBackend for ShardHandler {
         // that travels as `OP_RETRACT_SLOT`: the local path and the path
         // over the wire cannot disagree.
         let content = decode_retract_slot(body)?;
-        crate::guard::lock(&self.db).retract_slot(&content)
+        crate::guard::write(&self.db).retract_slot(&content)
     }
 
     fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
@@ -3592,7 +3592,10 @@ mod tests {
         // flag, appended: nothing is erased and no position moves, so two
         // shards that took the same order of announcements and withdrawals
         // still commit to the same slot vector.
-        let mut db = demo_db();
+        // The database is handed over by value: `demo_db` hands out a
+        // handle, and a handle is for reading - only a handler that owns its
+        // index takes the writes of a directory.
+        let mut db = (*demo_db()).clone();
         let content = db.slots()[0].magnet;
         let slots_before = db.slot_count();
         let digest_before = db.slot_digest();
@@ -3636,7 +3639,7 @@ mod tests {
         // The withdrawal of one publication is not a ban of the content: a
         // publisher that announces the same content again - a new plan, a
         // new route - is found again, at the position it was given.
-        let mut db = demo_db();
+        let mut db = (*demo_db()).clone();
         let content = db.slots()[0].magnet;
         let descriptor_id = db.slots()[0].descriptor_id;
         let node = db.slots()[0].provider_node;
@@ -3683,7 +3686,7 @@ mod tests {
         assert!(left
             .retract(&content)
             .expect("the withdrawal reaches the shards"));
-        assert_eq!(handler.slot_digest().unwrap(), other.slot_digest().unwrap());
+        assert_eq!(handler.slot_digest(), other.slot_digest());
         assert!(left.resolve_content(&content).is_err());
         // A content that the shards do not hold is not a withdrawal.
         assert!(!left

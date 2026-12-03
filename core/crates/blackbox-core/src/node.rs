@@ -4236,7 +4236,9 @@ mod tests {
         // content cannot withdraw it, and neither can one that moves the
         // proof onto another content.
         let keywords = vec!["a documentary".to_string()];
-        let alias: [u8; crate::torrent::ALIAS_LEN] = *b"a withdrawn thing";
+        // Exactly the length of an alias, so that the claim on it is one the
+        // directory would accept for any publisher.
+        let alias: [u8; crate::torrent::ALIAS_LEN] = *b"a withdrawn public n";
         let network = SimNetwork::new([82u8; 32]);
         let (directory, publisher, client) = build_publishing_trio(&network);
         // The directory hands the index to two shards, like a deployment
@@ -4257,10 +4259,11 @@ mod tests {
             .publish_descriptor(&secret, &descriptor, &keywords)
             .expect("the directory accepts the descriptor");
         assert_eq!(crate::guard::lock(&directory.directory_descriptors).len(), 1);
-        assert!(left
+        let announced = left
             .content_lookup(&content_id)
-            .expect("the shard answers")
-            .starts_with(&content_id));
+            .expect("the shard answers");
+        assert!(announced.starts_with(&content_id));
+        assert_eq!(announced, right.content_lookup(&content_id).expect("the shard answers"));
 
         // Another publisher cannot withdraw it: the directory refuses with a
         // reason that names the publisher and not the content.
@@ -4309,7 +4312,7 @@ mod tests {
         // The withdrawal reached every shard, and every shard answers the
         // lookup with the withdrawal instead of with nothing: a client that
         // holds the link is told what happened.
-        for shard in [&left as &Arc<dyn crate::discovery::PirBackend>, &right] {
+        for shard in [&left, &right] {
             let answer = shard
                 .content_lookup(&content_id)
                 .expect("the shard answers the lookup");

@@ -3632,8 +3632,9 @@ mod tests {
         // The title is gone from the search, so a user who does not have the
         // link cannot find it.
         let hits = engine.search("taken-back").expect("the search is answered");
+        let withdrawn_hit = hex::encode(content_id);
         assert!(
-            hits.iter().all(|hit| hit.magnet != hex::encode(content_id)),
+            hits.iter().all(|hit| hit.magnet != withdrawn_hit),
             "a withdrawn content is not a search result: {hits:?}"
         );
         // The link says what happened, and it says it plainly: a client that
