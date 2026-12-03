@@ -3620,7 +3620,7 @@ mod tests {
             .is_empty());
 
         assert!(engine
-            .withdraw(&content_id)
+            .withdraw(content_id)
             .expect("the publisher withdraws its own content"));
         // The node does not serve the bytes any more: a peer that asks for a
         // chunk of the content finds nothing.
@@ -3657,7 +3657,7 @@ mod tests {
         // announced what, and of two publishers that both withdraw, each one
         // would learn something about the other.
         assert!(engine
-            .withdraw(&content_id)
+            .withdraw(content_id)
             .expect("a repeated withdrawal answers the directory"));
     }
 

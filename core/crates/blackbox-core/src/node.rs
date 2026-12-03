@@ -4259,11 +4259,17 @@ mod tests {
             .publish_descriptor(&secret, &descriptor, &keywords)
             .expect("the directory accepts the descriptor");
         assert_eq!(crate::guard::lock(&directory.directory_descriptors).len(), 1);
-        let announced = left
+        // The lookups are asked through the list of the directory, which is
+        // the way a client of the index sees the shards.
+        let asked = directory.index_shards();
+        let announced = asked[0]
             .content_lookup(&content_id)
             .expect("the shard answers");
         assert!(announced.starts_with(&content_id));
-        assert_eq!(announced, right.content_lookup(&content_id).expect("the shard answers"));
+        assert_eq!(
+            announced,
+            asked[1].content_lookup(&content_id).expect("the shard answers")
+        );
 
         // Another publisher cannot withdraw it: the directory refuses with a
         // reason that names the publisher and not the content.
@@ -4312,7 +4318,7 @@ mod tests {
         // The withdrawal reached every shard, and every shard answers the
         // lookup with the withdrawal instead of with nothing: a client that
         // holds the link is told what happened.
-        for shard in [&left, &right] {
+        for shard in directory.index_shards() {
             let answer = shard
                 .content_lookup(&content_id)
                 .expect("the shard answers the lookup");

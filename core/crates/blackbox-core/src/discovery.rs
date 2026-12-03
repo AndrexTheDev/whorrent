@@ -3674,8 +3674,8 @@ mod tests {
         // hold two indexes of their own, and the directory is what makes
         // them agree.
         let demo = demo_db();
-        let handler = Arc::new(ShardHandler::new(Arc::new(demo.clone())));
-        let other = Arc::new(ShardHandler::new(Arc::new(demo.clone())));
+        let handler = Arc::new(ShardHandler::new(demo.clone()));
+        let other = Arc::new(ShardHandler::new(demo));
         let mut left = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![handler.clone(), other.clone()],
