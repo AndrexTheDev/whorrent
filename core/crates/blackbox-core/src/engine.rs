@@ -2755,10 +2755,16 @@ mod tests {
         // A content of the catalogue is the content of this node: the
         // resume of it has nothing to fetch, and the transfer is complete
         // from the first moment.  A content of another node is a transfer.
-        let own = engine
-            .served()
-            .iter()
-            .any(|content| content.magnet_uri == resumed.magnet);
+        // The two links differ in the provider fields, so the content is
+        // compared by its id: that is what names the content.
+        let resumed_id = Magnet::parse(&resumed.magnet)
+            .expect("the link of the transfer parses")
+            .info_hash;
+        let own = engine.served().iter().any(|content| {
+            Magnet::parse(&content.magnet_uri)
+                .map(|served| served.info_hash == resumed_id)
+                .unwrap_or(false)
+        });
         if own {
             assert_eq!(resumed.state, TorrentStateKind::Seeding);
             assert_eq!(resumed.completed, resumed.chunk_count);
