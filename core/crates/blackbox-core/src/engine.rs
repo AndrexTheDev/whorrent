@@ -830,12 +830,28 @@ impl Engine {
                     node_config.clone(),
                     node_seed,
                 )?);
-                nodes.push(node);
                 // The node has to be moved while the requests below wait
                 // for their answer, and it shares the overlay with the
                 // engine that built it: without threads, the pump of this
                 // client moves the nodes of that engine as well.
                 start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
+                // A node that joins an overlay is a client of its directory
+                // and has to be known to it: the answer of the directory
+                // travels back over a blind reply path, and a relay that
+                // does not know the new node cannot hand the answer over.
+                // The registration is the one that the nodes of the builder
+                // make among themselves.
+                let directory_node = overlay
+                    .nodes
+                    .iter()
+                    .find(|other| other.identity.node_id == overlay.directory.node_id)
+                    .ok_or_else(|| {
+                        Error::Invariant(
+                            "the handle names a directory that it does not carry".into(),
+                        )
+                    })?;
+                directory_node.register_node(node.identity.info.clone());
+                nodes.push(node);
                 (
                     overlay.directory.clone(),
                     overlay.shards.clone(),
