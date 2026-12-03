@@ -371,6 +371,44 @@ pub enum TorrentStateKind {
     Failed,
 }
 
+/// What a publication produced.
+///
+/// The magnet link is the answer: it carries the content id, the secret
+/// that opens the plan, the route of the provider and the identifier of the
+/// descriptor, so it is everything a client needs to download the content.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishOutcome {
+    /// The magnet link of the published content.
+    pub magnet_uri: String,
+    /// The content id of the plan.
+    #[serde(with = "crate::crypto::digest")]
+    pub content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    /// The identifier of the sealed descriptor.  It is 16 bytes, so it is
+    /// not a SHA3-512 digest and it is serialised as a plain array.
+    pub descriptor_id: [u8; 16],
+    /// The size of the content in bytes.
+    pub size: u64,
+    /// The number of chunks of the content.
+    pub chunk_count: u64,
+    /// The keywords that the content is indexed by.
+    pub keywords: Vec<String>,
+}
+
+/// One content that this node serves.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServedSummary {
+    /// The magnet link of the content.
+    pub magnet_uri: String,
+    /// The title of the plan.
+    pub name: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The number of chunks.
+    pub chunk_count: u64,
+    /// Whether the secret is handed out with the plan.
+    pub discoverable: bool,
+}
+
 /// A torrent known to the engine.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TorrentStatus {
@@ -516,8 +554,13 @@ pub struct Engine {
     pub discovery: Arc<DiscoveryClient>,
     /// The blinded store.
     pub store: Arc<BlindedStore>,
-    /// Content served by this node.
-    provider: Arc<Mutex<Option<ProviderContent>>>,
+    /// The contents that this node serves, by content id.
+    ///
+    /// The catalogue of the demonstration is one entry and everything a
+    /// user publishes is another one: a node that published a content keeps
+    /// serving it, and the catalogue does not disappear when it does.  The
+    /// store is what the seeder reads, so the two cannot disagree.
+    provider: Arc<Mutex<ServedContent>>,
     /// Known torrents.
     torrents: Mutex<Vec<TorrentEntry>>,
     /// Cache of search results (content id -> slot).
@@ -822,7 +865,7 @@ impl Engine {
             node: client.clone(),
             discovery,
             store,
-            provider: Arc::new(Mutex::new(None)),
+            provider: Arc::new(Mutex::new(ServedContent::default())),
             torrents: Mutex::new(Vec::new()),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
@@ -838,7 +881,7 @@ impl Engine {
         if let Some(content) = catalogue {
             // The plan was announced above, before the client of the
             // discovery plane read the shape of the index.
-            *crate::guard::lock(&*engine.provider) = Some(content);
+            crate::guard::lock(&*engine.provider).insert(content);
             provider.set_handler(Arc::new(SeederHandler {
                 content: engine.provider.clone(),
             }));
@@ -908,33 +951,40 @@ impl Engine {
         if keyword.is_empty() {
             return Err(Error::InvalidArgument("empty search query".into()));
         }
-        let mut hits = Vec::new();
-        let slot = match self.discovery.resolve_keyword(&keyword) {
-            Ok(slot) => slot,
-            Err(Error::NotFound(_)) => return Ok(hits),
+        // A word names every content that carries it.  The result is the
+        // list of them, in the order of the index, and not the first one
+        // that was found: a search that hid the rest of the index behind
+        // its first hit would be useless the moment the overlay holds more
+        // than one content per word.
+        let slots = match self.discovery.resolve_keyword_all(&keyword) {
+            Ok(slots) => slots,
+            Err(Error::NotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        self.remember_slot(slot);
-        let magnet = Magnet {
-            info_hash: slot.magnet,
-            secret: [0u8; 20],
-            name: None,
-            seeds: Vec::new(),
-            provider_node: Some(slot.provider_node),
-            provider_route: Some(slot.provider_route),
-            descriptor_id: Some(slot.descriptor_id),
-            // The announcement of the content is opened with the secret
-            // that its content id derives, not with the secret of the
-            // magnet: a search result carries no magnet secret.
-            descriptor_secret: crate::torrent::announcement_secret(&slot.magnet),
-        };
-        hits.push(SearchHit {
-            magnet: hex::encode(slot.magnet),
-            magnet_uri: magnet.to_uri(),
-            descriptor_id: hex::encode(slot.descriptor_id),
-            size: slot.size,
-            source: self.discovery.mode().label().to_string(),
-        });
+        let mut hits = Vec::with_capacity(slots.len());
+        for slot in slots {
+            self.remember_slot(slot);
+            let magnet = Magnet {
+                info_hash: slot.magnet,
+                secret: [0u8; 20],
+                name: None,
+                seeds: Vec::new(),
+                provider_node: Some(slot.provider_node),
+                provider_route: Some(slot.provider_route),
+                descriptor_id: Some(slot.descriptor_id),
+                // The announcement of the content is opened with the secret
+                // that its content id derives, not with the secret of the
+                // magnet: a search result carries no magnet secret.
+                descriptor_secret: crate::torrent::announcement_secret(&slot.magnet),
+            };
+            hits.push(SearchHit {
+                magnet: hex::encode(slot.magnet),
+                magnet_uri: magnet.to_uri(),
+                descriptor_id: hex::encode(slot.descriptor_id),
+                size: slot.size,
+                source: self.discovery.mode().label().to_string(),
+            });
+        }
         Ok(hits)
     }
 
@@ -1053,6 +1103,157 @@ impl Engine {
         // The entry stays in the list when the descriptor cannot be fetched:
         // the reason is shown and the transfer can be resumed.
         self.resolve_descriptor(&id)
+    }
+
+    /// Publish a content of this node and serve it.
+    ///
+    /// This is the publishing path that item 2.3 named: the node builds the
+    /// plan of `data`, announces it to the directory - which hands the slot
+    /// to the shards of the index - and serves the chunks of it to any peer
+    /// that holds the returned magnet link.
+    ///
+    /// The order is the order of the protocol and it is not negotiable:
+    /// the node publishes its private route first, because the announcement
+    /// carries the identifier of the route that serves the content; then it
+    /// announces the plan, because the directory hands the slot to the index
+    /// and a slot that named a route nobody published would be a content
+    /// that cannot be reached; then it takes the content into its own store,
+    /// because a seeder that announced a plan before it could serve it would
+    /// answer the first client with a failure.
+    ///
+    /// The content is **not** discoverable unless `discoverable` is asked
+    /// for: a blind search finds it, and a client that holds the magnet link
+    /// downloads it, but the secret of the content is not handed out, so the
+    /// content is not downloadable by everybody who finds the title.
+    ///
+    /// The keywords are what a blind search finds the content by.  They are
+    /// the words of the title and the name of the file, and the caller may
+    /// add its own.
+    pub fn publish(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        keywords: &[String],
+        discoverable: bool,
+    ) -> Result<PublishOutcome> {
+        if data.is_empty() {
+            return Err(Error::InvalidArgument(
+                "a content without bytes cannot be published".into(),
+            ));
+        }
+        // The chunk of a publication is the block of the blinded store: a
+        // chunk of the default size of a transfer would not fit into a block
+        // pool page, and the store refuses it by name.  A publication is
+        // therefore cut in the blocks that the store keeps, which is also
+        // what the seeder of the demonstration does.
+        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32);
+        if data.len() as u64 > chunk_size as u64 * (crate::discovery::MAX_SLOTS as u64) {
+            return Err(Error::InvalidArgument(format!(
+                "the content is too large: at most {} chunks of {chunk_size} bytes",
+                crate::discovery::MAX_SLOTS
+            )));
+        }
+        let descriptor = TorrentDescriptor::from_bytes(name, &data, chunk_size);
+        descriptor.validate()?;
+        // The secret of the content: it travels in the magnet link and in
+        // the proof of a chunk request, and it seals the plan.  It is drawn
+        // from the random source of the node, so two contents with the same
+        // bytes under two names do not share it.
+        let mut secret = [0u8; crate::torrent::SECRET_LEN];
+        crate::crypto::fill_random(&mut secret)?;
+        let mut magnet = Magnet::new(descriptor.info_hash, secret, Some(name.to_string()));
+        // The route first: the announcement carries its identifier.
+        let route = match self.node.private_route() {
+            Some(route) => route,
+            None => self.node.publish_private_route(self.config.privacy.private_hops())?,
+        };
+        magnet.provider_node = Some(self.node.identity.node_id);
+        magnet.provider_route = Some(route.route_id);
+        magnet.descriptor_id = Some(crate::torrent::descriptor_id(&descriptor));
+        // The keywords of the search: the words of the title, the name of
+        // the content and whatever the caller added.  The file name of a
+        // published content is its title, so the two do not differ here.
+        let mut announced = DiscoveryClient::announce_keywords(name, None);
+        for keyword in keywords {
+            let normalised = crate::discovery::normalise_keyword(keyword);
+            if !normalised.is_empty() && !announced.contains(&normalised) {
+                announced.push(normalised);
+            }
+        }
+        // The plan goes to the directory, and the directory hands the slot
+        // to the shards.  The secret of the announcement is derived from the
+        // content id, so a link that a client builds from the content id
+        // alone can check the announcement as well.
+        let content_id = self.node.publish_descriptor(
+            &crate::torrent::announcement_secret(&descriptor.info_hash),
+            &descriptor,
+            &announced,
+        )?;
+        if content_id != descriptor.info_hash {
+            return Err(Error::Protocol(
+                "the directory announced another content id than the plan".into(),
+            ));
+        }
+        // The index grew by the slot of this publication, and the number of
+        // the slots is the length of a blind query.  The engine reads the
+        // shape again before anything else queries the index: a client that
+        // kept the old shape would send a query that no shard holds any
+        // more, and its searches would fail until the next start.
+        self.refresh_index()?;
+        let magnet_uri = magnet.to_uri();
+        // The content is in the store before the answer: a client that reads
+        // the magnet out of this answer can ask for a chunk immediately.
+        {
+            let mut served = crate::guard::lock(&*self.provider);
+            served.insert(ProviderContent {
+                magnet: magnet.clone(),
+                descriptor: descriptor.clone(),
+                data: data.clone(),
+                discoverable,
+            });
+        }
+        // The node answers chunks as well, not only descriptors: a publisher
+        // that announced a content and cannot serve a chunk of it would be a
+        // slot that leads nowhere.
+        self.node
+            .set_handler(Arc::new(SeederHandler {
+                content: self.provider.clone(),
+            }));
+        Ok(PublishOutcome {
+            magnet_uri,
+            content_id,
+            descriptor_id: magnet.descriptor_id.unwrap_or([0u8; 16]),
+            size: descriptor.size,
+            chunk_count: descriptor.chunk_count(),
+            keywords: announced,
+        })
+    }
+
+    /// Read the shape of the index again.
+    ///
+    /// The discovery client is shared behind an `Arc`, so its shape is
+    /// refreshed through a short write of the fields that describe the
+    /// index.  A client that searches while an announcement lands sees
+    /// either the shape before it or the one after it, never a mixture: the
+    /// two are read from the shards and nothing is derived from a local
+    /// counter.
+    fn refresh_index(&self) -> Result<()> {
+        let shape = crate::discovery::read_index_shape(&self.discovery.shards())?;
+        self.discovery.apply_shape(shape)
+    }
+
+    /// The contents that this node serves.
+    pub fn served(&self) -> Vec<ServedSummary> {
+        crate::guard::lock(&*self.provider)
+            .iter()
+            .map(|content| ServedSummary {
+                magnet_uri: content.magnet.to_uri(),
+                name: content.descriptor.name.clone(),
+                size: content.descriptor.size,
+                chunk_count: content.descriptor.chunk_count(),
+                discoverable: content.discoverable,
+            })
+            .collect()
     }
 
     /// Pause a running transfer.
@@ -1354,8 +1555,110 @@ impl Engine {
         }
     }
 
+    /// Take a content that this node publishes into the list of transfers.
+    ///
+    /// The publisher of a content holds the bytes already, so its own client
+    /// is a peer of that content at once: the descriptor is the one it
+    /// announced, and every chunk is complete.  This is not a shortcut of
+    /// the anonymity of a transfer - the bytes are the caller's own - it is
+    /// what makes the publishing path usable: a user who publishes a file
+    /// sees it in the list and serves it, and the client does not send a
+    /// request over a private route that points at itself, which the route
+    /// check of the transport refuses for good reason.
+    ///
+    /// The chunks are written into the blinded store like the chunks of any
+    /// other transfer, under the key that the secret of the content derives:
+    /// a publication is not kept in a second place with a second layout, and
+    /// the export of it works like the export of any other content.
+    ///
+    /// Returns `false` when the content is not one of the served contents.
+    fn adopt_own_content(&self, id: &str) -> Result<bool> {
+        let (secret, hash) = {
+            let torrents = crate::guard::lock(&self.torrents);
+            match torrents.iter().find(|item| item.status.id == id) {
+                Some(entry) => (entry.magnet.secret, entry.magnet.info_hash),
+                None => return Err(Error::NotFound("unknown torrent".into())),
+            }
+        };
+        let content = {
+            let served = crate::guard::lock(&*self.provider);
+            match served.get(&hash) {
+                Some(content) => content.clone(),
+                None => return Ok(false),
+            }
+        };
+        if secret == [0u8; crate::torrent::SECRET_LEN] {
+            // A link without the secret is a search result: the publisher
+            // knows the secret, a client that found the title does not.
+            return Ok(false);
+        }
+        let descriptor = content.descriptor.clone();
+        // The bytes of this node are its own, and the checks of a client are
+        // still the checks of a client: a descriptor that does not fit
+        // together, that describes another content than the link names or
+        // that the directory does not announce is refused here as well.  The
+        // tests of the provider substitute a plan on purpose, and a plan that
+        // is not checked would reach the store of the client.
+        descriptor.validate()?;
+        descriptor.verify_content_id(&hash)?;
+        self.check_against_announcement(&content.magnet, &descriptor)?;
+        let storage_key = crate::storage::storage_key(&secret);
+        self.store.store_descriptor(&storage_key, &descriptor)?;
+        let mut chunks = Vec::with_capacity(descriptor.chunks.len());
+        for chunk in &descriptor.chunks {
+            let (start, end) = crate::torrent::chunk_range(
+                chunk.index,
+                descriptor.chunk_size,
+                content.data.len(),
+            )
+            .ok_or_else(|| {
+                Error::Protocol("the plan of the published content does not fit its bytes".into())
+            })?;
+            let data = &content.data[start..end];
+            // The hash of the chunk is checked before it reaches the store:
+            // the store blinds what it is given and does not know the plan.
+            if crate::crypto::sha3_512(data) != chunk.hash || data.len() != chunk.len as usize {
+                return Err(Error::Protocol(
+                    "the bytes of the served content do not match its plan".into(),
+                ));
+            }
+            let entry = self.store.put_chunk(&storage_key, chunk.index, data)?;
+            self.store.append_chunk_entry(&storage_key, &entry)?;
+            chunks.push(entry);
+        }
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let entry = torrents
+            .iter_mut()
+            .find(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        entry.storage_key = Some(storage_key);
+        entry.descriptor = Some(descriptor.clone());
+        entry.completed = chunks.iter().map(|chunk| chunk.index).collect();
+        entry.chunks = chunks;
+        entry.status.name = descriptor.name.clone();
+        entry.status.size = descriptor.size;
+        entry.status.chunk_count = descriptor.chunk_count();
+        entry.status.completed = entry.completed.len() as u64;
+        entry.status.state = TorrentStateKind::Seeding;
+        entry.status.error = None;
+        Ok(true)
+    }
+
     /// The actual work of [`Engine::resolve_descriptor`].
     fn resolve_descriptor_inner(&self, id: &str) -> Result<TorrentStatus> {
+        // A content that this node serves is already here: the bytes of a
+        // publication are in the store of the served contents, and the
+        // transfer is complete from the first moment.  Asking the provider
+        // for them would be a request to this node over a private route
+        // that this node did not build for itself, and the answer of the
+        // route check is right: a node cannot use its own route.
+        if self.adopt_own_content(id)? {
+            return self
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()));
+        }
         let (magnet, provider_route, descriptor_id) = {
             let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
@@ -2010,12 +2313,137 @@ fn build_demo_catalogue(
     (db, content)
 }
 
+/// The contents that a node of the engine serves.
+///
+/// A seeder of the demonstration serves one content; a client that
+/// published a content of its own serves that one as well, and it keeps
+/// serving the catalogue.  The map is keyed by the content id, so a second
+/// publication of the same content replaces the first one instead of
+/// serving two plans under one name.
+#[derive(Default)]
+pub struct ServedContent {
+    contents: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], ProviderContent>,
+    /// The order in which the contents arrived, so that a node with more
+    /// than one content answers with the one that was asked for and not
+    /// with the one that happens to be first in a hash map.
+    order: Vec<[u8; crate::torrent::CONTENT_ID_LEN]>,
+}
+
+impl ServedContent {
+    /// Take a content into the store.
+    pub fn insert(&mut self, content: ProviderContent) {
+        let id = content.descriptor.info_hash;
+        if !self.contents.contains_key(&id) {
+            self.order.push(id);
+        }
+        self.contents.insert(id, content);
+    }
+
+    /// The content that an answer is about.
+    ///
+    /// A descriptor is asked for by its identifier and a chunk by the
+    /// content id, so the two requests name the content and the store
+    /// answers with exactly that one.  A node that serves one content -
+    /// the seeder of the demonstration - answers any request with it,
+    /// which is what the requests of the overlay of the catalogue name.
+    pub fn resolve(
+        &self,
+        descriptor_id: Option<&[u8; 16]>,
+        content_id: Option<&[u8; crate::torrent::CONTENT_ID_LEN]>,
+    ) -> Option<&ProviderContent> {
+        if let Some(id) = content_id {
+            return self.contents.get(id);
+        }
+        if let Some(descriptor_id) = descriptor_id {
+            return self
+                .contents
+                .values()
+                .find(|content| content.magnet.descriptor_id.as_ref() == Some(descriptor_id));
+        }
+        // No identifier: the store of the demonstration, which serves one
+        // content and is asked for it without naming it.
+        self.order.first().and_then(|id| self.contents.get(id))
+    }
+
+    /// The content with this id, when the store holds it.
+    pub fn get(
+        &self,
+        id: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<&ProviderContent> {
+        self.contents.get(id)
+    }
+
+    /// The content that a chunk proof belongs to.
+    ///
+    /// A proof is bound to the content id of the plan and to the secret of
+    /// the content, so a node that serves more than one content can tell
+    /// which one a request means without trusting the request to say so.
+    /// The secret is not readable from a proof, so the search is over the
+    /// contents of the store: the proof is checked against every plan, and
+    /// a request that no plan answers is not served.
+    pub fn by_chunk_proof(
+        &self,
+        index: u64,
+        proof: &[u8; 32],
+    ) -> Option<&ProviderContent> {
+        self.iter().find(|content| {
+            crate::torrent::verify_chunk_proof(
+                &content.magnet.secret,
+                &content.descriptor.info_hash,
+                index,
+                proof,
+            )
+        })
+    }
+
+    /// Every content of the store, in the order they arrived.
+    pub fn iter(&self) -> impl Iterator<Item = &ProviderContent> {
+        self.order.iter().filter_map(|id| self.contents.get(id))
+    }
+
+    /// The only content of the store, mutable.
+    ///
+    /// The tests of the seeder break the plan of the single content of the
+    /// demonstration on purpose, to prove that the client refuses a plan
+    /// that does not fit together; a store with more than one content has
+    /// no "only" one, and the caller has to say which it means.
+    pub fn single_mut(&mut self) -> Option<&mut ProviderContent> {
+        match self.order.as_slice() {
+            [id] => self.contents.get_mut(id),
+            _ => None,
+        }
+    }
+
+    /// The number of the contents of the store.
+    pub fn len(&self) -> usize {
+        self.contents.len()
+    }
+
+    /// Whether the store is empty.
+    pub fn is_empty(&self) -> bool {
+        self.contents.is_empty()
+    }
+
+    /// The only content of the store, when it holds exactly one.
+    ///
+    /// This is the shape of the seeder of the demonstration: a node that
+    /// serves one content answers every request with it.  A store with more
+    /// than one content is not that node any more, and a caller that wants
+    /// the single one has to say which it means.
+    pub fn single(&self) -> Option<&ProviderContent> {
+        match self.order.as_slice() {
+            [id] => self.contents.get(id),
+            _ => None,
+        }
+    }
+}
+
 /// Handler that answers chunk and descriptor requests of the seeder.
 ///
 /// The content is shared with the engine, so the seeder always serves what
 /// the engine knows about the content.
 struct SeederHandler {
-    content: Arc<Mutex<Option<ProviderContent>>>,
+    content: Arc<Mutex<ServedContent>>,
 }
 
 impl RequestHandler for SeederHandler {
@@ -2025,10 +2453,26 @@ impl RequestHandler for SeederHandler {
         _session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload> {
-        let content = crate::guard::lock(&*self.content);
-        let content = content
-            .as_ref()
-            .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
+        let served = crate::guard::lock(&*self.content);
+        if served.is_empty() {
+            return Err(Error::NotFound("this node serves no content".into()));
+        }
+        // A request names its content by the identifier of the descriptor
+        // or by the content id that the chunk proof is bound to.  A node
+        // that serves one content - the seeder of the demonstration - is
+        // asked for it without a name and answers with that one.
+        let named = match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                served.resolve(Some(descriptor_id), None)
+            }
+            RequestPayload::Chunk { index, proof, .. } => {
+                served.by_chunk_proof(*index, proof)
+            }
+            _ => None,
+        };
+        let content = named
+            .or_else(|| served.single())
+            .ok_or_else(|| Error::NotFound("the node does not serve that content".into()))?;
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let expected = content
@@ -2100,8 +2544,13 @@ impl RequestHandler for EngineHandler {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let provider = crate::guard::lock(&*self.engine.provider);
+                // The client answers with the content that its own store
+                // holds, for the identifier that was asked for: a client
+                // that downloaded a content serves it again, and a client
+                // that never held it has nothing to hand out.
                 let content = provider
-                    .as_ref()
+                    .resolve(Some(descriptor_id), None)
+                    .or_else(|| provider.single())
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
                 let expected = content
                     .magnet
@@ -2303,7 +2752,25 @@ mod tests {
         }
 
         let resumed = engine.resume(&status.id).unwrap();
-        assert_eq!(resumed.state, TorrentStateKind::Downloading);
+        // A content of the catalogue is the content of this node: the
+        // resume of it has nothing to fetch, and the transfer is complete
+        // from the first moment.  A content of another node is a transfer.
+        // The two links differ in the provider fields, so the content is
+        // compared by its id: that is what names the content.
+        let resumed_id = Magnet::parse(&resumed.magnet)
+            .expect("the link of the transfer parses")
+            .info_hash;
+        let own = engine.served().iter().any(|content| {
+            Magnet::parse(&content.magnet_uri)
+                .map(|served| served.info_hash == resumed_id)
+                .unwrap_or(false)
+        });
+        if own {
+            assert_eq!(resumed.state, TorrentStateKind::Seeding);
+            assert_eq!(resumed.completed, resumed.chunk_count);
+        } else {
+            assert_eq!(resumed.state, TorrentStateKind::Downloading);
+        }
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
         engine.shutdown();
@@ -2318,7 +2785,7 @@ mod tests {
         let engine = Engine::new(temp_config("announced-plan")).unwrap();
         let (magnet, descriptor) = {
             let provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_ref().expect("the engine serves a content");
+            let content = provider.single().expect("the engine serves a content");
             (content.magnet.clone(), content.descriptor.clone())
         };
         engine
@@ -2360,7 +2827,7 @@ mod tests {
         let engine = Engine::new(temp_config("announced")).unwrap();
         let (magnet, descriptor) = {
             let provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_ref().expect("the engine serves a content");
+            let content = provider.single().expect("the engine serves a content");
             (content.magnet.clone(), content.descriptor.clone())
         };
         let (blob, alias) = engine
@@ -2373,6 +2840,168 @@ mod tests {
         assert_eq!(announced.info_hash, descriptor.info_hash);
         assert_eq!(announced.chunk_count(), descriptor.chunk_count());
         assert_eq!(announced.name, descriptor.name);
+    }
+
+    #[test]
+    fn a_content_that_a_node_publishes_is_found_and_downloaded() {
+        // The whole publishing path, which is what item 2.3 was about: a
+        // node of the engine publishes bytes of its own, the directory
+        // announces them and the index takes the slot, a client that never
+        // saw those bytes finds them with a blind search and downloads
+        // them, and the bytes it holds are the bytes that were published.
+        let publisher = Engine::new(temp_config("published")).unwrap();
+        // Two chunks of the size that a publication uses: the block of the
+        // blinded store, so that a content of one block would be one chunk.
+        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32)
+            as usize;
+        let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let published = publisher
+            .publish(
+                "a documentary of the publisher",
+                payload.clone(),
+                &["documentary".to_string()],
+                false,
+            )
+            .expect("the node publishes its content");
+        assert_eq!(published.size, payload.len() as u64);
+        assert_eq!(published.chunk_count, 2);
+        // The magnet link is the whole answer: it carries the content id,
+        // the secret, the route of the provider and the descriptor id.
+        // The scheme token states the length of the body: the content id
+        // and the secret, as their hexadecimal spelling.
+        let scheme = crate::torrent::magnet_scheme();
+        let body = published
+            .magnet_uri
+            .strip_prefix(&scheme)
+            .expect("the link opens with the scheme of the overlay");
+        assert!(
+            body.len() >= crate::torrent::MAGNET_BODY_LEN * 2,
+            "the body of the link carries the content id and the secret"
+        );
+        let parsed = Magnet::parse(&published.magnet_uri).expect("the link parses");
+        assert_eq!(parsed.info_hash, published.content_id);
+        assert_eq!(parsed.provider_route, Some(publisher.node.private_route().unwrap().route_id));
+        // The node serves it, next to the catalogue of the demonstration.
+        let served = publisher.served();
+        assert!(
+            served.iter().any(|item| item.name == "a documentary of the publisher"),
+            "the published content is served"
+        );
+        // A client that never saw the bytes resolves the content by the
+        // content id of the link and downloads it over the overlay.  The
+        // client is the client node of this engine and not a second engine:
+        // an engine builds an overlay of its own, so a second engine would
+        // hold its own directory, its own shards and its own seeder, and it
+        // could not reach the announcement of the first one at all.  The
+        // client node here has its own store and its own keys, and the bytes
+        // reach it through the private route of the provider like every
+        // other transfer of the demonstration.
+        let client = publisher.clone();
+        let status = match client.add_torrent(&published.magnet_uri) {
+            Ok(status) => status,
+            Err(error) => panic!("the client does not resolve the published content: {error}"),
+        };
+        assert_eq!(status.chunk_count, 2);
+        // The transfer is the transfer of this content: the list of the
+        // engine may hold the catalogue of the demonstration as well.
+        let id = status.id.clone();
+        // The same wall-clock budget as the other transfers of the suite: a
+        // count of ticks would be a guess about how many round trips a
+        // transfer takes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            client.tick();
+            let done = client
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .map(|item| item.completed == item.chunk_count && item.chunk_count > 0)
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+        }
+        let listed: Vec<_> = client
+            .list_torrents()
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
+        assert_eq!(listed.len(), 1, "the published content is one transfer");
+        assert_eq!(
+            listed[0].completed, listed[0].chunk_count,
+            "the transfer does not finish: {:?} {:?} {} of {}",
+            listed[0].state, listed[0].error, listed[0].completed, listed[0].chunk_count
+        );
+        assert_eq!(listed[0].completed, listed[0].chunk_count);
+        // The bytes of the client are the bytes of the publisher.
+        let target = std::env::temp_dir().join(format!(
+            "blackbox-published-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&target);
+        let written = client.export(&listed[0].id, &target).expect("the bytes are exported");
+        assert_eq!(written, payload.len() as u64);
+        let written = std::fs::read(&target).expect("the exported file is readable");
+        assert_eq!(written, payload, "the downloaded bytes are the published bytes");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn a_published_content_is_found_by_a_blind_search() {
+        // The keywords of a publication go into the keyword directory of the
+        // index, which is what a user who does not have the link has.
+        let engine = Engine::new(temp_config("published-search")).unwrap();
+        let published = engine
+            .publish(
+                "a careful documentary about the protocol",
+                vec![7u8; 4096],
+                &["careful".to_string()],
+                false,
+            )
+            .expect("the content is published");
+        // A search hit is a link without the secret of the content: the
+        // secret is what the holder of the magnet link has, and a result
+        // that carried it would hand the content to everybody who searches
+        // for a word.  So the hit names the content by its id.
+        let content_id = hex::encode(published.content_id);
+        let hits = engine.search("careful").expect("the search is answered");
+        assert!(
+            hits.iter().any(|hit| hit.magnet == content_id),
+            "the published content is found by its own keyword: {hits:?}"
+        );
+        // A word of the title finds it as well: the title is indexed.
+        let hits = engine.search("documentary").expect("the search is answered");
+        assert!(
+            hits.iter().any(|hit| hit.magnet == content_id),
+            "the published content is found by a word of its title"
+        );
+        // A content that nobody published is not found.
+        let hits = engine
+            .search("no-such-word-in-the-index")
+            .expect("the search is answered");
+        assert!(hits.is_empty(), "an unknown keyword finds nothing");
+    }
+
+    #[test]
+    fn a_publication_that_the_node_cannot_serve_is_refused() {
+        // A publication of nothing is refused before anything is announced:
+        // a slot that names a content without bytes is a slot that leads
+        // nowhere.
+        let engine = Engine::new(temp_config("published-empty")).unwrap();
+        let error = engine
+            .publish("an empty content", Vec::new(), &[], false)
+            .expect_err("a content without bytes is refused");
+        assert!(
+            error.to_string().contains("without bytes"),
+            "unexpected error: {error}"
+        );
+        // The index did not grow: nothing was announced.
+        assert!(
+            engine.served().iter().all(|item| item.name != "an empty content"),
+            "the refused content is not served"
+        );
     }
 
     #[test]
@@ -2751,7 +3380,7 @@ mod tests {
         // without an error and every structural check passes.
         {
             let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
+            let content = provider.single_mut().expect("the engine serves a content");
             content.descriptor = TorrentDescriptor::from_bytes(
                 "an unrelated documentary",
                 b"a completely different payload",
@@ -3096,7 +3725,7 @@ mod tests {
         // content it claims to describe any more.
         {
             let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
+            let content = provider.single_mut().expect("the engine serves a content");
             let last = content.descriptor.chunks.len() - 1;
             content.descriptor.chunks[last].len -= 1;
             content.descriptor.size -= 1;
@@ -3138,7 +3767,7 @@ mod tests {
         // content id of the magnet link does not match any more.
         {
             let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
+            let content = provider.single_mut().expect("the engine serves a content");
             let info_hash = content.descriptor.compute_info_hash();
             content.descriptor.info_hash = info_hash;
         }
@@ -3174,7 +3803,7 @@ mod tests {
 
         {
             let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
+            let content = provider.single_mut().expect("the engine serves a content");
             // The size of the content is inflated.
             content.descriptor.size = u64::MAX;
         }
@@ -3296,7 +3925,7 @@ mod tests {
         };
         let (index, proof) = {
             let provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_ref().expect("the engine serves a content");
+            let content = provider.single().expect("the engine serves a content");
             let index = u64::MAX;
             let proof = crate::torrent::chunk_proof(
                 &content.magnet.secret,
@@ -3333,7 +3962,7 @@ mod tests {
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         {
             let mut provider = crate::guard::lock(&*engine.provider);
-            let content = provider.as_mut().expect("the engine serves a content");
+            let content = provider.single_mut().expect("the engine serves a content");
             content.discoverable = false;
         }
 

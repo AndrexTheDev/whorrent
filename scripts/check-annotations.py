@@ -38,6 +38,22 @@ error[E0308]: mismatched types
 help: remove the unnecessary `unsafe` block
 """
 
+# A failing test of the core.  The place of the panic says where it
+# happened and nothing about why, and the sentence under it is the
+# message that the test wrote.  A reader that kept the place and dropped
+# the message left a red run whose reason could not be read at all - the
+# log of a job cannot be downloaded from the sandbox, so the annotation
+# is the only account of a failure that a reader has.
+PANIC_LOG = """\
+running 2 tests
+test engine::tests::a_published_content_is_found ... FAILED
+thread 'engine::tests::a_published_content_is_found' (2680) panicked at core/crates/blackbox-core/src/engine.rs:2779:27:
+the client does not resolve the published content: the content is not announced to the directory
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    engine::tests::a_published_content_is_found
+"""
+
 # The parts of the log that the reader has to name.  Every one of them
 # says something that a reader of the annotations needs.
 EXPECTED = (
@@ -45,6 +61,7 @@ EXPECTED = (
     "Compilation error. See log for more details",
     "error[E0308]: mismatched types",
     "remove the unnecessary `unsafe` block",
+    "the client does not resolve the published content",
 )
 
 
@@ -82,7 +99,11 @@ def read_all(log_text, title, parts):
 
 def main():
     failures = []
-    annotations = read(KOTLIN_LOG, "gradle") + read(CARGO_LOG, "compiler")
+    annotations = (
+        read(KOTLIN_LOG, "gradle")
+        + read(CARGO_LOG, "compiler")
+        + read(PANIC_LOG, "test")
+    )
     for expected in EXPECTED:
         if expected not in annotations:
             failures.append(expected)

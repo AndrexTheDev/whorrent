@@ -1937,26 +1937,177 @@ impl DiscoveryMode {
 pub struct DiscoveryClient {
     mode: DiscoveryMode,
     shards: Vec<Arc<dyn PirBackend>>,
-    /// The number of buckets of the keyword directory.
+    /// The shape of the index: the number of buckets, the capacity of a
+    /// bucket, the number of slots and the number of keywords.
     ///
-    /// The number is read once, when the client is built: the blind
-    /// keyword query carries one scalar per bucket, and the client sends
-    /// the same query to the two shards it picked.
-    bucket_count: usize,
-    /// The number of keywords that fit into one bucket.
-    ///
-    /// The number is read once, when the client is built: it is the size
-    /// of the block that the blind keyword query answers with.
-    bucket_capacity: usize,
-    /// The number of slots that every shard of the index holds.
-    ///
-    /// The number is read once, when the client is built: the blind
-    /// query carries one scalar per slot, and the client sends the same
-    /// query to the two shards it picked.
-    slot_count: usize,
-    /// The number of keywords of the index.
-    keyword_count: usize,
+    /// The numbers are read when the client is built, and again whenever
+    /// the index moves - a publication appends a slot to every shard.  They
+    /// are atomic and not plain fields because the client is shared: a
+    /// search reads the shape while an announcement may rewrite it, and a
+    /// query that read half of one shape and half of another would carry the
+    /// wrong number of scalars.
+    shape: IndexShapeAtomics,
     rng: std::sync::Mutex<SeededRng>,
+}
+
+/// The shape of the index, held as the atomics that a shared client reads.
+///
+/// The four numbers are the numbers that a query is built from.  They are
+/// written together from one reading of the shards, and each one is read on
+/// its own by the query that uses it, which is enough: the numbers only
+/// change when a slot is appended, and a query carries the length that it
+/// read.
+#[derive(Debug)]
+struct IndexShapeAtomics {
+    bucket_count: std::sync::atomic::AtomicUsize,
+    bucket_capacity: std::sync::atomic::AtomicUsize,
+    slot_count: std::sync::atomic::AtomicUsize,
+    keyword_count: std::sync::atomic::AtomicUsize,
+}
+
+impl IndexShapeAtomics {
+    fn new(shape: IndexShape) -> Self {
+        use std::sync::atomic::AtomicUsize;
+        IndexShapeAtomics {
+            bucket_count: AtomicUsize::new(shape.bucket_count),
+            bucket_capacity: AtomicUsize::new(shape.bucket_capacity),
+            slot_count: AtomicUsize::new(shape.slot_count),
+            keyword_count: AtomicUsize::new(shape.keyword_count),
+        }
+    }
+
+    fn apply(&self, shape: IndexShape) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bucket_count.store(shape.bucket_count, Relaxed);
+        self.bucket_capacity.store(shape.bucket_capacity, Relaxed);
+        self.slot_count.store(shape.slot_count, Relaxed);
+        self.keyword_count.store(shape.keyword_count, Relaxed);
+    }
+
+    fn read(&self) -> IndexShape {
+        use std::sync::atomic::Ordering::Relaxed;
+        IndexShape {
+            bucket_count: self.bucket_count.load(Relaxed),
+            bucket_capacity: self.bucket_capacity.load(Relaxed),
+            slot_count: self.slot_count.load(Relaxed),
+            keyword_count: self.keyword_count.load(Relaxed),
+        }
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.bucket_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn bucket_capacity(&self) -> usize {
+        self.bucket_capacity
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn slot_count(&self) -> usize {
+        self.slot_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Read the shape of a replicated index and check that every shard holds it.
+///
+/// The shards of an index are the same index: the two halves of a blind
+/// query have to describe the same bucket and the same slot vector, and a
+/// shard that drifted would answer for another keyword or another content.
+/// The check compares the public parameters and the commitments, never the
+/// index itself.
+///
+/// It is a function and not a part of the constructor because the index
+/// grows: a directory that takes an announcement appends a slot to every
+/// shard, and a client that read the shape once at its start would query an
+/// index that no shard holds any more.  The engine calls it again after a
+/// publication.
+pub fn read_index_shape(shards: &[Arc<dyn PirBackend>]) -> Result<IndexShape> {
+    if shards.is_empty() {
+        return Err(Error::InvalidArgument("no index shard configured".into()));
+    }
+    let parameters = shards[0].index_parameters()?;
+    if parameters.bucket_count == 0 || parameters.bucket_count > MAX_BUCKETS {
+        return Err(Error::Protocol(format!(
+            "the index announces {} buckets, at most {MAX_BUCKETS} are allowed",
+            parameters.bucket_count
+        )));
+    }
+    if parameters.keyword_count > MAX_KEYWORDS {
+        return Err(Error::Protocol(format!(
+            "the index announces {} keywords, at most {MAX_KEYWORDS} are allowed",
+            parameters.keyword_count
+        )));
+    }
+    if parameters.bucket_capacity == 0 || parameters.bucket_capacity > MAX_BUCKET_CAPACITY {
+        return Err(Error::Protocol(format!(
+            "the index announces a capacity of {} keywords per bucket, at most \
+             {MAX_BUCKET_CAPACITY} are allowed",
+            parameters.bucket_capacity
+        )));
+    }
+    for (number, shard) in shards.iter().enumerate().skip(1) {
+        let other = shard.index_parameters()?;
+        if other != parameters {
+            return Err(Error::Protocol(format!(
+                "the index shard {number} announces another layout of the keyword \
+                 directory than the first one: the shards have to hold the same index"
+            )));
+        }
+    }
+    let slot_count = shards[0].slot_count()?;
+    if slot_count > MAX_INDEX_SLOTS {
+        return Err(Error::Protocol(format!(
+            "the index announces {slot_count} slots, at most {MAX_INDEX_SLOTS} are allowed"
+        )));
+    }
+    for (number, shard) in shards.iter().enumerate().skip(1) {
+        let count = shard.slot_count()?;
+        if count != slot_count {
+            return Err(Error::Protocol(format!(
+                "the index shard {number} holds {count} slots and the first one holds \
+                 {slot_count}: the shards have to hold the same index"
+            )));
+        }
+    }
+    let commitment = shards[0].slot_digest()?;
+    for (number, shard) in shards.iter().enumerate().skip(1) {
+        let other = shard.slot_digest()?;
+        if other != commitment {
+            return Err(Error::Protocol(format!(
+                "the index shard {number} holds another copy of the slots than the first \
+                 one: the shards have to hold the same index"
+            )));
+        }
+    }
+    let directory = shards[0].directory_digest()?;
+    for (number, shard) in shards.iter().enumerate().skip(1) {
+        let other = shard.directory_digest()?;
+        if other != directory {
+            return Err(Error::Protocol(format!(
+                "the index shard {number} holds another copy of the keyword directory \
+                 than the first one: the shards have to hold the same index"
+            )));
+        }
+    }
+    Ok(IndexShape {
+        bucket_count: parameters.bucket_count,
+        bucket_capacity: parameters.bucket_capacity,
+        keyword_count: parameters.keyword_count,
+        slot_count,
+    })
+}
+
+/// The shape of the index that a client queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexShape {
+    /// The number of buckets of the keyword directory.
+    pub bucket_count: usize,
+    /// The number of keywords that fit into one bucket.
+    pub bucket_capacity: usize,
+    /// The number of keywords of the directory.
+    pub keyword_count: usize,
+    /// The number of slots of the slot vector.
+    pub slot_count: usize,
 }
 
 impl DiscoveryClient {
@@ -2032,85 +2183,39 @@ impl DiscoveryClient {
                 parameters.bucket_capacity
             )));
         }
-        // The shards have to cut the directory in the same way.  The
-        // client combines the answers of two of them, and the combination
-        // only describes the bucket that was asked for if both of them
-        // place the keywords at the same places.  A shard that is behind
-        // would answer for another keyword, and the client would not see
-        // it at the moment of the query.
-        for (number, shard) in shards.iter().enumerate().skip(1) {
-            let other = shard.index_parameters()?;
-            if other != parameters {
-                return Err(Error::Protocol(format!(
-                    "the index shard {number} announces another layout of the keyword \
-                     directory than the first one: the shards have to hold the same index"
-                )));
-            }
-        }
-        // The shards have to hold the same number of slots as well.  The
-        // blind query carries one scalar per slot, and the client sends
-        // the same query to the two shards it picked: a shard that holds
-        // a different number of slots would answer with a vector of a
-        // different length, which the client would read as a broken
-        // answer instead of as a shard that holds another index.
-        let slot_count = shards[0].slot_count()?;
-        if slot_count > MAX_INDEX_SLOTS {
-            return Err(Error::Protocol(format!(
-                "the index announces {slot_count} slots, at most {MAX_INDEX_SLOTS} are allowed"
-            )));
-        }
-        for (number, shard) in shards.iter().enumerate().skip(1) {
-            let count = shard.slot_count()?;
-            if count != slot_count {
-                return Err(Error::Protocol(format!(
-                    "the index shard {number} holds {count} slots and the first one holds \
-                     {slot_count}: the shards have to hold the same index"
-                )));
-            }
-        }
-        // The shards have to hold the same slots as well, and not only the
-        // same number of them.  The commitment of the slot vector is a
-        // digest of the slots: it reveals nothing about them, and it lets
-        // the client see that a shard drifted before it asks for
-        // anything.  Without this check a shard that holds another copy of
-        // the slots answers for another content, and the client finds out
-        // only when the descriptor of the provider does not match the
-        // content id.
-        let commitment = shards[0].slot_digest()?;
-        for (number, shard) in shards.iter().enumerate().skip(1) {
-            let other = shard.slot_digest()?;
-            if other != commitment {
-                return Err(Error::Protocol(format!(
-                    "the index shard {number} holds another copy of the slots than the first \
-                     one: the shards have to hold the same index"
-                )));
-            }
-        }
-        // The shards have to hold the same keyword directory as well.  The
-        // commitment of the directory is a digest of it: it reveals
-        // nothing about the keywords, and it replaces the comparison of
-        // the directories themselves.  The directory of a private overlay
-        // is never handed out, and a client that does not have it cannot
-        // be found out by an operator.
-        let directory = shards[0].directory_digest()?;
-        for (number, shard) in shards.iter().enumerate().skip(1) {
-            let other = shard.directory_digest()?;
-            if other != directory {
-                return Err(Error::Protocol(format!(
-                    "the index shard {number} holds another copy of the keyword directory \
-                     than the first one: the shards have to hold the same index"
-                )));
-            }
-        }
+        let shape = read_index_shape(&shards)?;
         Ok(DiscoveryClient {
             mode,
             shards,
-            bucket_count: parameters.bucket_count,
-            bucket_capacity: parameters.bucket_capacity,
-            slot_count,
-            keyword_count: parameters.keyword_count,
+            shape: IndexShapeAtomics::new(shape),
             rng: std::sync::Mutex::new(SeededRng::from_seed(seed)),
         })
+    }
+
+    /// The shards that this client queries.
+    pub fn shards(&self) -> &[Arc<dyn PirBackend>] {
+        &self.shards
+    }
+
+    /// The shape of the index that this client queries.
+    pub fn shape(&self) -> IndexShape {
+        self.shape.read()
+    }
+
+    /// Take a shape that was read from the shards.
+    ///
+    /// The fields that describe the index are the numbers that the queries
+    /// of this client are built with: the number of buckets is the length
+    /// of a blind keyword query, the number of slots the length of a blind
+    /// slot query.  The shape comes from the shards and never from a local
+    /// counter, so a shape that is read while an announcement lands is
+    /// either the one before it or the one after it.
+    pub fn apply_shape(&self, shape: IndexShape) -> Result<()> {
+        // The write happens lock-free and atomic: a query may read the
+        // shape while an announcement rewrites it, and each of the four
+        // numbers is read on its own by the query that uses it.
+        self.shape.apply(shape);
+        Ok(())
     }
 
     /// The configured mode.
@@ -2125,7 +2230,7 @@ impl DiscoveryClient {
 
     /// Number of indexed keywords.
     pub fn keyword_count(&self) -> usize {
-        self.keyword_count
+        self.shape.read().keyword_count
     }
 
     /// Resolve a keyword into an index slot without revealing the keyword.
@@ -2136,10 +2241,34 @@ impl DiscoveryClient {
     /// keyword or which slot was wanted.
     pub fn resolve_keyword(&self, keyword: &str) -> Result<IndexSlot> {
         let hash = keyword_hash(keyword);
-        let slot_index = self.resolve_keyword_slot(&hash)?.ok_or_else(|| {
-            Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
-        })?;
+        let slot_index = self
+            .resolve_keyword_slots(&hash)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
+            })?;
         self.resolve_slot(slot_index)
+    }
+
+    /// Resolve every content that a keyword names.
+    ///
+    /// A word of a title names the contents that carry it: "documentary" is
+    /// the word of every documentary of the index.  The blinding is the one
+    /// of [`DiscoveryClient::resolve_keyword`] - one bucket is asked for and
+    /// the answers of two operators are combined - and the slots of the
+    /// answer are resolved one by one.  A content is returned once, so two
+    /// words of one title cannot make a hit appear twice.
+    pub fn resolve_keyword_all(&self, keyword: &str) -> Result<Vec<IndexSlot>> {
+        let hash = keyword_hash(keyword);
+        let mut slots: Vec<IndexSlot> = Vec::new();
+        for position in self.resolve_keyword_slots(&hash)? {
+            let slot = self.resolve_slot(position)?;
+            if !slots.iter().any(|held| held.magnet == slot.magnet) {
+                slots.push(slot);
+            }
+        }
+        Ok(slots)
     }
 
     /// Find the position of a keyword in the index, without revealing it.
@@ -2148,9 +2277,9 @@ impl DiscoveryClient {
     /// client knows which bucket to ask for without knowing the
     /// directory.  The blind query over the buckets returns the block of
     /// that bucket, and the block holds the position of the keyword.
-    fn resolve_keyword_slot(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Option<u32>> {
-        let bucket = bucket_of(hash, self.bucket_count);
-        let count = self.bucket_count;
+    fn resolve_keyword_slots(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u32>> {
+        let bucket = bucket_of(hash, self.shape.bucket_count());
+        let count = self.shape.bucket_count();
         // Pick two distinct shards at random for every query so that the
         // operator cannot correlate queries by shard selection.
         //
@@ -2194,7 +2323,7 @@ impl DiscoveryClient {
         scalars_a: &[u8],
         scalars_b: &[u8],
         hash: &[u8; KEYWORD_HASH_LEN],
-    ) -> Result<Option<u32>> {
+    ) -> Result<Vec<u32>> {
         let mut answer_a = self.shards[first].blind_keyword_query(scalars_a)?;
         let mut answer_b = match self.shards[second].blind_keyword_query(scalars_b) {
             Ok(answer) => answer,
@@ -2203,7 +2332,7 @@ impl DiscoveryClient {
                 return Err(error);
             }
         };
-        let expected = self.bucket_capacity * KEYWORD_ENTRY_LEN;
+        let expected = self.shape.bucket_capacity() * KEYWORD_ENTRY_LEN;
         if answer_a.len() != expected || answer_b.len() != expected {
             wipe_pir_buffer(&mut answer_a);
             wipe_pir_buffer(&mut answer_b);
@@ -2215,8 +2344,14 @@ impl DiscoveryClient {
         }
         wipe_pir_buffer(&mut answer_a);
         wipe_pir_buffer(&mut answer_b);
-        let mut found = None;
-        for entry in 0..self.bucket_capacity {
+        // Every entry of the block whose hash is the one that was asked
+        // for.  A word names more than one content - "documentary" is the
+        // word of two of them - and a search that answered with the first
+        // one would hide the rest of the index behind it.  The entries of a
+        // bucket are in the order of the directory, so the answers come in a
+        // stable order as well.
+        let mut found = Vec::new();
+        for entry in 0..self.shape.bucket_capacity() {
             let start = entry * KEYWORD_ENTRY_LEN;
             let mut candidate = [0u8; KEYWORD_HASH_LEN];
             candidate.copy_from_slice(&block[start..start + KEYWORD_HASH_LEN]);
@@ -2224,13 +2359,15 @@ impl DiscoveryClient {
                 continue;
             }
             let position = start + KEYWORD_HASH_LEN;
-            found = Some(u32::from_le_bytes([
+            let slot = u32::from_le_bytes([
                 block[position],
                 block[position + 1],
                 block[position + 2],
                 block[position + 3],
-            ]));
-            break;
+            ]);
+            if !found.contains(&slot) {
+                found.push(slot);
+            }
         }
         wipe_pir_buffer(&mut block);
         Ok(found)
@@ -2311,7 +2448,7 @@ impl DiscoveryClient {
         for (number, shard) in self.shards.iter().enumerate() {
             let raw = shard.announce_slot(&body)?;
             if let Some(position) = raw {
-                let expected = self.slot_count as u32;
+                let expected = self.shape.slot_count() as u32;
                 if position != expected {
                     return Err(Error::Protocol(format!(
                         "the index shard {number} put the announcement at {position} and the \
@@ -2376,7 +2513,7 @@ impl DiscoveryClient {
         // The number of slots was read and checked when the client was
         // built: every shard of the index holds the same number of slots
         // and the number is within the bound.
-        let count = self.slot_count;
+        let count = self.shape.slot_count();
         if slot_index as usize >= count {
             return Err(Error::NotFound("slot index out of range".into()));
         }
@@ -2543,11 +2680,20 @@ mod tests {
             [9u8; 32],
         )
         .unwrap();
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("file3")).unwrap(), Some(3));
+        assert_eq!(
+            client.resolve_keyword_slots(&keyword_hash("file3")).unwrap(),
+            vec![3]
+        );
         // The keyword is normalised before it is hashed.
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("FILE3")).unwrap(), Some(3));
+        assert_eq!(
+            client.resolve_keyword_slots(&keyword_hash("FILE3")).unwrap(),
+            vec![3]
+        );
         // A keyword that is not in the index is not found.
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("unknown")).unwrap(), None);
+        assert!(client
+            .resolve_keyword_slots(&keyword_hash("unknown"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2711,7 +2857,7 @@ mod tests {
         let slot = client.resolve_keyword("file7").expect("the keyword resolves");
         assert_eq!(slot.magnet, [7u8; crate::torrent::CONTENT_ID_LEN]);
         let wiped = WIPED_PIR.with(|watch| watch.borrow_mut().take().unwrap());
-        let block_len = client.bucket_capacity * KEYWORD_ENTRY_LEN;
+        let block_len = client.shape().bucket_capacity * KEYWORD_ENTRY_LEN;
         let lengths: Vec<usize> = wiped.iter().map(Vec::len).collect();
         // Keyword query: the two answers and the block, then the two
         // scalar vectors.  Slot query: the two answers and the raw slot,
@@ -2720,9 +2866,9 @@ mod tests {
             lengths,
             vec![
                 block_len, block_len, block_len,
-                client.bucket_count, client.bucket_count,
+                client.shape().bucket_count, client.shape().bucket_count,
                 SLOT_LEN, SLOT_LEN, SLOT_LEN,
-                client.slot_count, client.slot_count,
+                client.shape().slot_count, client.shape().slot_count,
             ],
             "every buffer of both queries is wiped exactly once"
         );

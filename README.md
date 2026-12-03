@@ -40,6 +40,12 @@ before you rely on any of it.
 * A **Rust core** that implements the whole protocol.  The Android application
   only renders state; every cryptographic and network decision is taken in
   Rust and reached through a small JNI bridge.
+* A **publisher** in the core.  `Engine::publish` takes the bytes of a file,
+  cuts them in the blocks of the blinded store, announces the plan to the
+  directory — which hands the slot and the keywords to the shards of the
+  index — and serves the content from that moment on; the returned magnet
+  link is the whole answer.  The path is driven by the tests and **not yet
+  reachable from the user interface**; see limitation 23.
 * A **browser QA console** that runs the very same core through a WebAssembly
   binding, so the behaviour can be validated with Chromium.
 * A **landing site** that carries the mark of the project and plays the same
@@ -1317,6 +1323,31 @@ These are not footnotes, they are the most important part of this document.
     independently reviewed. Changing it in place would break existing
     protocol keys and stored data; a versioned replacement and migration
     are needed (roadmap §1.11).
+23. **Publishing exists in the core and not in the app.**  `Engine::publish`
+    announces a content, indexes it and serves it, and the tests drive the
+    whole path from a link to an exported file.  The Android application has
+    no screen, no FFI function and no JNI export for it, so a user of the app
+    cannot publish yet.  A publication also cannot be withdrawn: an
+    announcement stays in the directory and its slot stays in the index until
+    the directory is rebuilt.  A search hit does not download a content that
+    was published without `discoverable`: the hit carries no magnet secret,
+    and the secret is what the holder of a link has.
+24. **Publishing requires this node to be the seeder.**  A published content
+    is served by the node that published it, out of the memory of that node,
+    over its private route.  There is no swarm: if the publisher goes offline
+    the content is not reachable, and the chunks are handed out by one
+    machine.  The swarm of the overlay is roadmap item 3.1, and a swarm of
+    the public network is not what it would be: the address of every peer of
+    that swarm would be visible to the others.
+25. **The publisher is a peer of its own content immediately.**  The client
+    of the publisher takes the served content into its list of transfers
+    without a request, because it holds the bytes and because a node cannot
+    use its own private route.  Every check of a client still runs on the
+    plan — it has to fit together, it has to be the content that the link
+    names and it has to be the announced plan — but the transfer of those
+    bytes did not happen, and a publisher that expects to see the anonymity
+    property of a *download* on its own publication is looking at the wrong
+    direction of the path.
 
 ---
 

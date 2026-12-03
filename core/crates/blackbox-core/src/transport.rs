@@ -140,6 +140,9 @@ pub struct NodeId(pub [u8; NODE_ID_LEN]);
 impl NodeId {
     /// Derive the node id from an X25519 public key.
     pub fn from_public_key(public_key: &[u8; 32]) -> Self {
+        // The digest of the key is 64 bytes and the identifier keeps the
+        // first [`NODE_ID_LEN`] of them, so the two lengths are not the
+        // same and the copy is bounded by the identifier.
         let digest = sha3_512(public_key);
         let mut id = [0u8; NODE_ID_LEN];
         id.copy_from_slice(&digest[..NODE_ID_LEN]);
