@@ -130,6 +130,84 @@ pub struct EngineConfig {
     /// The browser build of the core (`wasm32-unknown-unknown`) cannot spawn
     /// threads, there the caller drives the engine with [`Engine::tick`].
     pub background_threads: bool,
+    /// The overlay of another engine that this engine joins.
+    ///
+    /// An engine normally builds its own overlay: a directory, the nodes of
+    /// the index shards and a seeder of the demonstration.  Two engines that
+    /// were built that way share nothing - each of them has its own
+    /// directory and its own shards - so a client of the second one cannot
+    /// reach an announcement that the first one took.
+    ///
+    /// A client that joins the overlay of another engine is a node of *that*
+    /// overlay: it gets the directory, the routes of the shards and a client
+    /// node of its own, and it reaches the contents that the overlay serves
+    /// the way every other client does - over the private route of the
+    /// provider.  This is the shape of the demonstration, where the client
+    /// and the seeder of the catalogue are two nodes of one overlay.
+    ///
+    /// The field is not serialised: an overlay is a handle of the process
+    /// and not a setting of a file.  The browsers binding therefore refuses
+    /// such a configuration - it cannot carry a handle across the boundary -
+    /// and a caller that wants a second client in the browser builds the
+    /// engine with [`Engine::join`].
+    #[serde(skip)]
+    pub join: Option<OverlayHandle>,
+}
+
+/// The overlay of a running engine, as another engine sees it.
+///
+/// A handle carries the network of the overlay, the identity of the
+/// directory, the shard nodes with their identities and the route of the
+/// seeder of the demonstration.  It is created by
+/// [`Engine::overlay_handle`] and consumed by [`Engine::join`].
+impl From<&OverlayFacts> for OverlayHandle {
+    fn from(facts: &OverlayFacts) -> Self {
+        OverlayHandle {
+            network: facts.network.clone(),
+            directory: facts.directory.clone(),
+            shards: facts.shards.clone(),
+            shard_routes: facts.shard_routes.clone(),
+            known_nodes: facts.known_nodes.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OverlayHandle {
+    /// The network that carries the packets of the overlay.
+    network: crate::net::SimNetwork,
+    /// The directory of the overlay.
+    directory: crate::transport::NodeInfo,
+    /// The nodes of the index shards.
+    shards: Vec<crate::transport::NodeInfo>,
+    /// The route of every shard, in the order of [`OverlayHandle::shards`].
+    shard_routes: Vec<[u8; 32]>,
+    /// Every node a joining client has to know: the directory, the shards
+    /// and the nodes that relay for them.
+    known_nodes: Vec<crate::transport::NodeInfo>,
+}
+
+/// What an engine knows about the overlay it lives in.
+///
+/// The facts are read when the engine is built and never change: the
+/// directory, the shards and their routes are the shape of the overlay.
+struct OverlayFacts {
+    network: crate::net::SimNetwork,
+    directory: crate::transport::NodeInfo,
+    shards: Vec<crate::transport::NodeInfo>,
+    shard_routes: Vec<[u8; 32]>,
+    known_nodes: Vec<crate::transport::NodeInfo>,
+}
+
+impl std::fmt::Debug for OverlayHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OverlayHandle")
+            .field("directory", &self.directory.node_id)
+            .field("shards", &self.shards.len())
+            .field("known_nodes", &self.known_nodes.len())
+            .finish()
+    }
 }
 
 impl Default for EngineConfig {
@@ -148,6 +226,7 @@ impl Default for EngineConfig {
             // node to be sent over.
             overlay_nodes: 8,
             background_threads: true,
+            join: None,
         }
     }
 }
@@ -548,6 +627,15 @@ struct TorrentEntry {
 pub struct Engine {
     /// Configuration.
     pub config: EngineConfig,
+    /// The directory of the overlay and the nodes of its shards.
+    ///
+    /// The engine keeps them, so that another engine can join the overlay
+    /// with [`Engine::overlay_handle`].
+    overlay: Arc<OverlayFacts>,
+    /// The node of this client when it joined the overlay of another engine.
+    ///
+    /// It is empty for an engine that built its own overlay.
+    joined: Vec<Arc<Node>>,
     /// The private routing node of this client.
     pub node: Arc<Node>,
     /// Discovery client.
@@ -664,7 +752,13 @@ impl Engine {
             seed
         };
 
-        let network = SimNetwork::new(seed_bytes);
+        // The network of this engine: its own, or the one that the engine
+        // it joins has built.
+        let joining = config.join.clone();
+        let network = match &joining {
+            Some(overlay) => overlay.network.clone(),
+            None => SimNetwork::new(seed_bytes),
+        };
         let node_config = NodeConfig {
             padding: if config.privacy.padding() {
                 PaddingPolicy::Fixed(config.frame_size)
@@ -695,49 +789,204 @@ impl Engine {
             cover_frames: 0,
         };
 
-        // The overlay: one directory, one seeder, the index shards and a
-        // couple of relays.
-        let overlay_nodes = config.overlay_nodes.max(3);
+        // The nodes of this engine inside the overlay.  An engine that joins
+        // the overlay of another one brings a single node: its client.  The
+        // directory, the shards and the seeder belong to the engine that
+        // built the overlay, and this engine reaches them over their routes
+        // like any other client.
         let mut nodes: Vec<Arc<Node>> = Vec::new();
-        for index in 0..overlay_nodes {
-            let handle = network.create_node("127.0.0.1");
-            let addr = handle.my_addr();
-            let mut node_seed = seed_bytes;
-            node_seed[0] ^= index as u8;
-            let node = Arc::new(Node::new(
-                Arc::new(handle) as Arc<dyn Net>,
-                addr,
-                node_config.clone(),
-                node_seed,
-            )?);
-            nodes.push(node);
-        }
-        let directory = nodes[0].clone();
-        let provider = nodes[1].clone();
-        let client = nodes[nodes.len() - 1].clone();
-        // The nodes of the index shards.  They are the ones that answer
-        // the blind queries of the client, and they are reached through
-        // the overlay like every other node.
-        let shard_nodes: Vec<Arc<Node>> = nodes[2..2 + config.index_shards].to_vec();
-
-        // Everybody knows the directory and the other overlay nodes.
-        for node in &nodes {
-            node.set_directory(directory.identity.info.clone());
-            for other in &nodes {
-                node.add_node(other.identity.info.clone());
+        let mut builder_nodes: Vec<Arc<Node>> = Vec::new();
+        let (directory_info, shard_infos, shard_routes, built): (
+            crate::transport::NodeInfo,
+            Vec<crate::transport::NodeInfo>,
+            Vec<[u8; 32]>,
+            Option<(Arc<Node>, Option<ProviderContent>)>,
+        ) = match &joining {
+            Some(overlay) => {
+                let handle = network.create_node("127.0.0.1");
+                let addr = handle.my_addr();
+                let mut node_seed = seed_bytes;
+                node_seed[0] ^= 0xF0;
+                let node = Arc::new(Node::new(
+                    Arc::new(handle) as Arc<dyn Net>,
+                    addr,
+                    node_config.clone(),
+                    node_seed,
+                )?);
+                nodes.push(node);
+                (
+                    overlay.directory.clone(),
+                    overlay.shards.clone(),
+                    overlay.shard_routes.clone(),
+                    None,
+                )
             }
-        }
+            None => {
+                let overlay_nodes = config.overlay_nodes.max(3);
+                for index in 0..overlay_nodes {
+                    let handle = network.create_node("127.0.0.1");
+                    let addr = handle.my_addr();
+                    let mut node_seed = seed_bytes;
+                    node_seed[0] ^= index as u8;
+                    let node = Arc::new(Node::new(
+                        Arc::new(handle) as Arc<dyn Net>,
+                        addr,
+                        node_config.clone(),
+                        node_seed,
+                    )?);
+                    nodes.push(node);
+                }
+                let directory = nodes[0].clone();
+                let provider = nodes[1].clone();
+                let shard_nodes: Vec<Arc<Node>> = nodes[2..2 + config.index_shards].to_vec();
+                builder_nodes = nodes.clone();
+
+                // Everybody knows the directory and the other overlay nodes.
+                for node in &nodes {
+                    node.set_directory(directory.identity.info.clone());
+                    for other in &nodes {
+                        node.add_node(other.identity.info.clone());
+                    }
+                }
+                for node in &nodes {
+                    directory.register_node(node.identity.info.clone());
+                }
+
+                // The seeder publishes its private route.
+                let provider_route = provider.publish_private_route(node_config.private_hops)?;
+
+                // Index shards: two independent operators that hold the same
+                // copy of the index.  The configuration was checked already,
+                // so the number of shards is at least two and every one of
+                // them has a node of the overlay of its own.
+                let (db, catalogue) = build_demo_catalogue(
+                    &seed_bytes,
+                    provider.identity.node_id,
+                    provider_route.route_id,
+                );
+                let mut shard_handlers: Vec<Arc<ShardHandler>> =
+                    Vec::with_capacity(shard_nodes.len());
+                for shard_node in &shard_nodes {
+                    let handler = Arc::new(ShardHandler::new(db.clone()));
+                    shard_node.set_handler(handler.clone());
+                    shard_handlers.push(handler);
+                }
+                // Every shard publishes a private route.  A blind query that
+                // went straight to the shard would tell its operator the
+                // address of the client, and the route is what hides it.
+                let mut shard_routes = Vec::with_capacity(shard_nodes.len());
+                for shard_node in &shard_nodes {
+                    shard_routes.push(shard_node.publish_private_route(node_config.private_hops)?);
+                }
+                // The seeder announces the plan of its content to the
+                // directory before a client of the discovery plane is built:
+                // the count of the slots of the index is read when the
+                // client is built, and an announcement after that would
+                // append a slot that the blind query of the client does not
+                // address.
+                if let Some(content) = &catalogue {
+                    // The provider announces the plan of its content to the
+                    // directory before it serves it: the client checks the
+                    // plan that the seeder hands out against this
+                    // announcement, so a seeder cannot serve a plan of its
+                    // own under the name of a content.  The keywords of the
+                    // announcement are the ones a blind search uses: the
+                    // title, its words and the file name of the content.
+                    let keywords =
+                        DiscoveryClient::announce_keywords(&content.descriptor.name, None);
+                    provider.publish_descriptor(
+                        &content.magnet.descriptor_secret,
+                        &content.descriptor,
+                        &keywords,
+                    )?;
+                }
+                // The directory hands the slot of every announcement that it
+                // takes to the shards of the index.  Without this list an
+                // announced content is a descriptor that a client can fetch
+                // when it already knows the content id, and not a content
+                // that a lookup finds.
+                //
+                // The shards are written **locally**: the handler of each
+                // shard is the index of the operator, and the directory of
+                // this overlay is the operator that runs it.  A deployment
+                // whose shards are at another operator reaches them over the
+                // private route of that operator; the list of the directory
+                // is the same either way.
+                let shard_backends: Vec<Arc<dyn crate::discovery::PirBackend>> = shard_handlers
+                    .iter()
+                    .map(|handler| handler.clone() as Arc<dyn crate::discovery::PirBackend>)
+                    .collect();
+                directory.set_index_shards(shard_backends);
+                (
+                    directory.identity.info.clone(),
+                    shard_nodes.iter().map(|node| node.identity.info.clone()).collect(),
+                    shard_routes,
+                    Some((provider.clone(), catalogue)),
+                )
+            }
+        };
+        // The client is the last node of this engine.
+        let client = nodes
+            .last()
+            .cloned()
+            .ok_or_else(|| Error::Invariant("the engine built no node".into()))?;
+
+        // The directory, the shards and the nodes of the overlay are known
+        // to this client.  A joining client has never seen them: it adds the
+        // directory and every node that the handle names to its routing
+        // table, and from then on it works like every other client.
+        client.set_directory(directory_info.clone());
         for node in &nodes {
-            directory.register_node(node.identity.info.clone());
+            node.set_directory(directory_info.clone());
         }
+        if let Some(overlay) = &joining {
+            for info in &overlay.known_nodes {
+                client.add_node(info.clone());
+            }
+            // The directory is a well known server and the client has to be
+            // able to ask it: the address of the directory is in the handle.
+            client.add_node(directory_info.clone());
+            for info in &shard_infos {
+                client.add_node(info.clone());
+            }
+            // The routing table of the client is refreshed from the
+            // directory, so that the nodes of the overlay are known.
+            client.refresh_routing_table()?;
+        } else {
+            client.refresh_routing_table()?;
+        }
+
+        // The shards are reached over their private routes: the route is
+        // what hides the address of the client from the operator of a shard.
+        let mut backend: Vec<Arc<dyn crate::discovery::PirBackend>> =
+            Vec::with_capacity(shard_infos.len());
+        for (shard_info, route_id) in shard_infos.iter().zip(shard_routes.iter()) {
+            let private = client.fetch_private_route(*route_id)?;
+            let shard = Arc::new(OverlayShard::new(client.clone(), shard_info.clone()));
+            shard.set_route(private);
+            backend.push(shard);
+        }
+        let discovery = Arc::new(DiscoveryClient::new(
+            config.discovery_mode,
+            backend,
+            seed_bytes,
+        )?);
 
         // The stop flag is shared with the background workers.
         let stop = Arc::new(AtomicBool::new(false));
 
         // Without threads the caller drives the network with `tick`; the pump
-        // below makes the blocking requests work in that mode as well.
+        // below makes the blocking requests work in that mode as well.  A
+        // client that joins an overlay pumps its own node and the nodes of
+        // the engine that built the overlay: the demo seeder answers only
+        // when somebody moves its packets.
         if !config.background_threads {
-            let handles: Vec<Arc<Node>> = nodes.clone();
+            let mut handles: Vec<Arc<Node>> = nodes.clone();
+            // The nodes of the overlay belong to another engine, but a
+            // single threaded overlay is moved by the callers of every
+            // engine in it: the packets of a seeder that nobody pumps never
+            // leave its queue.
+            handles.extend(builder_nodes.iter().cloned());
             let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 for node in &handles {
                     node.poll_once();
@@ -747,110 +996,6 @@ impl Engine {
                 node.set_pump(pump.clone());
             }
         }
-
-        // The polling worker has to run before the first blocking request.
-        if config.background_threads {
-            let engine_flag = stop.clone();
-            let handles: Vec<Arc<Node>> = nodes.clone();
-            std::thread::spawn(move || {
-                let mut index = 0usize;
-                while !engine_flag.load(Ordering::Relaxed) {
-                    // A panic inside a worker must not end the thread: the
-                    // engine would silently stop working, the transfers
-                    // would not move any more and nobody would know why.
-                    // The step is guarded and the worker carries on.
-                    let survived = worker_step(|| {
-                        let _ = handles[index % handles.len()].poll_once();
-                    });
-                    index += 1;
-                    if !survived {
-                        crate::net::sleep(Duration::from_millis(50));
-                    } else if index % 32 == 0 {
-                        crate::net::sleep(Duration::from_millis(1));
-                    }
-                }
-            });
-        }
-
-        // The seeder publishes its private route.
-        let provider_route = provider.publish_private_route(node_config.private_hops)?;
-        // The client refreshes its routing table from the directory.
-        client.refresh_routing_table()?;
-
-        // Index shards: two independent operators that hold the same copy
-        // of the index.  The configuration was checked already, so the
-        // number of shards is at least two and every one of them has a
-        // node of the overlay of its own.
-        let (db, catalogue) = build_demo_catalogue(
-            &seed_bytes,
-            provider.identity.node_id,
-            provider_route.route_id,
-        );
-        let mut shard_handlers: Vec<Arc<ShardHandler>> = Vec::with_capacity(shard_nodes.len());
-        for shard_node in &shard_nodes {
-            let handler = Arc::new(ShardHandler::new(db.clone()));
-            shard_node.set_handler(handler.clone());
-            shard_handlers.push(handler);
-        }
-        // Every shard publishes a private route.  A blind query that went
-        // straight to the shard would tell its operator the address of
-        // the client, and the route is what hides it.
-        let mut shard_routes = Vec::with_capacity(shard_nodes.len());
-        for shard_node in &shard_nodes {
-            shard_routes.push(shard_node.publish_private_route(node_config.private_hops)?);
-        }
-        // The client fetches the routes of the shards and asks them
-        // through the overlay.
-        let mut backend: Vec<Arc<dyn PirBackend>> = Vec::with_capacity(shard_nodes.len());
-        for (shard_node, route) in shard_nodes.iter().zip(shard_routes.iter()) {
-            let private = client.fetch_private_route(route.route_id)?;
-            let shard = Arc::new(OverlayShard::new(
-                client.clone(),
-                shard_node.identity.info.clone(),
-            ));
-            shard.set_route(private);
-            backend.push(shard);
-        }
-        // The seeder announces the plan of its content to the directory
-        // before the client of the discovery plane is built: the count of
-        // the slots of the index is read once, at the start, and an
-        // announcement after that would append a slot that the blind query
-        // of the client does not address.
-        if let Some(content) = &catalogue {
-            // The provider announces the plan of its content to the
-            // directory before it serves it: the client checks the plan that
-            // the seeder hands out against this announcement, so a seeder
-            // cannot serve a plan of its own under the name of a content.
-            // The keywords of the announcement are the ones a blind search
-            // uses: the title, its words and the file name of the content.
-            let keywords = DiscoveryClient::announce_keywords(&content.descriptor.name, None);
-            provider.publish_descriptor(
-                &content.magnet.descriptor_secret,
-                &content.descriptor,
-                &keywords,
-            )?;
-        }
-        let discovery = Arc::new(DiscoveryClient::new(
-            config.discovery_mode,
-            backend,
-            seed_bytes,
-        )?);
-        // The directory hands the slot of every announcement that it takes
-        // to the shards of the index.  Without this list an announced
-        // content is a descriptor that a client can fetch when it already
-        // knows the content id, and not a content that a lookup finds.
-        //
-        // The shards are written **locally**: the handler of each shard is
-        // the index of the operator, and the directory of this overlay is
-        // the operator that runs it.  A deployment whose shards are at
-        // another operator reaches them over the private route of that
-        // operator; the list of the directory is the same either way.
-        let shard_backends: Vec<Arc<dyn crate::discovery::PirBackend>> = shard_handlers
-            .iter()
-            .map(|handler| handler.clone() as Arc<dyn crate::discovery::PirBackend>)
-            .collect();
-        directory.set_index_shards(shard_backends);
-
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
         let store = Arc::new(if cfg!(target_arch = "wasm32") {
@@ -860,8 +1005,25 @@ impl Engine {
         });
 
         let background_threads = config.background_threads;
+        let known_nodes: Vec<crate::transport::NodeInfo> = nodes
+            .iter()
+            .chain(builder_nodes.iter())
+            .map(|node| node.identity.info.clone())
+            .collect();
         let engine = Arc::new(Engine {
             config,
+            joined: if joining.is_some() {
+                nodes.clone()
+            } else {
+                Vec::new()
+            },
+            overlay: Arc::new(OverlayFacts {
+                network: network.clone(),
+                directory: directory_info.clone(),
+                shards: shard_infos.clone(),
+                shard_routes: shard_routes.clone(),
+                known_nodes,
+            }),
             node: client.clone(),
             discovery,
             store,
@@ -875,16 +1037,19 @@ impl Engine {
             transfer_rounds: AtomicU64::new(0),
         });
 
-        // The seeder serves the demo catalogue.  The handler shares the
-        // content with the engine, so there is only one state: a change of
-        // the served descriptor is seen by both the seeder and the client.
-        if let Some(content) = catalogue {
-            // The plan was announced above, before the client of the
-            // discovery plane read the shape of the index.
-            crate::guard::lock(&*engine.provider).insert(content);
-            provider.set_handler(Arc::new(SeederHandler {
-                content: engine.provider.clone(),
-            }));
+        // The seeder of the demonstration serves the catalogue.  The handler
+        // shares the content with the engine, so there is only one state: a
+        // change of the served descriptor is seen by both the seeder and the
+        // client.
+        if let Some((provider, catalogue)) = built {
+            if let Some(content) = catalogue {
+                // The plan was announced above, before the client of the
+                // discovery plane read the shape of the index.
+                crate::guard::lock(&*engine.provider).insert(content);
+                provider.set_handler(Arc::new(SeederHandler {
+                    content: engine.provider.clone(),
+                }));
+            }
         }
 
         // The client answers requests as well (it is a normal node).
@@ -915,6 +1080,45 @@ impl Engine {
             });
         }
         Ok(engine)
+    }
+
+    /// The overlay of this engine, as another engine can join it.
+    ///
+    /// An engine builds its own overlay, and two engines that were built
+    /// that way share nothing.  A client that should download a content of
+    /// *this* overlay is built with [`Engine::join`] and the handle below:
+    /// it is a node of this overlay and reaches the directory, the shards
+    /// and the seeder over their routes, like any other client.
+    pub fn overlay_handle(&self) -> OverlayHandle {
+        OverlayHandle::from(&*self.overlay)
+    }
+
+    /// Build a client that joins the overlay of `overlay`.
+    ///
+    /// The configuration is the configuration of the client: its own store,
+    /// its own privacy level, its own seed.  The overlay is not built again:
+    /// the directory, the shards and the seeder belong to the engine that
+    /// was handed the handle, and the client of this engine reaches them
+    /// over their private routes.
+    ///
+    /// The client is a normal node of the overlay: it answers requests, it
+    /// seeds what it downloaded and its transfers run like every other
+    /// transfer of the overlay.
+    pub fn join(config: EngineConfig, overlay: OverlayHandle) -> Result<Arc<Engine>> {
+        let mut config = config;
+        config.join = Some(overlay);
+        Self::new(config)
+    }
+
+    /// The nodes of this client inside the overlay.
+    ///
+    /// An engine that built the overlay returns every node of it: its own
+    /// `tick` moves them.  A client that joined an overlay returns the one
+    /// node it brought, and the caller that drives the client moves it -
+    /// the other nodes of the overlay belong to the engine that built it
+    /// and are moved by that engine.
+    pub fn overlay_nodes(&self) -> Vec<Arc<Node>> {
+        self.joined.clone()
     }
 
     /// Stop all background workers.
@@ -2947,6 +3151,108 @@ mod tests {
         let written = std::fs::read(&target).expect("the exported file is readable");
         assert_eq!(written, payload, "the downloaded bytes are the published bytes");
         let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn a_second_client_downloads_a_published_content_over_the_overlay() {
+        // The test that the publishing path was missing: the publisher and
+        // the client are two engines with two stores and two keys, and the
+        // bytes travel from the one to the other over the private route of
+        // the publisher.  A single engine that downloads its own
+        // publication proves the store and the plan; it does not prove the
+        // path.
+        let publisher = Engine::new(temp_config("joined-publisher")).unwrap();
+        let chunk_size =
+            crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32) as usize;
+        let payload: Vec<u8> = (0..chunk_size + chunk_size / 3)
+            .map(|i| (i % 241) as u8)
+            .collect();
+        let published = publisher
+            .publish(
+                "a film only the publisher has",
+                payload.clone(),
+                &["film".to_string()],
+                false,
+            )
+            .expect("the publisher publishes its content");
+        assert_eq!(published.chunk_count, 2);
+
+        // The client joins the overlay of the publisher.  It has its own
+        // store: the bytes it ends up with were transferred, not shared.
+        let client = Engine::join(
+            temp_config("joined-client"),
+            publisher.overlay_handle(),
+        )
+        .expect("the client joins the overlay");
+        assert_ne!(
+            client.node.identity.node_id, publisher.node.identity.node_id,
+            "the client is a node of its own"
+        );
+
+        let status = match client.add_torrent(&published.magnet_uri) {
+            Ok(status) => status,
+            Err(error) => panic!("the client does not resolve the content: {error}"),
+        };
+        assert_eq!(status.chunk_count, 2);
+        let id = status.id.clone();
+
+        // Both engines move their nodes: the overlay is single threaded, and
+        // the packet of a seeder that nobody polls never leaves its queue.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            publisher.tick();
+            client.tick();
+            done = client
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .map(|item| item.completed == item.chunk_count && item.chunk_count > 0)
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+        }
+        let listed: Vec<_> = client
+            .list_torrents()
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
+        assert_eq!(listed.len(), 1, "the content is one transfer of the client");
+        assert_eq!(
+            listed[0].completed, listed[0].chunk_count,
+            "the second client does not finish the transfer: {:?} {:?} {} of {}",
+            listed[0].state, listed[0].error, listed[0].completed, listed[0].chunk_count
+        );
+
+        // The bytes of the client are the bytes of the publisher, and the
+        // publisher still holds its own copy: the transfer copied them.
+        let target = std::env::temp_dir().join(format!(
+            "blackbox-joined-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&target);
+        let written = client
+            .export(&listed[0].id, &target)
+            .expect("the client exports the downloaded bytes");
+        assert_eq!(written, payload.len() as u64);
+        let downloaded = std::fs::read(&target).expect("the exported file is readable");
+        assert_eq!(downloaded, payload, "the downloaded bytes are the published bytes");
+        let _ = std::fs::remove_file(&target);
+
+        // The publisher served it; its own list of transfers is untouched
+        // by the transfer of the client.
+        assert!(publisher
+            .served()
+            .iter()
+            .any(|item| item.name == "a film only the publisher has"));
+        assert!(
+            publisher
+                .list_torrents()
+                .iter()
+                .all(|item| item.id != id),
+            "the transfer of the client is not a transfer of the publisher"
+        );
     }
 
     #[test]
