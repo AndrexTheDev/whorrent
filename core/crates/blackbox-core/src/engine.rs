@@ -2699,7 +2699,13 @@ mod tests {
         // saw those bytes finds them with a blind search and downloads
         // them, and the bytes it holds are the bytes that were published.
         let publisher = Engine::new(temp_config("published")).unwrap();
-        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        // Two chunks of the default size: the plan of the publication uses
+        // the chunk size of the overlay, and a content of 70 000 bytes would
+        // be one chunk.
+        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE as usize;
+        let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
+            .map(|i| (i % 251) as u8)
+            .collect();
         let published = publisher
             .publish(
                 "a documentary of the publisher",
@@ -2775,15 +2781,20 @@ mod tests {
                 false,
             )
             .expect("the content is published");
+        // A search hit is a link without the secret of the content: the
+        // secret is what the holder of the magnet link has, and a result
+        // that carried it would hand the content to everybody who searches
+        // for a word.  So the hit names the content by its id.
+        let content_id = hex::encode(published.content_id);
         let hits = engine.search("careful").expect("the search is answered");
         assert!(
-            hits.iter().any(|hit| hit.magnet_uri == published.magnet_uri),
+            hits.iter().any(|hit| hit.magnet == content_id),
             "the published content is found by its own keyword: {hits:?}"
         );
         // A word of the title finds it as well: the title is indexed.
         let hits = engine.search("documentary").expect("the search is answered");
         assert!(
-            hits.iter().any(|hit| hit.magnet_uri == published.magnet_uri),
+            hits.iter().any(|hit| hit.magnet == content_id),
             "the published content is found by a word of its title"
         );
         // A content that nobody published is not found.
