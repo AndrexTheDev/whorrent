@@ -1287,29 +1287,52 @@ These are not footnotes, they are the most important part of this document.
     with that reason.  The catalogue of the demo replicates the index
     exactly; a real deployment has to hand the index to the shards without
     letting them drift apart, and that is not implemented.
-21. **The peer that answers a request learns who is talking to it.**  The
-    reply path is part of the request, and it ends at the sender: the
-    provider of a content and the operator of an index shard read the node
-    id and the address of the sender, and the header of the answer carries
-    them to the relays of the reply path.  A peer that keeps the node id
-    of a sender can link every request of that sender together, and it
-    knows the address of the sender as well.  The safety route hides the
-    sender from the relays of the *request* — that is what the
-    `liveness_leak` scenario proves — but not from the peer that answers
-    it.  A rendezvous point for the reply path would close the gap: the
-    peer would answer to a point that the sender keeps to itself.  That is
-    not implemented; it is item 1.10 of the roadmap.
+21. **The peer that answers a request learned who is talking to it — and
+    no longer has to.**  The reply path of a request used to end at the
+    sender: the provider of a content and the operator of an index shard
+    read the node id and the address of the sender, and the header of the
+    answer carried them to the relays of the reply path.  A peer that kept
+    the node id of a sender could link every request of that sender
+    together.  The safety route never helped here: it hides the sender from
+    the relays of the *request*, not from the peer that answers it.
 
-    For direct users of the Rust node API, `NodeConfig::default()` now
-    refuses outgoing `Node::request` calls unless `allow_sender_disclosure`
-    is explicitly set to `true`. Directory operations that use requests are
-    also refused. The in-process simulated engine deliberately opts in so
-    its demo continues to work. This is not a network kill switch:
+    A request can now carry a **reply box** instead of a reply path
+    (`NodeConfig::concealed_reply`, on by default of the two ways when a
+    node enables both).  The box is built for that request alone: a handful
+    of relays, a random identifier and a key that exists for the box and
+    for nothing else.  The peer that answers reads the box and answers to
+    it — it seals the answer to the key of the box and sends it to a relay
+    — so it learns a rendezvous and not the node id or the address of the
+    sender.  The client asks the relays of the box until one of them hands
+    the letter over; the letter is sealed to the key of the box, so a relay
+    can neither read it nor change it, and the box is thrown away with the
+    request, so the boxes of two requests cannot be linked together either.
+
+    What it costs and what it does not cover: a request with a box is two
+    round trips of the overlay instead of one (the request, then the
+    collection), the relays of the box learn that a client collects an
+    answer at that moment, and the peer that answers still learns that a
+    request arrived and what it asked for.  A peer of the first protocol
+    version does not know a box: such a request is refused rather than
+    answered, and the revealing path is the fallback for it.  The
+    regression `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender`
+    still shows the revealing path, and
+    `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
+    shows what the peer learns with a box: the address of a relay and an
+    opaque letter.
+
+    For direct users of the Rust node API, `NodeConfig::default()` refuses
+    outgoing `Node::request` calls unless `allow_sender_disclosure` or
+    `concealed_reply` is explicitly set. Directory operations that use
+    requests are refused as well. The in-process simulated engine
+    deliberately opts in to the revealing path so its demo continues to
+    work. This is not a network kill switch:
     direct transport users, socket binding
     and other network paths are outside this guard. `TcpShard` has its own
-    separate opt-in and is not controlled by `NodeConfig`. Enabling it does not
-    make the reply path anonymous. Existing Rust `NodeConfig` struct literals
-    must include the new field and make an explicit choice.
+    separate opt-in and is not controlled by `NodeConfig`. Enabling a
+    revealing request does not make the reply path anonymous. Existing Rust
+    `NodeConfig` struct literals must include the new fields and make an
+    explicit choice.
 
     Relaying has its own guard: `NodeConfig::default()` refuses to forward
     the traffic of other nodes unless `allow_relaying` is explicitly set to
@@ -1326,12 +1349,13 @@ These are not footnotes, they are the most important part of this document.
     answer incoming requests unless `allow_answering` is explicitly set to
     `true`. An answer reveals that the node is alive and participates, the
     work of the answer is spent on the request of the peer, and the answer
-    travels over a reply path the peer chose. A refused request is dropped
-    silently and counted in `NodeStats::answers_refused`, before its reply
-    path is even looked at. The simulated engine and the simulated QA opt
-    in because their overlay only works when the nodes answer. This guard
-    does not make answering anonymous, and it does not cover relaying,
-    outgoing requests or other transports.
+    travels over a reply path the peer chose — or waits in a box, which the
+    node's relays have to store. A refused request is dropped silently and
+    counted in `NodeStats::answers_refused`, before its reply path is even
+    looked at. The simulated engine and the simulated QA opt in because
+    their overlay only works when the nodes answer. This guard does not
+    make answering anonymous, and it does not cover relaying, outgoing
+    requests or other transports.
 22. **The legacy keyed hash is not standard HMAC-SHA3-512.**  Despite its
     name, the implementation uses 128-byte pads instead of SHA3-512's
     72-byte block size. Its HKDF-like expansion is therefore not

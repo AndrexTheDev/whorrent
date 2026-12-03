@@ -366,6 +366,10 @@ fn qa_config(padded: bool) -> NodeConfig {
         // The count of the frames of a session is the invariant of the
         // scenario of the padding, so the sessions are not filled up.
         cover_frames: 0,
+        // The simulated overlay answers over a reply path: the client of the
+        // QA is a node of a network that the directory does not serve boxes
+        // for, and the scenarios count the packets of that path.
+        concealed_reply: false,
     }
 }
 
@@ -1065,6 +1069,7 @@ pub fn scenario_reply_path_flood() -> Result<ScenarioResult> {
         // The peer of the first protocol version does not know the compact
         // format, the answer stays a JSON document.
         wire_version: 0,
+        reply_box: None,
     };
     let payload = serde_json::to_vec(&message)?;
     let mut mux = Mux::new();
@@ -1240,6 +1245,7 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
         // The peer of the first protocol version does not know the compact
         // format, the answer stays a JSON document.
         wire_version: 0,
+        reply_box: None,
     };
     let payload = serde_json::to_vec(&message)?;
     let mut mux = Mux::new();

@@ -57,6 +57,18 @@ const KIND_ERROR: u8 = 0x05;
 /// directory, and the block is the biggest answer of the protocol: it is
 /// carried as raw bytes, exactly like the chunks of a content.
 const KIND_BLIND_ANSWER: u8 = 0x06;
+/// A compact message that carries a letter for a reply box.
+///
+/// The body of a letter is the sealed answer of a request, so it is bulk
+/// data of the same order as a batch of chunks.  A JSON document of bytes
+/// would spend four characters per byte and push an answer of a megabyte
+/// past the size of a message, so the body travels as raw bytes.
+const KIND_LETTER: u8 = 0x07;
+/// A compact answer that carries the letter of a box.
+///
+/// The relay hands the body on, so the body has to survive the format
+/// unchanged - and it is bulk data, so it travels as raw bytes.
+const KIND_LETTER_ANSWER: u8 = 0x08;
 /// A compact request that carries a blind query.
 ///
 /// The request of a blind query carries one scalar per slot (or per
@@ -175,7 +187,16 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
             request_id,
             payload: RequestPayload::BlindQuery { kind, scalars },
             wire_version,
+            reply_box,
         } => {
+            // The compact format has no room for a reply box, and a box is
+            // the anonymous way home: a request that carries one falls back
+            // to the JSON document instead of losing the box.
+            if reply_box.is_some() {
+                return Err(Error::InvalidArgument(
+                    "a request with a reply box is not sent in the compact format".into(),
+                ));
+            }
             // The blind query carries one scalar per slot (or per bucket)
             // of the index.  A JSON array of bytes would spend up to four
             // characters per scalar, so the query travels as raw bytes,
@@ -217,6 +238,41 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
             out.extend_from_slice(scalars);
             Ok(out)
         }
+        Message::Response {
+            payload: ResponsePayload::Letter { body },
+            ..
+        } => {
+            if body.len() > crate::node::MAX_LETTER_BYTES {
+                return Err(Error::InvalidArgument(
+                    "the letter is too large".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(6 + body.len());
+            out.push(COMPACT_TAG);
+            out.push(KIND_LETTER_ANSWER);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            Ok(out)
+        }
+        Message::Letter {
+            box_id,
+            body,
+            expires_in,
+        } => {
+            if body.len() > crate::node::MAX_LETTER_BYTES {
+                return Err(Error::InvalidArgument(
+                    "the letter is too large".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(4 + 32 + 4 + body.len() + 4);
+            out.push(COMPACT_TAG);
+            out.push(KIND_LETTER);
+            out.extend_from_slice(box_id);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(&expires_in.to_be_bytes());
+            Ok(out)
+        }
         Message::Error { message, .. } => {
             if message.len() > MAX_FIELD_LEN {
                 return Err(Error::InvalidArgument("the message is too long".into()));
@@ -251,7 +307,14 @@ pub fn decode(plaintext: &[u8], request_id: u64) -> Result<Message> {
 /// everything else is a JSON document of the first protocol version.
 pub fn decode_request(plaintext: &[u8]) -> Result<Message> {
     if plaintext.first() == Some(&COMPACT_TAG) {
-        return decode_compact_request(plaintext);
+        // The compact format of a request is the blind query, and the compact
+        // format of a message is everything else that the receiver of a
+        // request may see: a letter for a reply box travels the same way, so
+        // the decoder of a request has to know both.
+        if plaintext.get(1) == Some(&KIND_REQ_BLIND_QUERY) {
+            return decode_compact_request(plaintext);
+        }
+        return decode_compact(plaintext, 0);
     }
     Ok(serde_json::from_slice(plaintext)?)
 }
@@ -446,6 +509,34 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
                 },
             })
         }
+        KIND_LETTER_ANSWER => {
+            if raw.len() < 6 {
+                return Err(Error::Protocol(
+                    "the compact letter answer is truncated".into(),
+                ));
+            }
+            let len = u32::from_be_bytes(raw[2..6].try_into().expect("4 bytes"));
+            // The announced length comes from the network: it is compared
+            // against the bound of the protocol before the receiver
+            // reserves anything for it.
+            if len as usize > crate::node::MAX_LETTER_BYTES {
+                return Err(Error::Protocol(format!(
+                    "the letter answer announces {len} bytes, at most {} are allowed",
+                    crate::node::MAX_LETTER_BYTES
+                )));
+            }
+            if !describes(raw.len() - 6, len) {
+                return Err(Error::Protocol(
+                    "the compact letter answer does not have the announced length".into(),
+                ));
+            }
+            Ok(Message::Response {
+                request_id,
+                payload: ResponsePayload::Letter {
+                    body: raw[6..].to_vec(),
+                },
+            })
+        }
         KIND_ERROR => {
             if raw.len() < 6 {
                 return Err(Error::Protocol("the compact error is truncated".into()));
@@ -464,6 +555,44 @@ fn decode_compact(raw: &[u8], request_id: u64) -> Result<Message> {
             Ok(Message::Error {
                 request_id,
                 message,
+            })
+        }
+        KIND_LETTER => {
+            // The header is the tag, the kind, the identifier of the box and
+            // the length of the body; the lifetime follows the body.
+            if raw.len() < 4 + 32 + 4 + 4 {
+                return Err(Error::Protocol(
+                    "the compact letter is truncated".into(),
+                ));
+            }
+            let mut box_id = [0u8; 32];
+            box_id.copy_from_slice(&raw[2..34]);
+            let len = u32::from_be_bytes(raw[34..38].try_into().expect("4 bytes"));
+            // The announced length comes from the network and is compared
+            // against the bound of the protocol first, so that a peer cannot
+            // make the receiver reserve the memory of a letter that the
+            // protocol does not allow.
+            if len as usize > crate::node::MAX_LETTER_BYTES {
+                return Err(Error::Protocol(format!(
+                    "the letter announces {len} bytes, at most {} are allowed",
+                    crate::node::MAX_LETTER_BYTES
+                )));
+            }
+            if !describes(raw.len() - 42, len) {
+                return Err(Error::Protocol(
+                    "the compact letter does not have the announced length".into(),
+                ));
+            }
+            let body = raw[38..38 + len as usize].to_vec();
+            let expires_in = u32::from_be_bytes(
+                raw[38 + len as usize..42 + len as usize]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            Ok(Message::Letter {
+                box_id,
+                body,
+                expires_in,
             })
         }
         other => Err(Error::Protocol(format!(
@@ -568,6 +697,9 @@ fn decode_compact_request(raw: &[u8]) -> Result<Message> {
             scalars: raw[offset..].to_vec(),
         },
         wire_version,
+        // The compact format has no field for a reply box; a sender that
+        // wants one sends the JSON document.
+        reply_box: None,
     })
 }
 
@@ -636,6 +768,62 @@ mod tests {
                 assert_eq!(decoded[0].index, 0);
                 assert_eq!(decoded[1].index, 5);
                 assert_eq!(decoded[1].data, chunks[1].data);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_letter_survives_the_compact_format() {
+        // The body of a letter is the sealed answer of a request: bulk data
+        // of the same order as a batch of chunks.  It travels as raw bytes,
+        // and the relay hands the bytes on unchanged.
+        let body: Vec<u8> = (0..4096u32).map(|index| index as u8).collect();
+        let message = Message::Letter {
+            box_id: [3u8; 32],
+            body: body.clone(),
+            expires_in: 120,
+        };
+        let compact = encode(&message).expect("the letter can be encoded");
+        // The compact form is far smaller than the JSON document of the same
+        // letter, and it is what the relay stores.
+        let json = serde_json::to_vec(&message).expect("the letter can be written");
+        assert!(compact.len() < json.len() / 2);
+        match decode(&compact, 0).expect("the letter can be decoded") {
+            Message::Letter {
+                box_id,
+                body: decoded,
+                expires_in,
+            } => {
+                assert_eq!(box_id, [3u8; 32]);
+                assert_eq!(decoded, body);
+                assert_eq!(expires_in, 120);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        // A letter that announces more than its body holds is refused.
+        let mut truncated = compact.clone();
+        truncated.truncate(compact.len() - 4);
+        assert!(decode(&truncated, 0).is_err());
+    }
+
+    #[test]
+    fn the_answer_of_a_box_survives_the_compact_format() {
+        // The relay hands the body of a letter on unchanged, so the answer of
+        // the collection is raw bytes as well.
+        let body: Vec<u8> = (0..2048u32).map(|index| (index % 251) as u8).collect();
+        let message = Message::Response {
+            request_id: 5,
+            payload: ResponsePayload::Letter { body: body.clone() },
+        };
+        let compact = encode(&message).expect("the answer can be encoded");
+        match decode(&compact, 5).expect("the answer can be decoded") {
+            Message::Response {
+                request_id,
+                payload: ResponsePayload::Letter { body: decoded },
+            } => {
+                assert_eq!(request_id, 5);
+                assert_eq!(decoded, body);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -902,6 +1090,7 @@ mod tests {
                 scalars: scalars.clone(),
             },
             wire_version: WIRE_VERSION,
+            reply_box: None,
         };
         let compact = encode(&message).expect("the message can be encoded");
         let json = serde_json::to_vec(&message).expect("the message can be encoded");
@@ -918,6 +1107,7 @@ mod tests {
                 request_id,
                 payload: RequestPayload::BlindQuery { kind, scalars: decoded },
                 wire_version,
+                reply_box: None,
             } => {
                 assert_eq!(request_id, 77);
                 assert_eq!(session_pub, [7u8; 32]);
@@ -974,6 +1164,7 @@ mod tests {
                 scalars: vec![1u8; 64],
             },
             wire_version: WIRE_VERSION,
+            reply_box: None,
         };
         let compact = encode(&message).expect("the message can be encoded");
         for length in 0..compact.len() {

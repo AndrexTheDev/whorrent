@@ -465,6 +465,9 @@ impl ProviderAnswer {
             // acknowledgement.  None of them is a chunk.
             Message::Request { .. } => ProviderAnswer::Unexpected,
             Message::Response { .. } => ProviderAnswer::Unexpected,
+            // A letter is written by a peer and left in a box, never
+            // received as the answer of a request of this client.
+            Message::Letter { .. } => ProviderAnswer::Unexpected,
         }
     }
 }
@@ -848,6 +851,10 @@ impl Engine {
             // configuration: without it the count of the frames of a
             // transfer still describes the transfer (item 2.4).
             cover_frames: config.cover_frames,
+            // The engine of this version answers over a reply path: the
+            // box is the way of the next item of the roadmap, and the
+            // directory of the engine does not serve one yet.
+            concealed_reply: false,
         };
 
         // The stop flag is shared with the background workers.
@@ -3794,6 +3801,7 @@ mod tests {
             request_id: 1,
             payload: RequestPayload::NodeList,
             wire_version: 0,
+            reply_box: None,
         });
         assert!(
             matches!(answer, ProviderAnswer::Unexpected),

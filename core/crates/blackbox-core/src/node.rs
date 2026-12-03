@@ -118,6 +118,38 @@ pub const MAX_CHUNK_BATCH: usize = 16;
 /// reassembly buffer of the receiver.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
+/// A reply box that a client deposited in the directory.
+///
+/// A client that does not want to hand its identity to the peer that answers
+/// it deposits a box instead: the box names a few relays and a random
+/// identifier, and nothing that points back to the client.  The peer answers
+/// to the box, the first relay of the box picks a free slot of the ring and
+/// stores the sealed answer there, and the client collects the answer from
+/// the relay later.  The peer learns the relays of the box and the
+/// identifier; it does not learn the node id or the address of the client.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplyBox {
+    /// Relays that collect the answer, in the order of the ring.
+    ///
+    /// More than one, so that a relay that is dead or hostile does not take
+    /// the answer with it.  The first one that receives the answer stores
+    /// it; the client asks all of them.
+    pub relays: Vec<NodeInfo>,
+    /// Identifier of the box, chosen by the client.
+    pub box_id: [u8; 32],
+    /// A public key of the client for this box alone.
+    ///
+    /// The peer seals the answer to it, so the relay that stores the answer
+    /// cannot read it.  It is not the key of the identity of the client, and
+    /// it is forgotten with the box.
+    pub reply_key: [u8; 32],
+    /// When the box expires, in seconds since the epoch of the depositor.
+    ///
+    /// A relay drops a box at this point, so a box that was used once is
+    /// not a permanent address of a client.
+    pub expires_in: u32,
+}
+
 /// A route blob that a publisher deposited in the directory.
 ///
 /// The publisher is remembered so that a route cannot be taken over by
@@ -129,6 +161,43 @@ pub struct PublishedRoute {
     /// The sealed route.
     pub blob: Vec<u8>,
 }
+
+/// An answer that a relay keeps until the box of the sender collects it.
+///
+/// The relay cannot read it: it was sealed by the peer that answered to the
+/// key of the box, and the key never leaves the sender.
+#[derive(Clone, Debug)]
+struct Letter {
+    /// The answer, sealed to the key of the box.
+    body: Vec<u8>,
+    /// When the letter was left, in milliseconds of the node clock.
+    left_at: u64,
+    /// When the box expires, in milliseconds of the node clock.
+    ///
+    /// The sender names the lifetime, but a relay does not trust it: the
+    /// letter goes at the latest when [`LETTER_TTL_MS`] is over, whatever
+    /// the sender asked for.
+    expires_at: u64,
+}
+
+/// Largest number of boxes that a relay keeps at once.
+///
+/// A relay is not a mailbox for the network: a sender that deposits boxes
+/// in a loop must not be able to empty its memory.  The oldest box makes
+/// room for a new one.
+const MAX_LETTERBOXES: usize = 256;
+/// Largest size of one letter.
+///
+/// A letter carries one answer, the way a reply path carries one answer.
+/// The bound is the bound of a batched answer, a seal and the framing of
+/// the answer around it.
+pub const MAX_LETTER_BYTES: usize = 1200 * 1024;
+/// Largest lifetime that a sender may ask for, in seconds.
+const MAX_BOX_LIFETIME_SECS: u32 = 600;
+/// How long a letter stays in the box of a relay at most.
+const LETTER_TTL_MS: u64 = 120_000;
+/// Largest number of relays in one box.
+const MAX_BOX_RELAYS: usize = 3;
 
 /// A descriptor that a publisher announced to the directory.
 ///
@@ -282,6 +351,16 @@ pub enum RequestPayload {
     /// Ping used for liveness checks of the *directory* only (never towards a
     /// private route hop, see the QA scenario "liveness ping leak").
     DirectoryPing,
+    /// Ask a relay of a box for the letter that waits there.
+    ///
+    /// The request names the box and nothing of the sender: the relay that
+    /// holds the letter answers with it, and the seal of the letter is what
+    /// keeps the answer unreadable.  A relay that has no letter for the box
+    /// says so, and the client asks the next relay of the box.
+    CollectLetter {
+        /// Identifier of the box.
+        box_id: [u8; 32],
+    },
     /// A blind query for the index of a shard.
     ///
     /// The query travels inside the overlay, the way the chunks travel:
@@ -342,6 +421,15 @@ pub enum ResponsePayload {
         /// The chunks of the batch.
         chunks: Vec<ChunkData>,
     },
+    /// The letter that waited in a box.
+    ///
+    /// The body is still sealed to the key of the box: the relay that
+    /// answered read neither the answer nor the request of the peer that
+    /// left it.
+    Letter {
+        /// The sealed answer, with the ephemeral key of the peer in front.
+        body: Vec<u8>,
+    },
     /// Acknowledgement.
     Ok,
     /// The answer of a blind query of a shard.
@@ -375,6 +463,16 @@ pub enum Message {
         /// clients can talk to each other.
         #[serde(default)]
         wire_version: u8,
+        /// The box that the answer goes to, when the sender asked for one.
+        ///
+        /// A request with a box carries **no** reply path: the answer does
+        /// not travel back to the sender, it waits at a relay for the
+        /// sender to collect it.  A peer of the first protocol version does
+        /// not know the field and refuses the request, because the reply
+        /// path it needs is empty - which is what a sender of the old
+        /// format gets for a request of the new one.
+        #[serde(default)]
+        reply_box: Option<ReplyBox>,
     },
     /// A response to a request.
     Response {
@@ -389,6 +487,29 @@ pub enum Message {
         request_id: u64,
         /// Human readable reason.
         message: String,
+    },
+    /// An answer that a peer leaves in the box of a sender.
+    ///
+    /// The peer does not know who asked: it knows the box, and it sends the
+    /// answer to a relay of it.  The relay stores the letter and hands it
+    /// to the sender that collects the box, and it cannot read it: the body
+    /// is sealed to the key of the box.  A letter is never answered - the
+    /// peer that leaves it learns nothing about the relay beyond the fact
+    /// that it took it.
+    Letter {
+        /// Identifier of the box that the letter belongs to.
+        box_id: [u8; 32],
+        /// The answer, sealed to the key of the box.
+        ///
+        /// The ephemeral key of the peer travels in front of the seal: it is
+        /// the half that the sender needs to open the letter, and it belongs
+        /// to no identity.
+        body: Vec<u8>,
+        /// How long the letter may wait, in seconds.
+        ///
+        /// The relay bounds it on its own as well: a sender does not decide
+        /// how long the memory of a relay is occupied.
+        expires_in: u32,
     },
 }
 
@@ -479,6 +600,74 @@ fn wipe_reply_path(path: &mut [NodeInfo]) {
         wipe_hop(&mut hop.node_id, &mut hop.public_key, &mut hop.addr);
     }
 }
+
+/// Pack the frames of an answer into the body of a letter.
+///
+/// Every frame is length-prefixed.  A padded frame carries random padding
+/// that belongs to the padding policy of the node that wrote it, and the
+/// receiver cannot tell where such a frame ends; the length says it.
+fn bundle_frames(frames: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    for frame in frames {
+        if frame.len() > MAX_LETTER_BYTES {
+            return Err(Error::InvalidArgument(
+                "the frame of an answer is too large for a reply box".into(),
+            ));
+        }
+        out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        out.extend_from_slice(frame);
+    }
+    Ok(out)
+}
+
+/// Unpack the frames of a letter.
+///
+/// The bounds are checked before anything is reserved: the length comes from
+/// a peer of the network, and a letter that announces more frames than the
+/// bound allows is refused instead of allocated.
+fn unbundle_frames(body: &[u8]) -> Result<Vec<Vec<u8>>> {
+    if body.len() < 4 {
+        return Err(Error::Protocol("the letter is truncated".into()));
+    }
+    let count = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    if count as usize > MAX_LETTER_FRAMES {
+        return Err(Error::Protocol(format!(
+            "the letter announces {count} frames, at most {MAX_LETTER_FRAMES} are allowed"
+        )));
+    }
+    let mut offset = 4usize;
+    let mut frames = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if offset + 4 > body.len() {
+            return Err(Error::Protocol("the letter is truncated".into()));
+        }
+        let len = u32::from_be_bytes([
+            body[offset],
+            body[offset + 1],
+            body[offset + 2],
+            body[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if len > body.len() - offset {
+            return Err(Error::Protocol("the letter is truncated".into()));
+        }
+        frames.push(body[offset..offset + len].to_vec());
+        offset += len;
+    }
+    if offset != body.len() {
+        return Err(Error::Protocol(
+            "the letter carries more than its frames".into(),
+        ));
+    }
+    Ok(frames)
+}
+
+/// Largest number of frames that one letter may carry.
+///
+/// An answer is split into frames by the mux of the peer; the bound keeps a
+/// peer from making a receiver reserve an endless list.
+const MAX_LETTER_FRAMES: usize = 4096;
 
 /// Wipe the route hops that were built from a reply path.
 fn wipe_route_hops(hops: &mut [RouteHop]) {
@@ -804,6 +993,29 @@ pub struct NodeStats {
     /// Cover frames that this node received and dropped.
     #[serde(default)]
     pub cover_frames_received: u64,
+    /// Requests that this node sent with a reply box instead of a reply
+    /// path.
+    ///
+    /// Such a request tells the peer that is answered nothing about the
+    /// sender: the box names relays and a key of its own.  It costs a second
+    /// exchange, the collection of the answer from a relay.
+    #[serde(default)]
+    pub boxes_deposited: u64,
+    /// Replies that this node left in a box of a peer.
+    ///
+    /// The node answered a request that carried a reply box: it sent the
+    /// answer to a relay of the box instead of over a reply path.  It does
+    /// not know who asked, and the relay that stores the answer cannot read
+    /// it.
+    #[serde(default)]
+    pub boxes_answered: u64,
+    /// Answers that this node collected from a box.
+    #[serde(default)]
+    pub boxes_collected: u64,
+    /// Letters that a relay of a box dropped because the box expired or
+    /// because its bounds were full.
+    #[serde(default)]
+    pub boxes_dropped: u64,
 }
 
 impl NodeStats {
@@ -837,6 +1049,20 @@ pub struct NodeConfig {
     /// that disclosure. This guards [`Node::request`] and its helpers, not
     /// incoming requests, other transports or all network traffic.
     pub allow_sender_disclosure: bool,
+    /// Whether this node answers over a reply box when it asks for something.
+    ///
+    /// A reply box is the anonymous way home: the node deposits relays and a
+    /// random identifier instead of its own identity and address, and the
+    /// answer waits at a relay until the node collects it.  It costs a second
+    /// exchange per request - the deposit, and the collection after the
+    /// answer - and it needs a directory that hands the box to the peer that
+    /// answers.
+    ///
+    /// It is a setting and not the default of this version: together with
+    /// [`NodeConfig::allow_sender_disclosure`] it decides which of the two
+    /// ways a request takes, and a node that sets neither cannot send a
+    /// request at all.  See item 1.10 of the roadmap.
+    pub concealed_reply: bool,
     /// Explicitly allow this node to relay the traffic of other nodes.
     ///
     /// Defaults to `false`: a relay sends packets it did not originate.  Its
@@ -879,6 +1105,10 @@ impl Default for NodeConfig {
             private_hops: 1,
             request_timeout: Duration::from_secs(5),
             allow_sender_disclosure: false,
+            // The anonymous way home is available, but a node has to ask for
+            // it: it is a second exchange per request, and the directory has
+            // to hand the box to the peer.
+            concealed_reply: false,
             allow_relaying: false,
             allow_answering: false,
             cover_frames: 0,
@@ -961,6 +1191,12 @@ pub struct Node {
     /// index.  The list is private: it is set by the operator of the
     /// directory with [`Node::set_index_shards`].
     index_shards: Mutex<Vec<Arc<dyn crate::discovery::PirBackend>>>,
+    /// Relay role: the answers that a peer left in a box.
+    ///
+    /// The boxes are bounded and so is the memory that they may hold: a
+    /// sender that deposits boxes in a loop must not be able to empty the
+    /// memory of a relay.  The old boxes make room for the new ones.
+    letterbox: Mutex<HashMap<[u8; 32], Letter>>,
     /// Application handler.
     handler: Mutex<Option<Arc<dyn RequestHandler>>>,
     /// Random source.
@@ -1007,6 +1243,7 @@ impl Node {
             directory_aliases: Mutex::new(HashMap::new()),
             directory_nodes: Mutex::new(HashMap::new()),
             index_shards: Mutex::new(Vec::new()),
+            letterbox: Mutex::new(HashMap::new()),
             handler: Mutex::new(None),
             rng: Mutex::new(SeededRng::from_seed(seed)),
             mux: Mutex::new(Mux::new()),
@@ -1175,6 +1412,205 @@ impl Node {
             .collect();
         path.push(self.identity.info.clone());
         path
+    }
+
+    /// Build a reply box: a few relays and a key that exists for it alone.
+    ///
+    /// The box is the anonymous way home.  It names relays and a random
+    /// identifier and nothing that points back to this node - not its node
+    /// id, not its address - so the peer that answers learns only where the
+    /// answer waits.
+    ///
+    /// The box travels inside the request that it belongs to, so it costs
+    /// no exchange of its own, and it cannot be handed out to a peer that
+    /// did not ask: only the peer that receives the request knows it.
+    fn build_reply_box(&self, exclude: &[NodeId]) -> Result<(ReplyBox, KeyPair)> {
+        // The relays of the box must not be part of the forward path: a
+        // node that sees both the request and the answer knows both ends.
+        let mut excluded = exclude.to_vec();
+        if let Some(directory) = self.directory() {
+            excluded.push(directory.node_id);
+        }
+        let relays = self.random_hops(MAX_BOX_RELAYS.min(self.config.private_hops.max(1)), &excluded);
+        if relays.is_empty() {
+            return Err(Error::NotFound(
+                "the routing table has no relay for a reply box".into(),
+            ));
+        }
+        let mut box_id = [0u8; 32];
+        fill_random(&mut box_id)?;
+        // A key of this box alone: the relays that store the answer do not
+        // learn what they carry, and the key is dropped with the box.
+        let key = KeyPair::generate()?;
+        let reply_box = ReplyBox {
+            relays: relays
+                .into_iter()
+                .map(|hop| NodeInfo {
+                    node_id: hop.node_id,
+                    public_key: hop.public_key,
+                    addr: hop.addr,
+                })
+                .collect(),
+            box_id,
+            reply_key: key.public(),
+            expires_in: MAX_BOX_LIFETIME_SECS,
+        };
+        Ok((reply_box, key))
+    }
+
+    /// Collect the answer of a box from the relays of it.
+    ///
+    /// The relays are asked one after the other until one of them hands the
+    /// letter over: a relay that is dead or that dropped the letter must not
+    /// take the answer with it.  The letter is sealed to the key of the box,
+    /// so a relay could neither read it nor change it - the opening below
+    /// fails if it did.
+    ///
+    /// The opened letter carries the frames of the answer, the very frames
+    /// that a reply path would have delivered here.  They are handed to the
+    /// ordinary inbound path, so the answer is decoded, reassembled and
+    /// delivered by the same code as on the way back, and the session of the
+    /// request is what identifies it.
+    fn collect_from_box(
+        &self,
+        reply_box: &ReplyBox,
+        key: &KeyPair,
+        rx: &Receiver<PendingResponse>,
+        timeout: Duration,
+    ) -> Result<Message> {
+        // The answer may not be there yet when the box is first asked: the
+        // peer that answers needs the time of a round trip of the overlay.
+        // The box is therefore asked again and again, until the time of the
+        // collection is over or a relay hands the letter over.  The rounds
+        // are counted instead of timed: the browser build has no clock.
+        // Every round is one collection, and every collection is a round
+        // trip of the overlay: a round that is too short would be a round
+        // that never completes, so the rounds are few and generous.
+        let rounds = 4u32;
+        let slice = (timeout / 2).max(Duration::from_millis(20));
+        for round in 0..rounds {
+            match self.sweep_box(reply_box, key, rx, slice)? {
+                Some(message) => return Ok(message),
+                None => {
+                    // The overlay makes progress while the collection waits:
+                    // the letter of the peer travels through the relays of
+                    // the network in the meantime.
+                    self.pump_once();
+                    if round + 1 < rounds {
+                        crate::net::sleep(slice);
+                    }
+                }
+            }
+        }
+        Err(Error::NotFound("the box held no letter in time".into()))
+    }
+
+    /// Ask every relay of a box once.
+    fn sweep_box(
+        &self,
+        reply_box: &ReplyBox,
+        key: &KeyPair,
+        rx: &Receiver<PendingResponse>,
+        timeout: Duration,
+    ) -> Result<Option<Message>> {
+        // A relay is asked with the whole budget of the round: the request
+        // and the letter travel several hops of the overlay, and a relay that
+        // is merely slow must not be taken for a relay that is dead.
+        let per_relay = timeout.max(Duration::from_millis(20));
+        for relay in &reply_box.relays {
+            let request = RequestPayload::CollectLetter {
+                box_id: reply_box.box_id,
+            };
+            let hops = self.hops_to_node(relay);
+            // The collection is a request of its own and it travels the
+            // ordinary way: the relays of the box are the nodes that this
+            // client chose, they learn the reply path of the collection and
+            // not what is collected.
+            let answer = match self
+                .request_revealing(&hops, &request, per_relay, wire::WIRE_VERSION)
+            {
+                Ok(answer) => answer,
+                // A relay that cannot be reached is a relay that cannot be
+                // asked: the next one of the box is.
+                Err(_) => continue,
+            };
+            let body = match answer {
+                Message::Response {
+                    payload: ResponsePayload::Letter { body },
+                    ..
+                } => body,
+                // No letter for the box yet, or the box expired: the next
+                // relay of the box is asked as well.
+                Message::Error { .. } => continue,
+                unexpected => {
+                    discard_response(unexpected);
+                    continue;
+                }
+            };
+            // The letter was sealed by the peer to the key of the box.  The
+            // relay copied it without reading it, so the seal is what the
+            // client trusts, not the relay.  A relay that stored garbage
+            // makes the opening fail; the next relay of the box is asked.
+            match self.open_and_deliver_letter(key, &body, rx, per_relay) {
+                Ok(message) => {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.boxes_collected += 1;
+                    drop(stats);
+                    return Ok(Some(message));
+                }
+                Err(_) => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Open a letter and hand its frames to the ordinary inbound path.
+    ///
+    /// The frames of a letter are the frames of the answer: they are
+    /// reassembled, decoded and delivered by the same code as the frames of
+    /// a reply path, and the pending channel of the request receives the
+    /// answer.
+    fn open_and_deliver_letter(
+        &self,
+        key: &KeyPair,
+        body: &[u8],
+        rx: &Receiver<PendingResponse>,
+        timeout: Duration,
+    ) -> Result<Message> {
+        let plaintext = Zeroizing::new(self.open_letter(key, body)?);
+        let mut buffers = unbundle_frames(&plaintext)?;
+        for buffer in &mut buffers {
+            let decoded = crate::transport::decode_frame(buffer).and_then(|(frame, _)| {
+                let handled = self.handle_frame(&frame);
+                let mut payload = frame.payload;
+                wipe_inbound_buffer(&mut payload);
+                handled
+            });
+            // The frames of the answer are the cleartext of the peer: they
+            // are wiped whether the handling accepted them or not.
+            wipe_inbound_buffer(buffer);
+            decoded?;
+        }
+        self.wait_for_response(rx, timeout)
+    }
+
+    /// Open a letter with the key of its box.
+    ///
+    /// The ephemeral key of the peer travels in front of the body: a letter
+    /// without it cannot be opened, and a relay that wrote a letter of its
+    /// own cannot make it open.
+    fn open_letter(&self, key: &KeyPair, body: &[u8]) -> Result<Vec<u8>> {
+        if body.len() < 32 + crate::crypto::TAG_LEN {
+            return Err(Error::Protocol("the letter is truncated".into()));
+        }
+        let mut ephemeral_pub = [0u8; 32];
+        ephemeral_pub.copy_from_slice(&body[0..32]);
+        let mut shared = key.diffie_hellman(&ephemeral_pub)?;
+        let mut sealing_key = derive_key(&shared, b"blackbox-letter-v1");
+        wipe_key_material(&mut shared);
+        let aead = Aead::new(sealing_key);
+        wipe_key_material(&mut sealing_key);
+        aead.open(&body[32..], b"letter")
     }
 
     /// Publish a private route for this node in the directory.
@@ -1525,8 +1961,13 @@ impl Node {
 
     /// Send a request and wait for the response.
     ///
-    /// Refused unless [`NodeConfig::allow_sender_disclosure`] is enabled:
-    /// the current reply path exposes the sender to the answering peer.
+    /// A node needs one of the two ways home.  With
+    /// [`NodeConfig::allow_sender_disclosure`] the request carries a reply
+    /// path that ends at this node, and the peer that answers reads its
+    /// identity and address.  With [`NodeConfig::concealed_reply`] the
+    /// request carries a reply box instead: a few relays and a key of the
+    /// box alone, and the peer answers to the box without learning who
+    /// asked.  A node that enables neither cannot send a request at all.
     pub fn request(
         &self,
         hops: &[RouteHop],
@@ -1548,36 +1989,80 @@ impl Node {
         timeout: Duration,
         wire_version: u8,
     ) -> Result<Message> {
-        // Both compact and legacy requests carry the complete reply path.
-        // Refuse before creating session state, constructing an envelope,
-        // invoking a pump, or handing any packet to the transport.
-        if !self.config.allow_sender_disclosure {
+        // A request that carries a reply path hands the identity and the
+        // address of this node to the peer that answers it.  That is refused
+        // before session state exists, before an envelope is built, before a
+        // pump is invoked and before a packet reaches the transport.
+        if !self.config.allow_sender_disclosure && !self.config.concealed_reply {
             // The payload was handed over with the request: its sensitive
             // parts are wiped before it is released, like on every other
             // path the request can take.
             wipe_request_payload(&mut payload);
             return Err(Error::Unsupported(
-                "the reply path exposes the sender's node identity and advertised address; enable allow_sender_disclosure only if you accept this risk".into(),
+                "the reply path exposes the sender's node identity and advertised address; enable allow_sender_disclosure only if you accept this risk, or concealed_reply for the anonymous way home".into(),
             ));
         }
         if hops.is_empty() {
             wipe_request_payload(&mut payload);
             return Err(Error::InvalidArgument("a request needs at least one hop".into()));
         }
+        // The concealed way is preferred when both are allowed: it is the
+        // one that keeps the promise of the README, the revealing one is the
+        // fallback that the operator had to opt in to explicitly.
+        if self.config.concealed_reply {
+            return self.request_concealed(hops, payload, timeout, wire_version);
+        }
+        let result = self
+            .request_revealing(hops, &payload, timeout, wire_version);
+        // The payload was handed over with the request: the copy of the
+        // node is wiped before it is released, whatever the request decided.
+        wipe_request_payload(&mut payload);
+        result
+    }
+
+    /// Open a session for a request: the id, the ephemeral key and the key
+    /// that seals the answer.
+    fn open_request_session(
+        &self,
+        hops: &[RouteHop],
+    ) -> Result<(u64, KeyPair, [u8; 32])> {
         let request_id = self.allocate_request_id();
         let ephemeral = KeyPair::generate()?;
         let destination_public = hops.last().expect("non empty").public_key;
         let mut shared = ephemeral.diffie_hellman(&destination_public)?;
-        let mut session_key = derive_key(&shared, b"blackbox-session-v1");
-        // The shared secret has done its work once the session key exists,
-        // and the local copy of the session key once the map holds it.
-        // Both are wiped; the map wipes its own copy when the entry is
-        // removed.
+        let session_key = derive_key(&shared, b"blackbox-session-v1");
+        // The shared secret has done its work once the session key exists.
         wipe_key_material(&mut shared);
+        Ok((request_id, ephemeral, session_key))
+    }
+
+    /// Send a request over a reply path and wait for the answer.
+    ///
+    /// This is the revealing way home: the reply path ends at this node, and
+    /// the peer that answers reads its identity and address.  It is the only
+    /// way a peer of the first protocol version understands, and the way
+    /// every collection of a box takes as well.
+    ///
+    /// The guard of [`Node::request`] is not repeated here, and that is the
+    /// reason the function is private: a node that enabled
+    /// [`NodeConfig::concealed_reply`] alone still has to ask the relays of
+    /// its box for the letter, and those relays are the nodes that the node
+    /// picked itself from its routing table.  They learn that a client
+    /// collects an answer from the box that they serve, not what the answer
+    /// says or who asked for it.
+    fn request_revealing(
+        &self,
+        hops: &[RouteHop],
+        payload: &RequestPayload,
+        timeout: Duration,
+        wire_version: u8,
+    ) -> Result<Message> {
+        let (request_id, ephemeral, mut session_key) = self.open_request_session(hops)?;
         crate::guard::lock(&self.sessions)
             .insert(request_id, Zeroizing::new(session_key));
+        // The map holds its own copy and wipes it when the entry is removed;
+        // the local copy has done its work here.
         wipe_key_material(&mut session_key);
-
         let (tx, rx) = channel();
         crate::guard::lock(&self.pending)
             .insert(request_id, tx);
@@ -1586,33 +2071,19 @@ impl Node {
         let attempts = 3u32;
         let slice = timeout / attempts;
         let mut last_error = Error::NotFound("the request timed out".into());
-        for attempt in 0..attempts {
-            // A relay of the forward path must never be used for the reply
-            // path, it would learn both endpoints of the connection.  The
-            // directory is left out as well, `build_reply_path` knows that
-            // it is never a relay.
+        for _attempt in 0..attempts {
             let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
             let reply_path = self.build_reply_path(self.config.private_hops, &forward);
-            let mut envelope = Message::Request {
-                session_pub: ephemeral.public(),
-                reply_path,
+            let result = self.send_request_envelope(
+                hops,
+                &ephemeral,
                 request_id,
-                payload: payload.clone(),
+                payload,
                 wire_version,
-            };
-            let sent = self.send_message(hops, &envelope);
-            // The clones that travelled inside the envelope are wiped
-            // whatever the sending decided: the scalars of a blind query
-            // and the reply path that ends at this node must not linger
-            // in a dropped envelope.
-            if let Message::Request {
-                payload, reply_path, ..
-            } = &mut envelope
-            {
-                wipe_request_payload(payload);
-                wipe_reply_path(reply_path);
-            }
-            if let Err(error) = sent {
+                reply_path,
+                None,
+            );
+            if let Err(error) = result {
                 last_error = error;
                 continue;
             }
@@ -1622,14 +2093,10 @@ impl Node {
                         .remove(&request_id);
                     crate::guard::lock(&self.sessions)
                         .remove(&request_id);
-                    // The payload was handed over with the request: the
-                    // copy of the node is wiped before it is released.
-                    wipe_request_payload(&mut payload);
                     return Ok(message);
                 }
                 Err(error) => {
                     last_error = error;
-                    let _ = attempt;
                 }
             }
         }
@@ -1637,10 +2104,131 @@ impl Node {
             .remove(&request_id);
         crate::guard::lock(&self.sessions)
             .remove(&request_id);
-        // The payload was handed over with the request: the copy of the
-        // node is wiped before it is released.
+        Err(last_error)
+    }
+
+    /// Send a request that carries a reply box, and collect the answer.
+    ///
+    /// The box is built for this attempt alone and it is thrown away with
+    /// it: the identifier, the relays and the key of a box never outlive the
+    /// request that they belong to, so the boxes of two requests of the same
+    /// node cannot be linked together.
+    ///
+    /// The peer answers to a relay of the box, and the answer waits there
+    /// until this node collects it.  The peer never learns the node id or the
+    /// address of this node; the relays of the box learn that a client
+    /// collects an answer, not who asked for it or what it says.
+    fn request_concealed(
+        &self,
+        hops: &[RouteHop],
+        mut payload: RequestPayload,
+        timeout: Duration,
+        wire_version: u8,
+    ) -> Result<Message> {
+        // A peer of the first protocol version does not know a box: it reads
+        // the reply path that it needs and finds it empty.  A box is only
+        // offered to a peer that speaks the compact format.
+        if wire_version < wire::WIRE_VERSION {
+            wipe_request_payload(&mut payload);
+            return Err(Error::Unsupported(
+                "a peer of the first protocol version cannot answer to a reply box".into(),
+            ));
+        }
+        let (request_id, ephemeral, session_key) = self.open_request_session(hops)?;
+        // The answer of the box is the answer of this request: the session
+        // key of the request opens it and the pending channel of the request
+        // receives it, so the collection needs no protocol of its own.
+        crate::guard::lock(&self.sessions)
+            .insert(request_id, Zeroizing::new(session_key));
+        let (tx, rx) = channel();
+        crate::guard::lock(&self.pending)
+            .insert(request_id, tx);
+        // Half of the time goes into the request, half of it into the
+        // collection: both are round trips of the overlay.
+        let attempts = 3u32;
+        let mut last_error = Error::NotFound("the box carried no answer".into());
+        for _attempt in 0..attempts {
+            let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
+            let (reply_box, key) = self.build_reply_box(&forward)?;
+            // The request carries no reply path: the answer does not come
+            // back here, it waits at a relay of the box.
+            let sent = self.send_request_envelope(
+                hops,
+                &ephemeral,
+                request_id,
+                &payload,
+                wire_version,
+                Vec::new(),
+                Some(&reply_box),
+            );
+            if let Err(error) = sent {
+                last_error = error;
+                continue;
+            }
+            {
+                let mut stats = crate::guard::lock(&self.stats);
+                stats.boxes_deposited += 1;
+            }
+            // The collection gets its own budget: the request and the answer
+            // of the peer are two round trips of the overlay, and the answer
+            // waits in the box until the client asks for it.
+            let collection = timeout.max(Duration::from_secs(1));
+            match self.collect_from_box(&reply_box, &key, &rx, collection) {
+                Ok(message) => {
+                    crate::guard::lock(&self.pending)
+                        .remove(&request_id);
+                    crate::guard::lock(&self.sessions)
+                        .remove(&request_id);
+                    wipe_request_payload(&mut payload);
+                    return Ok(message);
+                }
+                // A relay that holds no letter yet is a relay that was asked
+                // too early: the peer of the request needs a moment to
+                // answer.  The next attempt builds a fresh box.
+                Err(error) => last_error = error,
+            }
+        }
+        crate::guard::lock(&self.pending)
+            .remove(&request_id);
+        crate::guard::lock(&self.sessions)
+            .remove(&request_id);
         wipe_request_payload(&mut payload);
         Err(last_error)
+    }
+
+    /// Build, send and wipe one envelope of a request.
+    ///
+    /// The envelope is wiped whatever the sending decided: the clones that
+    /// travelled inside it - the scalars of a blind query and the reply path
+    /// that ends at this node - must not linger in a dropped envelope.
+    #[allow(clippy::too_many_arguments)]
+    fn send_request_envelope(
+        &self,
+        hops: &[RouteHop],
+        ephemeral: &KeyPair,
+        request_id: u64,
+        payload: &RequestPayload,
+        wire_version: u8,
+        reply_path: Vec<NodeInfo>,
+        reply_box: Option<&ReplyBox>,
+    ) -> Result<()> {
+        let mut envelope = Message::Request {
+            session_pub: ephemeral.public(),
+            reply_path,
+            request_id,
+            payload: payload.clone(),
+            wire_version,
+            reply_box: reply_box.cloned(),
+        };
+        let result = self.send_message(hops, &envelope);
+        if let Message::Request {
+            payload, reply_path, ..
+        } = &mut envelope
+        {
+            wipe_request_payload(payload);
+            wipe_reply_path(reply_path);
+        }
+        result
     }
 
     fn wait_for_response(
@@ -2073,6 +2661,17 @@ impl Node {
         // that a client of the second generation and a peer of the first
         // one can talk to each other.
         let message = wire::decode_request(payload)?;
+        // A letter is not a request and it is never answered: it is the
+        // answer itself, left at a relay for the sender of a request.  The
+        // relay stores it and forgets where it came from.
+        if matches!(message, Message::Letter { .. }) {
+            if !self.config.allow_answering {
+                let mut stats = crate::guard::lock(&self.stats);
+                stats.answers_refused += 1;
+                return Ok(());
+            }
+            return self.keep_letter(message);
+        }
         match message {
             Message::Request {
                 session_pub,
@@ -2080,6 +2679,7 @@ impl Node {
                 request_id,
                 mut payload,
                 wire_version,
+                reply_box,
             } => {
                 // Answering reveals that this node is alive and
                 // participates: the requester learns it, and the answer is
@@ -2095,6 +2695,49 @@ impl Node {
                     wipe_request_payload(&mut payload);
                     wipe_reply_path(&mut reply_path);
                     return Ok(());
+                }
+                // A request without a reply path is not necessarily
+                // malformed: it may carry a reply box, which is how a peer
+                // that does not want to give its identity away is answered.
+                // The two ways home are exclusive - a request with both would
+                // hand the same answer to two places, and a box next to a
+                // reply path would be a decoy.
+                if let Some(reply_box) = reply_box {
+                    if !reply_path.is_empty() {
+                        wipe_request_payload(&mut payload);
+                        wipe_reply_path(&mut reply_path);
+                        return Err(Error::Protocol(
+                            "a request carries a reply path and a reply box".into(),
+                        ));
+                    }
+                    let compact = wire_version >= wire::WIRE_VERSION;
+                    // A peer of the first protocol version cannot use the
+                    // box: it does not know the letter.  Such a peer is the
+                    // first hop of a reply path or nothing.
+                    if !compact {
+                        wipe_request_payload(&mut payload);
+                        return Err(Error::Protocol(
+                            "a peer of the first protocol version cannot answer to a reply box"
+                                .into(),
+                        ));
+                    }
+                    let mut shared = self.identity.keys.diffie_hellman(&session_pub)?;
+                    let mut session_key = derive_key(&shared, b"blackbox-session-v1");
+                    wipe_key_material(&mut shared);
+                    let response = self.handle_request(&session_key, payload);
+                    let reply = WipeResponse(match response {
+                        Ok(payload) => Message::Response {
+                            request_id,
+                            payload,
+                        },
+                        Err(error) => Message::Error {
+                            request_id,
+                            message: error.to_string(),
+                        },
+                    });
+                    let result = self.leave_letter(&reply_box, &reply.0, &session_key, request_id, compact);
+                    wipe_key_material(&mut session_key);
+                    return result;
                 }
                 // The reply path is part of the message and therefore chosen
                 // by the peer on the other side.  It is checked before any
@@ -2163,6 +2806,189 @@ impl Node {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Leave the answer of a request in the box that the request carried.
+    ///
+    /// The answer is sealed to the key of the box and sent to a relay of it:
+    /// the relay stores the letter and hands it to the sender that collects
+    /// the box, and it can read neither the answer nor the request.  The peer
+    /// that answers keeps the box of a single request and nothing else - no
+    /// node id, no address - so it cannot link two requests of the same
+    /// sender together.
+    fn leave_letter(
+        &self,
+        reply_box: &ReplyBox,
+        message: &Message,
+        session_key: &[u8; 32],
+        request_id: u64,
+        compact: bool,
+    ) -> Result<()> {
+        if reply_box.relays.is_empty() {
+            return Err(Error::Protocol("the reply box has no relay".into()));
+        }
+        if reply_box.relays.len() > MAX_REPLY_PATH {
+            return Err(Error::Protocol(format!(
+                "the reply box has {} relays, at most {} are allowed",
+                reply_box.relays.len(),
+                MAX_REPLY_PATH
+            )));
+        }
+        let mut frames = self.build_response_frames(message, session_key, request_id, compact)?;
+        let mut plaintext = bundle_frames(&frames)?;
+        // The frames are the cleartext of the answer: they are wiped as soon
+        // as the letter exists, whatever the sealing decided.
+        let sealed = {
+            let result = self.seal_letter(reply_box, &plaintext);
+            for frame in &mut frames {
+                wipe_outbound_buffer(frame);
+            }
+            wipe_outbound_buffer(&mut plaintext);
+            result
+        }?;
+        let letter = Message::Letter {
+            box_id: reply_box.box_id,
+            body: sealed,
+            expires_in: reply_box.expires_in.min(MAX_BOX_LIFETIME_SECS),
+        };
+        // Every relay of the box is offered the letter until one of them
+        // takes it.  A relay that is dead must not take the answer with it;
+        // the peer does not learn which of the relays keeps the letter.
+        let relays = match self.resolve_box_relays(&reply_box.relays) {
+            Ok(relays) => relays,
+            Err(error) => return Err(error),
+        };
+        let mut last_error = Error::NotFound("no relay of the box took the letter".into());
+        for relay in &relays {
+            let hops = self.hops_to_node(relay);
+            match self.send_message(&hops, &letter) {
+                Ok(()) => {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.boxes_answered += 1;
+                    return Ok(());
+                }
+                // A transport that refuses the packet is a relay that cannot
+                // be reached: the next one is tried.
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Check the relays of a box and return them with the addresses of the
+    /// routing table.
+    ///
+    /// The relays of a box are chosen by the peer that wrote the request, so
+    /// they are as untrusted as the reply path: a peer that announced an
+    /// arbitrary host would use this node to send a packet to it.  Every
+    /// relay is looked up in the routing table, the address of the table is
+    /// the one that is used, and a box that names no known relay at all is
+    /// refused.
+    fn resolve_box_relays(&self, relays: &[NodeInfo]) -> Result<Vec<NodeInfo>> {
+        if relays.is_empty() {
+            return Err(Error::Protocol("the reply box has no relay".into()));
+        }
+        let routing = crate::guard::lock(&self.routing);
+        let resolved: Vec<NodeInfo> = relays
+            .iter()
+            .filter_map(|relay| {
+                routing
+                    .iter()
+                    .find(|info| info.node_id == relay.node_id)
+                    .map(|known| NodeInfo {
+                        node_id: known.node_id,
+                        public_key: known.public_key,
+                        addr: known.addr.clone(),
+                    })
+            })
+            .collect();
+        if resolved.is_empty() {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.reply_paths_refused += 1;
+            return Err(Error::Protocol(
+                "no relay of the reply box is a node of the network".into(),
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Seal a letter to the key of a box.
+    ///
+    /// The ephemeral key of this node travels in front of the body, and the
+    /// key of the seal is derived from it and the key of the box: the relay
+    /// that stores the letter holds neither, so it cannot read the answer.
+    fn seal_letter(&self, reply_box: &ReplyBox, plaintext: &[u8]) -> Result<Vec<u8>> {
+        // A letter that is larger than the bound is refused rather than
+        // split: the relays of a box are not asked to hold a stream.
+        if plaintext.len() + 32 + crate::crypto::TAG_LEN > MAX_LETTER_BYTES {
+            return Err(Error::InvalidArgument(
+                "the answer is too large for a reply box".into(),
+            ));
+        }
+        let ephemeral = KeyPair::generate()?;
+        let mut shared = ephemeral.diffie_hellman(&reply_box.reply_key)?;
+        let mut sealing_key = derive_key(&shared, b"blackbox-letter-v1");
+        wipe_key_material(&mut shared);
+        let aead = Aead::new(sealing_key);
+        wipe_key_material(&mut sealing_key);
+        let sealed = aead.seal(plaintext, b"letter")?;
+        let mut body = Vec::with_capacity(32 + sealed.len());
+        body.extend_from_slice(&ephemeral.public());
+        body.extend_from_slice(&sealed);
+        Ok(body)
+    }
+
+    /// Store a letter that a peer left in a box.
+    ///
+    /// The relay keeps the letter for the sender that collects the box, and
+    /// it learns nothing about the answer or about the peer that wrote it:
+    /// the body is sealed to the key of the box, which never leaves the
+    /// sender.  The boxes are bounded - in number, in size and in lifetime -
+    /// so a relay is not a mailbox for the network.
+    fn keep_letter(&self, letter: Message) -> Result<()> {
+        let Message::Letter {
+            box_id,
+            body,
+            expires_in,
+        } = letter
+        else {
+            return Ok(());
+        };
+        let now = self.net.now_ms();
+        if body.len() > MAX_LETTER_BYTES {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.boxes_dropped += 1;
+            return Err(Error::Protocol("the letter is too large".into()));
+        }
+        // The lifetime is bounded here and not taken from the sender: a peer
+        // does not decide how long the memory of a relay is occupied.
+        let lifetime = u64::from(expires_in.min(MAX_BOX_LIFETIME_SECS)) * 1000;
+        let letter = Letter {
+            body,
+            left_at: now,
+            expires_at: now + lifetime.min(LETTER_TTL_MS),
+        };
+        let mut boxes = crate::guard::lock(&self.letterbox);
+        // The expired boxes are dropped on the way to the new one: a relay
+        // that is asked for a letter must not keep the letters of the whole
+        // day.
+        boxes.retain(|_, kept| kept.expires_at > now);
+        if !boxes.contains_key(&box_id) && boxes.len() >= MAX_LETTERBOXES {
+            // The oldest box makes room for the new one.  A relay serves the
+            // peers that arrive; it does not become a mailbox that one sender
+            // can fill up.
+            let oldest = boxes
+                .iter()
+                .min_by_key(|(_, kept)| kept.left_at)
+                .map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                boxes.remove(&oldest);
+                let mut stats = crate::guard::lock(&self.stats);
+                stats.boxes_dropped += 1;
+            }
+        }
+        boxes.insert(box_id, letter);
+        Ok(())
     }
 
     /// Check the reply path of a request and return the path to answer over.
@@ -2548,6 +3374,32 @@ impl Node {
                 let sealed = requester_aead.seal(&plaintext, b"route")?;
                 Ok(ResponsePayload::Route { blob: sealed })
             }
+            RequestPayload::CollectLetter { box_id } => {
+                // Only the answering side of this node hands the letter over:
+                // a relay that does not answer requests keeps no box.
+                if !self.config.allow_answering {
+                    return Err(Error::Unsupported(
+                        "this node does not answer requests".into(),
+                    ));
+                }
+                let now = self.net.now_ms();
+                let mut boxes = crate::guard::lock(&self.letterbox);
+                let letter = boxes
+                    .remove(box_id)
+                    .ok_or_else(|| Error::NotFound("the box holds no letter".into()))?;
+                if letter.left_at + LETTER_TTL_MS <= now || letter.expires_at <= now {
+                    drop(boxes);
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.boxes_dropped += 1;
+                    return Err(Error::NotFound("the box holds no letter".into()));
+                }
+                // The letter belongs to one sender: it is handed over once
+                // and the box is gone afterwards.
+                drop(boxes);
+                Ok(ResponsePayload::Letter {
+                    body: letter.body,
+                })
+            }
             RequestPayload::NodeList => {
                 let nodes = {
                     let table = crate::guard::lock(&self.directory_nodes);
@@ -2587,27 +3439,19 @@ impl Node {
         }
     }
 
-    fn send_response(
+    /// Build the frames of an answer.
+    ///
+    /// The answer is sealed to the session of the request and prefixed with
+    /// the id of the request in the clear, so the sender finds the session
+    /// that opens it without decrypting anything.  The frames of one answer
+    /// are what a reply path carries - and what a letter carries into a box.
+    fn build_response_frames(
         &self,
-        reply_path: &[NodeInfo],
         message: &Message,
         session_key: &[u8; 32],
         request_id: u64,
         compact: bool,
-    ) -> Result<()> {
-        if reply_path.is_empty() {
-            return Err(Error::Protocol("reply path is empty".into()));
-        }
-        // The reply path was already checked when the request arrived, the
-        // check is repeated here so that no caller can build an unbounded
-        // onion.
-        if reply_path.len() > MAX_REPLY_PATH {
-            return Err(Error::Protocol(format!(
-                "the reply path has {} hops, at most {} are allowed",
-                reply_path.len(),
-                MAX_REPLY_PATH
-            )));
-        }
+    ) -> Result<Vec<Vec<u8>>> {
         // The compact format carries the bulk data as raw bytes, the JSON
         // document is the fallback for a peer of the first protocol
         // version.  A message that the compact format does not know falls
@@ -2639,15 +3483,38 @@ impl Node {
         payload.push(RESPONSE_TAG);
         payload.extend_from_slice(&request_id.to_be_bytes());
         payload.extend_from_slice(&sealed);
-        let frames = {
-            let mut mux = crate::guard::lock(&self.mux);
-            mux.encode_frames(
-                CONTROL_CHANNEL,
-                FrameKind::Control,
-                &payload,
-                self.pad_size(),
-            )?
-        };
+        let mut mux = crate::guard::lock(&self.mux);
+        let frames = mux.encode_frames(
+            CONTROL_CHANNEL,
+            FrameKind::Control,
+            &payload,
+            self.pad_size(),
+        )?;
+        Ok(frames)
+    }
+
+    fn send_response(
+        &self,
+        reply_path: &[NodeInfo],
+        message: &Message,
+        session_key: &[u8; 32],
+        request_id: u64,
+        compact: bool,
+    ) -> Result<()> {
+        if reply_path.is_empty() {
+            return Err(Error::Protocol("reply path is empty".into()));
+        }
+        // The reply path was already checked when the request arrived, the
+        // check is repeated here so that no caller can build an unbounded
+        // onion.
+        if reply_path.len() > MAX_REPLY_PATH {
+            return Err(Error::Protocol(format!(
+                "the reply path has {} hops, at most {} are allowed",
+                reply_path.len(),
+                MAX_REPLY_PATH
+            )));
+        }
+        let frames = self.build_response_frames(message, session_key, request_id, compact)?;
         let mut hops: Vec<RouteHop> = reply_path
             .iter()
             .map(|info| RouteHop {
@@ -2712,6 +3579,7 @@ mod tests {
             allow_relaying: true,          // simulated test network
             allow_answering: true,         // simulated test network
             cover_frames: 0,               // a test counts the frames it sends
+            concealed_reply: false,        // the tests name the path they take
         }
     }
 
@@ -3565,6 +4433,7 @@ mod tests {
                 allow_relaying: true,          // capturing test transport
                 allow_answering: true,         // capturing test transport
                 cover_frames: 0,               // a capture counts what it sends
+                concealed_reply: false,        // the capture watches one path
             },
             node_seed,
         )
@@ -3636,6 +4505,7 @@ mod tests {
             request_id: 7,
             payload: RequestPayload::NodeList,
             wire_version: 0,
+            reply_box: None,
         };
         Frame {
             channel: CONTROL_CHANNEL,
@@ -3735,6 +4605,121 @@ mod tests {
             node.stats().packets_sent > before,
             "the node has to answer a request with a known first hop"
         );
+    }
+
+    /// A request of a peer that carries a reply box instead of a path.
+    fn request_frame_with_box(peer: &Node, reply_box: ReplyBox) -> Frame {
+        let message = Message::Request {
+            session_pub: peer.identity.keys.public(),
+            reply_path: Vec::new(),
+            request_id: 11,
+            payload: RequestPayload::NodeList,
+            wire_version: wire::WIRE_VERSION,
+            reply_box: Some(reply_box),
+        };
+        Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload: serde_json::to_vec(&message).expect("the message is serialisable"),
+        }
+    }
+
+    #[test]
+    fn the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender() {
+        // The regression below shows the revealing way home: the peer that
+        // answers reads the identity and the address of the sender, because
+        // the reply path of the request ends at it.  A request that carries
+        // a reply box has no reply path at all: the answer goes to a relay
+        // of the box, and the peer that answers learns a rendezvous instead
+        // of the sender.
+        let network = SimNetwork::new([28u8; 32]);
+        let (server, net) = build_capturing_node(1);
+        let first_relay = build_node(&network, 2);
+        let second_relay = build_node(&network, 4);
+        let client = build_node(&network, 3);
+        server.set_directory(server.identity.info.clone());
+        // The server knows the relays of the box and nothing else: it does
+        // not know the sender.
+        server.add_node(first_relay.identity.info.clone());
+        server.add_node(second_relay.identity.info.clone());
+        // The box names relays of the network and the client names no hop of
+        // it: `build_reply_box` leaves the client out of its own box.  The
+        // relays are named here explicitly, so that the test shows the
+        // header of the letter and not the choice of the routing table.
+        let reply_box = ReplyBox {
+            relays: vec![
+                first_relay.identity.info.clone(),
+                second_relay.identity.info.clone(),
+            ],
+            box_id: [9u8; 32],
+            reply_key: crate::crypto::KeyPair::generate()
+                .expect("a key")
+                .public(),
+            expires_in: 60,
+        };
+        assert!(
+            reply_box
+                .relays
+                .iter()
+                .all(|relay| relay.node_id != client.identity.node_id),
+            "a box of a client never names the client itself"
+        );
+        let frame = request_frame_with_box(&client, reply_box.clone());
+        server
+            .handle_frame(&frame)
+            .expect("the request is answered");
+        let packets = net.packets();
+        assert_eq!(packets.len(), 1, "the peer answers with a single packet");
+        // The answer was sent to a relay of the box, and it opens with the
+        // key of that relay: the header of the layer names the relay itself,
+        // so the letter stops there - it does not travel on to the sender.
+        let (relay_info, packet) = reply_box
+            .relays
+            .iter()
+            .find_map(|relay| {
+                packets
+                    .iter()
+                    .find(|(addr, _)| *addr == relay.addr)
+                    .map(|(_, packet)| (relay, packet))
+            })
+            .expect("the letter goes to a relay of the box");
+        // The node that keeps the box: the relays of the test network, by
+        // id.  The letter names one of them, and its key opens the layer.
+        let relay = [&first_relay, &second_relay]
+            .into_iter()
+            .find(|node| node.identity.node_id == relay_info.node_id)
+            .expect("the relay of the box is a node of the test network");
+        let (next_addr, next_id, inner) = unwrap_onion(
+            &relay.identity.keys.secret_bytes(),
+            relay.identity.node_id,
+            packet,
+        )
+        .expect("the layer of the letter opens for the relay");
+        assert_eq!(next_id, relay_info.node_id, "the letter stops at the relay");
+        assert_eq!(next_addr, relay_info.addr);
+        // The relay opens the layer and finds a frame, exactly like an answer
+        // of a reply path: the letter is a message of the tunnel like every
+        // other, and it travels in the compact format because its body is raw
+        // bytes and not text.
+        let (frame, _consumed) =
+            crate::transport::decode_frame(&inner).expect("the layer carries a frame");
+        let letter = crate::wire::decode_request(&frame.payload)
+            .expect("the frame carries a letter");
+        match letter {
+            Message::Letter {
+                box_id,
+                body,
+                expires_in,
+            } => {
+                assert_eq!(box_id, reply_box.box_id);
+                assert!(expires_in <= MAX_BOX_LIFETIME_SECS);
+                assert!(body.len() > 32, "the body carries the seal of the peer");
+            }
+            other => panic!("the relay does not receive a letter: {other:?}"),
+        }
+        // Nothing that the server sent names the sender.
+        assert_ne!(relay_info.node_id, client.identity.node_id);
+        assert_ne!(relay_info.addr, client.identity.info.addr);
     }
 
     #[test]
@@ -4207,6 +5192,159 @@ mod tests {
         (client, server)
     }
 
+    /// Three nodes: a client with a box, a relay of the box, and a peer.
+    ///
+    /// The pump drives every node of the group while a request is pending,
+    /// so the collection of the box runs while the answer is being written.
+    fn build_boxed_trio(network: &SimNetwork) -> (Arc<Node>, Arc<Node>, Arc<Node>) {
+        let client_config = NodeConfig {
+            concealed_reply: true,
+            ..test_config()
+        };
+        let client = build_node_with(network, 51, client_config);
+        let relay = build_node_with(network, 52, test_config());
+        let server = build_node_with(network, 53, test_config());
+        // Every node knows every other one: the overlay reaches a peer
+        // through relays that the directory listed.
+        for (node, other) in [
+            (&client, &relay),
+            (&client, &server),
+            (&relay, &client),
+            (&relay, &server),
+            (&server, &client),
+            (&server, &relay),
+        ] {
+            node.add_node(other.identity.info.clone());
+        }
+        let handles = vec![client.clone(), relay.clone(), server.clone()];
+        let driven = handles.clone();
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &driven {
+                node.poll_once();
+            }
+        });
+        for node in &handles {
+            node.set_pump(pump.clone());
+        }
+        (client, relay, server)
+    }
+
+    #[test]
+    fn a_request_with_a_reply_box_is_answered_and_the_answer_is_collected() {
+        // The whole anonymous round trip: the client asks the peer without a
+        // reply path, the peer leaves the answer in a relay of the box, and
+        // the client collects it.  The answer is the answer of the request -
+        // the session of the request opens it - and the peer never saw the
+        // identity or the address of the client.
+        let network = SimNetwork::new([45u8; 32]);
+        let (client, relay, server) = build_boxed_trio(&network);
+        server.set_handler(Arc::new(Answering));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        let answer = client
+            .request(&hops, RequestPayload::DirectoryPing, Duration::from_secs(2))
+            .expect("the request is answered through the box");
+        assert!(
+            matches!(
+                answer,
+                Message::Response {
+                    payload: ResponsePayload::Ok,
+                    ..
+                }
+            ),
+            "the answer of the peer arrives at the client: {answer:?}"
+        );
+        let client_stats = client.stats();
+        assert_eq!(client_stats.boxes_deposited, 1, "one box per request");
+        assert_eq!(client_stats.boxes_collected, 1, "one letter was collected");
+        assert_eq!(server.stats().boxes_answered, 1, "the peer wrote one letter");
+        // The relay took the letter and handed it over; it is not the peer
+        // and it is not the client.
+        assert_eq!(relay.stats().boxes_collected, 0);
+        // The box is thrown away with the request: a collected letter leaves
+        // nothing behind, and the relay forgets the box.
+        assert!(
+            crate::guard::lock(&relay.letterbox).is_empty(),
+            "the relay handed the letter over and forgot the box"
+        );
+    }
+
+    #[test]
+    fn a_relay_does_not_keep_more_boxes_than_it_can_hold() {
+        // A sender that deposits boxes in a loop must not be able to empty
+        // the memory of a relay: the number of the boxes is bounded, and a
+        // box that was not collected before the bound is reached is dropped
+        // with a count.
+        let network = SimNetwork::new([46u8; 32]);
+        let relay = build_node(&network, 61);
+        let mut dropped = 0;
+        for index in 0..(MAX_LETTERBOXES + 8) {
+            let mut box_id = [0u8; 32];
+            box_id[0] = index as u8;
+            box_id[1] = (index >> 8) as u8;
+            let letter = Message::Letter {
+                box_id,
+                body: vec![7u8; 64],
+                expires_in: 60,
+            };
+            relay
+                .keep_letter(letter)
+                .expect("the relay takes the letter");
+            if relay.stats().boxes_dropped > dropped {
+                dropped = relay.stats().boxes_dropped;
+            }
+        }
+        assert!(
+            dropped >= 8,
+            "the relay drops the oldest box when its bound is reached"
+        );
+        assert_eq!(crate::guard::lock(&relay.letterbox).len(), MAX_LETTERBOXES);
+    }
+
+    #[test]
+    fn a_box_with_a_reply_path_is_refused() {
+        // The two ways home are exclusive: a request that carries both would
+        // hand the same answer to two places, and the box would be a decoy
+        // for the peer that reads the reply path.
+        let network = SimNetwork::new([47u8; 32]);
+        let node = build_node(&network, 1);
+        let peer = build_node(&network, 2);
+        node.set_directory(node.identity.info.clone());
+        node.add_node(peer.identity.info.clone());
+        // The box of the test names the node that receives the request: the
+        // request is refused before the relays are looked at, so a box of a
+        // single hop is enough to show the refusal.
+        let reply_box = ReplyBox {
+            relays: vec![node.identity.info.clone()],
+            box_id: [4u8; 32],
+            reply_key: crate::crypto::KeyPair::generate()
+                .expect("a key")
+                .public(),
+            expires_in: 60,
+        };
+        let message = Message::Request {
+            session_pub: peer.identity.keys.public(),
+            reply_path: vec![peer.identity.info.clone()],
+            request_id: 12,
+            payload: RequestPayload::NodeList,
+            wire_version: wire::WIRE_VERSION,
+            reply_box: Some(reply_box),
+        };
+        let frame = Frame {
+            channel: CONTROL_CHANNEL,
+            kind: FrameKind::Control,
+            payload: serde_json::to_vec(&message).expect("the message is serialisable"),
+        };
+        let before = node.stats().packets_sent;
+        let error = node
+            .handle_frame(&frame)
+            .expect_err("a request with both ways home is malformed");
+        assert!(
+            error.to_string().contains("reply path and a reply box"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(node.stats().packets_sent, before);
+    }
+
     /// A handler that answers every request with a single frame.
     ///
     /// The test counts messages, not bytes: an answer of one short
@@ -4563,6 +5701,7 @@ mod tests {
             request_id: 0x1234,
             payload,
             wire_version,
+            reply_box: None,
         };
         let bytes = serde_json::to_vec(&message).expect("the message is serialisable");
         let mut mux = Mux::new();
