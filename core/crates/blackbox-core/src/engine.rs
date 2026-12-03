@@ -1550,8 +1550,95 @@ impl Engine {
         }
     }
 
+    /// Take a content that this node publishes into the list of transfers.
+    ///
+    /// The publisher of a content holds the bytes already, so its own client
+    /// is a peer of that content at once: the descriptor is the one it
+    /// announced, and every chunk is complete.  This is not a shortcut of
+    /// the anonymity of a transfer - the bytes are the caller's own - it is
+    /// what makes the publishing path usable: a user who publishes a file
+    /// sees it in the list and serves it, and the client does not send a
+    /// request over a private route that points at itself, which the route
+    /// check of the transport refuses for good reason.
+    ///
+    /// The chunks are written into the blinded store like the chunks of any
+    /// other transfer, under the key that the secret of the content derives:
+    /// a publication is not kept in a second place with a second layout, and
+    /// the export of it works like the export of any other content.
+    ///
+    /// Returns `false` when the content is not one of the served contents.
+    fn adopt_own_content(&self, id: &str) -> Result<bool> {
+        let (secret, hash) = {
+            let torrents = crate::guard::lock(&self.torrents);
+            match torrents.iter().find(|item| item.status.id == id) {
+                Some(entry) => (entry.magnet.secret, entry.magnet.info_hash),
+                None => return Err(Error::NotFound("unknown torrent".into())),
+            }
+        };
+        let content = {
+            let served = crate::guard::lock(&*self.provider);
+            match served.get(&hash) {
+                Some(content) => content.clone(),
+                None => return Ok(false),
+            }
+        };
+        if secret == [0u8; crate::torrent::SECRET_LEN] {
+            // A link without the secret is a search result: the publisher
+            // knows the secret, a client that found the title does not.
+            return Ok(false);
+        }
+        let descriptor = content.descriptor.clone();
+        let storage_key = crate::storage::storage_key(&secret);
+        self.store.store_descriptor(&storage_key, &descriptor)?;
+        let mut chunks = Vec::with_capacity(descriptor.chunks.len());
+        let size = descriptor.chunk_size.max(1) as usize;
+        for chunk in &descriptor.chunks {
+            let start = chunk.index as usize * size;
+            let end = start.saturating_add(chunk.len as usize).min(content.data.len());
+            if start >= content.data.len() || end > content.data.len() {
+                return Err(Error::Protocol(
+                    "the plan of the published content does not fit its bytes".into(),
+                ));
+            }
+            let entry = self
+                .store
+                .put_chunk(&storage_key, chunk.index, &content.data[start..end])?;
+            self.store.append_chunk_entry(&storage_key, &entry)?;
+            chunks.push(entry);
+        }
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let entry = torrents
+            .iter_mut()
+            .find(|item| item.status.id == id)
+            .ok_or_else(|| Error::NotFound("unknown torrent".into()))?;
+        entry.storage_key = Some(storage_key);
+        entry.descriptor = Some(descriptor.clone());
+        entry.completed = chunks.iter().map(|chunk| chunk.index).collect();
+        entry.chunks = chunks;
+        entry.status.name = descriptor.name.clone();
+        entry.status.size = descriptor.size;
+        entry.status.chunk_count = descriptor.chunk_count();
+        entry.status.completed = entry.completed.len() as u64;
+        entry.status.state = TorrentStateKind::Seeding;
+        entry.status.error = None;
+        Ok(true)
+    }
+
     /// The actual work of [`Engine::resolve_descriptor`].
     fn resolve_descriptor_inner(&self, id: &str) -> Result<TorrentStatus> {
+        // A content that this node serves is already here: the bytes of a
+        // publication are in the store of the served contents, and the
+        // transfer is complete from the first moment.  Asking the provider
+        // for them would be a request to this node over a private route
+        // that this node did not build for itself, and the answer of the
+        // route check is right: a node cannot use its own route.
+        if self.adopt_own_content(id)? {
+            return self
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .ok_or_else(|| Error::NotFound("unknown torrent".into()));
+        }
         let (magnet, provider_route, descriptor_id) = {
             let torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
