@@ -2143,31 +2143,6 @@ impl Node {
                 // The shared secret has done its work once the session key
                 // exists; the session key once the answer is sent.
                 wipe_key_material(&mut shared);
-                // A request that asks for chunks opens a session of the
-                // cover traffic of this node: the level of the session is
-                // compared with the frames that the answer needed, so the
-                // packet count of the answering side does not describe the
-                // transfer either.  A node without a cover setting keeps no
-                // session and skips this.
-                // The reply path is the route of the answer: the cover
-                // frames of the session travel it as well, so the count of
-                // the packets of an answer is levelled on the way back and
-                // not only on the way in.  The last hop of a resolved reply
-                // path is this node itself, and a route that ends where it
-                // starts is not a route.
-                let answer_hops: Vec<crate::transport::RouteHop> = reply_path
-                    .iter()
-                    .filter(|info| info.node_id != self.identity.node_id)
-                    .map(crate::transport::RouteHop::from)
-                    .collect();
-                // A request without a reply path reaches the node only over
-                // the direct way of a test: the answer travels back the way
-                // it came, and the cover frames follow its hops.
-                let levelled = self.config.cover_frames > 0
-                    && matches!(payload, RequestPayload::Chunk { .. });
-                if levelled {
-                    self.begin_session();
-                }
                 let response = self.handle_request(&session_key, payload);
                 let reply = WipeResponse(match response {
                     Ok(payload) => Message::Response {
@@ -2181,30 +2156,110 @@ impl Node {
                 });
                 let result =
                     self.send_response(&reply_path, &reply.0, &session_key, request_id, compact);
-                if levelled && result.is_ok() {
-                    // The cover frames follow the reply path of the request:
-                    // they are packets of this node over a route that the
-                    // requester chose, which is what an answer is.  The
-                    // cover is best effort - the answer is already on its
-                    // way, and a frame that cannot be built must not turn
-                    // it into an error.
-                    // Without a reply path the answer went back the way it
-                    // came: the hops of the requester are not known here,
-                    // so the cover frames follow the reply path if there is
-                    // one and the first known node of the network otherwise.
-                    let hops = if answer_hops.is_empty() {
-                        self.routing_table()
-                            .first()
-                            .map(crate::transport::RouteHop::from)
-                            .into_iter()
-                            .collect()
-                    } else {
-                        answer_hops
-                    };
-                    if !hops.is_empty() {
-                        let _ = self.close_session(&hops);
-                    }
+                wipe_key_material(&mut session_key);
+                let plaintext = Zeroizing::new(aead.open(
+                    &payload[RESPONSE_HEADER_LEN..], &request_id.to_be_bytes(),
+                )?);
+                // The answer is either a compact document or the JSON
+                // document of the first protocol version.  The first byte
+                // decides which one it is.
+                let message = wire::decode(&plaintext, request_id)?;
+                let sender = crate::guard::lock(&self.pending).remove(&request_id);
+                deliver_response(sender, message);
+                return Ok(());
+            }
+            // The response belongs to a request that was answered or that
+            // timed out long ago, it is dropped silently.
+            return Ok(());
+        }
+        // The request arrives either as a compact document or as the JSON
+        // document of the first protocol version.  Both are accepted, so
+        // that a client of the second generation and a peer of the first
+        // one can talk to each other.
+        let message = wire::decode_request(payload)?;
+        match message {
+            Message::Request {
+                session_pub,
+                mut reply_path,
+                request_id,
+                mut payload,
+                wire_version,
+            } => {
+                // Answering reveals that this node is alive and
+                // participates: the requester learns it, and the answer is
+                // a packet this node sends over a reply path the requester
+                // chose.  Without explicit permission the request is
+                // dropped silently and counted, before its reply path is
+                // even looked at.
+                if !self.config.allow_answering {
+                    let mut stats = crate::guard::lock(&self.stats);
+                    stats.answers_refused += 1;
+                    // The request is not answered: the node forgets who
+                    // asked, and the sensitive parts of the payload.
+                    wipe_request_payload(&mut payload);
+                    wipe_reply_path(&mut reply_path);
+                    return Ok(());
                 }
+                // The reply path is part of the message and therefore chosen
+                // by the peer on the other side.  It is checked before any
+                // work is done: the answer would have to be wrapped into one
+                // onion layer per hop, so an unbounded path is a way to
+                // burn the cpu of this node.  A request with such a path is
+                // malformed and is dropped without an answer.
+                if reply_path.len() > MAX_REPLY_PATH {
+                    // The request is malformed: the node forgets who
+                    // asked, and the sensitive parts of the payload.
+                    wipe_request_payload(&mut payload);
+                    wipe_reply_path(&mut reply_path);
+                    return Err(Error::Protocol(format!(
+                        "the reply path has {} hops, at most {} are allowed",
+                        reply_path.len(),
+                        MAX_REPLY_PATH
+                    )));
+                }
+                // The first hop of the reply path is where the answer
+                // starts, and it is the only hop of it that this node sends
+                // a packet to.  The peer on the other side chooses it, so a
+                // peer that announces a host that is not a node of the
+                // network would use this node to send a packet to an
+                // arbitrary address.
+                //
+                // The hop is therefore looked up in the routing table of
+                // this node, and the address of the table is the one that
+                // is used: the table is written by the directory, the
+                // message is written by the peer.  A hop that is not in the
+                // table is refused with a reason.
+                let mut reply_path = match self.resolve_reply_path(reply_path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        // The path itself was already wiped by the
+                        // refusal; the payload is wiped here.
+                        wipe_request_payload(&mut payload);
+                        return Err(error);
+                    }
+                };
+                // A peer that announces the compact format gets a compact
+                // answer, a peer of the first protocol version gets the
+                // JSON document it understands.
+                let compact = wire_version >= wire::WIRE_VERSION;
+                let mut shared = self.identity.keys.diffie_hellman(&session_pub)?;
+                let mut session_key = derive_key(&shared, b"blackbox-session-v1");
+                // The shared secret has done its work once the session key
+                // exists; the session key once the answer is sent.
+                wipe_key_material(&mut shared);
+                let response = self.handle_request(&session_key, payload);
+                let reply = WipeResponse(match response {
+                    Ok(payload) => Message::Response {
+                        request_id,
+                        payload,
+                    },
+                    Err(error) => Message::Error {
+                        request_id,
+                        message: error.to_string(),
+                    },
+                });
+                let result =
+                    self.send_response(&reply_path, &reply.0, &session_key, request_id, compact);
                 wipe_key_material(&mut session_key);
                 // The answer is on its way: the node forgets who asked.
                 wipe_reply_path(&mut reply_path);
@@ -4378,23 +4433,18 @@ mod tests {
     ///
     /// The client asks for `chunks` chunks in one round - that is one
     /// session of its cover traffic - and the provider answers every one of
-    /// them.  Both nodes have the same level, so both sides of the exchange
-    /// are levelled: what is returned is the count of the frames of the
-    /// whole overlay of the two nodes and the cover frames of both.
+    /// them.  What is returned is the count of the frames of the client and
+    /// the cover frames of the client.
     fn frames_of_a_chunk_round(
         chunks: u64,
         cover_frames: usize,
         payload: RequestPayload,
-    ) -> (u64, u64, u64) {
+    ) -> (u64, u64) {
         let network = SimNetwork::new([46u8; 32]);
         let config = NodeConfig {
             cover_frames,
             ..test_config()
         };
-        // The level of the session is the same on both sides: a provider
-        // that answers with a different level would land on a different
-        // grid, and the count of the exchange would describe the transfer
-        // through the side with the finer grid.
         let (client, server) = build_pair_with(&network, config.clone(), config);
         server.set_handler(Arc::new(Serving {
             chunk: vec![7u8; 16],
@@ -4408,71 +4458,59 @@ mod tests {
                 .request(&hops, payload.clone(), Duration::from_secs(2))
                 .expect("the request is answered");
         }
-        // The end of the session: the rest of it is cover traffic.
         client.close_session(&hops).expect("the session is closed");
         let client_stats = client.stats();
-        let server_stats = server.stats();
         assert_eq!(client_stats.messages_sent, chunks);
-        let frames = client_stats.emitted_frames + server_stats.emitted_frames;
         (
-            frames,
+            client_stats.emitted_frames,
             client_stats.cover_frames_sent,
-            server_stats.cover_frames_sent,
         )
     }
 
     #[test]
     fn a_round_of_chunks_is_one_session_of_cover_traffic() {
-        // Item 2.4, second half: the node filled its own session, but the
-        // engine never asked for it, so a transfer of two chunks and one of
-        // four chunks were different counts on the wire.
+        // Item 2.4, the half that the engine was missing: the node could fill
+        // a session, but a round of two chunks and a round of four chunks were
+        // different counts on the wire.
         //
         // A round of the engine asks for a batch, and a batch is at most
-        // `MAX_CHUNK_BATCH` chunks.  With a session of that width every
-        // round of the engine lands on the same count, and the difference is
-        // carried by cover frames.  Without the setting the count follows
-        // the round, which is what the client did before.
-        // The request that the round carries is a request for a chunk: the
-        // session of the answering side is the one of a provider.
+        // `MAX_CHUNK_BATCH` chunks.  With a session of that width every round
+        // of the engine lands on the same count, and the difference is carried
+        // by cover frames.  Without the setting the count follows the round,
+        // which is what the client did before.
         let request = |index: u64| RequestPayload::Chunk {
             index,
             proof: [0u8; 32],
             extra: Vec::new(),
         };
         let session = MAX_CHUNK_BATCH;
-        let (bare_one, _, _) = frames_of_a_chunk_round(1, 0, request(0));
-        let (bare_two, _, _) = frames_of_a_chunk_round(2, 0, request(0));
+        let (bare_one, _) = frames_of_a_chunk_round(1, 0, request(0));
+        let (bare_two, _) = frames_of_a_chunk_round(2, 0, request(0));
         assert_eq!(
             bare_two,
             bare_one * 2,
             "without cover the count follows the round"
         );
 
-        let (one, one_cover, one_answer_cover) = frames_of_a_chunk_round(1, session, request(0));
-        let (two, two_cover, two_answer_cover) = frames_of_a_chunk_round(2, session, request(0));
+        let (one, one_cover) = frames_of_a_chunk_round(1, session, request(0));
+        let (two, two_cover) = frames_of_a_chunk_round(2, session, request(0));
         assert_eq!(
             one, two,
             "two rounds of a different size are the same count on the wire"
         );
-        // The provider fills its answer to the level of the same session,
-        // the client fills its own: the exchange is two sessions that are
-        // levelled to the same number.
         assert_eq!(
             one,
-            session as u64 * 2,
-            "both halves of the exchange are levelled to the session"
+            session as u64,
+            "the round lands on the grid of the session"
         );
         assert!(
             one_cover > two_cover,
             "the smaller round hides the difference in cover frames"
         );
-        // The answering side is levelled as well: the answers of the
-        // provider described the transfer before this.
-        assert!(one_answer_cover > 0 && two_answer_cover > 0);
         assert_eq!(
             one_cover - two_cover,
-            two_answer_cover - one_answer_cover,
-            "the side that sent less covers exactly the difference"
+            1,
+            "the one message that the smaller round has less is one cover frame"
         );
     }
 

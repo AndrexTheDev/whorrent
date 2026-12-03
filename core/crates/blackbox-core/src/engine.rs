@@ -2835,9 +2835,20 @@ impl RequestHandler for SeederHandler {
             }
             _ => None,
         };
-        let content = named
-            .or_else(|| served.single())
-            .ok_or_else(|| Error::NotFound("the node does not serve that content".into()))?;
+        // A content that the store of the demonstration does not hold is
+        // named and refused.  The store of the demonstration serves one
+        // content without a name, but a *name* that matches no content is a
+        // request for a publication that this seeder does not have: falling
+        // back to the only content it holds would answer with the plan of
+        // another content, and the client would refuse it for a reason that
+        // names the wrong thing.
+        let content = match (&named, payload) {
+            (Some(content), _) => content,
+            (None, RequestPayload::Chunk { .. }) => served
+                .single()
+                .ok_or_else(|| Error::NotFound("this node serves no content".into()))?,
+            (None, _) => return Err(Error::NotFound("unknown descriptor".into())),
+        };
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let expected = content
@@ -3564,8 +3575,12 @@ mod tests {
             ..temp_config(name)
         };
         let engine = Engine::new(config).expect("the engine is built");
+        // A content of the catalogue that another test does not serve a
+        // fixture for: the tests of the provider substitute the handler of
+        // the demo seeder, and a test that ran before this one would have
+        // left one behind.
         let hit = engine
-            .search("ubuntu")
+            .search("arch")
             .expect("the catalogue is searchable")
             .into_iter()
             .next()
