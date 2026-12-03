@@ -307,7 +307,14 @@ pub fn decode(plaintext: &[u8], request_id: u64) -> Result<Message> {
 /// everything else is a JSON document of the first protocol version.
 pub fn decode_request(plaintext: &[u8]) -> Result<Message> {
     if plaintext.first() == Some(&COMPACT_TAG) {
-        return decode_compact_request(plaintext);
+        // The compact format of a request is the blind query, and the compact
+        // format of a message is everything else that the receiver of a
+        // request may see: a letter for a reply box travels the same way, so
+        // the decoder of a request has to know both.
+        if plaintext.get(1) == Some(&KIND_REQ_BLIND_QUERY) {
+            return decode_compact_request(plaintext);
+        }
+        return decode_compact(plaintext, 0);
     }
     Ok(serde_json::from_slice(plaintext)?)
 }

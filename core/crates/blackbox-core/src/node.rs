@@ -2007,8 +2007,13 @@ impl Node {
         if self.config.concealed_reply {
             return self.request_concealed(hops, payload, timeout, wire_version);
         }
-        self.request_revealing(hops, &payload, timeout, wire_version)
-            .map(|(message, _)| message)
+        let result = self
+            .request_revealing(hops, &payload, timeout, wire_version)
+            .map(|(message, _)| message);
+        // The payload was handed over with the request: the copy of the
+        // node is wiped before it is released, whatever the request decided.
+        wipe_request_payload(&mut payload);
+        result
     }
 
     /// Open a session for a request: the id, the ephemeral key and the key
@@ -2157,7 +2162,11 @@ impl Node {
                 let mut stats = crate::guard::lock(&self.stats);
                 stats.boxes_deposited += 1;
             }
-            match self.collect_from_box(&reply_box, &key, &rx, timeout / 2) {
+            // The collection gets its own budget: the request and the answer
+            // of the peer are two round trips of the overlay, and the answer
+            // waits in the box until the client asks for it.
+            let collection = timeout.max(Duration::from_secs(1));
+            match self.collect_from_box(&reply_box, &key, &rx, collection) {
                 Ok(message) => {
                     crate::guard::lock(&self.pending)
                         .remove(&request_id);
@@ -4626,9 +4635,21 @@ mod tests {
         // not know the sender.
         server.add_node(first_relay.identity.info.clone());
         server.add_node(second_relay.identity.info.clone());
-        let (reply_box, _key) = client
-            .build_reply_box(&[])
-            .expect("the client builds a box");
+        // The box names relays of the network and the client names no hop of
+        // it: `build_reply_box` leaves the client out of its own box.  The
+        // relays are named here explicitly, so that the test shows the
+        // header of the letter and not the choice of the routing table.
+        let reply_box = ReplyBox {
+            relays: vec![
+                first_relay.identity.info.clone(),
+                second_relay.identity.info.clone(),
+            ],
+            box_id: [9u8; 32],
+            reply_key: crate::crypto::KeyPair::generate()
+                .expect("a key")
+                .public(),
+            expires_in: 60,
+        };
         assert!(
             reply_box
                 .relays
@@ -4655,18 +4676,18 @@ mod tests {
                     .map(|(_, packet)| (relay, packet))
             })
             .expect("the letter goes to a relay of the box");
-        // The node that keeps the box: the relays of the network, by id.
+        // The node that keeps the box: the relays of the test network, by
+        // id.  The letter names one of them, and its key opens the layer.
         let relay = [&first_relay, &second_relay]
             .into_iter()
             .find(|node| node.identity.node_id == relay_info.node_id)
             .expect("the relay of the box is a node of the test network");
-        let (next_addr, next_id, inner) =
-            unwrap_onion(
-                &relay.identity.keys.secret_bytes(),
-                relay.identity.node_id,
-                packet,
-            )
-                .expect("the layer of the letter opens for the relay");
+        let (next_addr, next_id, inner) = unwrap_onion(
+            &relay.identity.keys.secret_bytes(),
+            relay.identity.node_id,
+            packet,
+        )
+        .expect("the layer of the letter opens for the relay");
         assert_eq!(next_id, relay_info.node_id, "the letter stops at the relay");
         assert_eq!(next_addr, relay_info.addr);
         // The relay reads a letter and a box id, and it cannot read the
@@ -5278,7 +5299,16 @@ mod tests {
         let peer = build_node(&network, 2);
         node.set_directory(node.identity.info.clone());
         node.add_node(peer.identity.info.clone());
-        let (reply_box, _key) = peer.build_reply_box(&[]).expect("a box");
+        // The box of the test names the node that receives the request: the
+        // request is refused before the relays are looked at, so a box of a
+        // single hop is enough to show the refusal.
+        let (reply_box, _key) = peer
+            .build_reply_box(&[])
+            .map(|(mut reply_box, key)| {
+                reply_box.relays = vec![node.identity.info.clone()];
+                (reply_box, key)
+            })
+            .expect("a box");
         let message = Message::Request {
             session_pub: peer.identity.keys.public(),
             reply_path: vec![peer.identity.info.clone()],
