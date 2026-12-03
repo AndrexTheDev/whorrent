@@ -126,11 +126,11 @@ CONTINUATION = (
 BACKTRACE = re.compile(r"^\d+:\s")
 
 
-def block_at(index):
+def block_at(index, limit=8):
     """The lines that continue the diagnostic that starts at the index."""
     block = []
     cursor = index + 1
-    while cursor < len(lines) and len(block) < 8:
+    while cursor < len(lines) and len(block) < limit:
         candidate = lines[cursor]
         stripped = candidate.strip()
         if not stripped:
@@ -156,6 +156,22 @@ def block_at(index):
             continue
         break
     return block
+
+
+def panic_message(index):
+    """The sentence that a panic carries: the line under its place."""
+    cursor = index + 1
+    while cursor < len(lines) and cursor <= index + 4:
+        stripped = lines[cursor].strip()
+        if not stripped:
+            break
+        if BACKTRACE.match(stripped) or stripped.startswith("note: run with"):
+            cursor += 1
+            continue
+        if stripped.startswith(("failures:", "test ", "error:")):
+            break
+        return [stripped]
+    return []
 
 
 diagnostics = []
@@ -208,7 +224,14 @@ for index, line in enumerate(lines):
 blocks = []
 for weight, index, head in diagnostics:
     block = [head]
-    if weight in (CARGO, CARGO_WARNING, KOTLIN, FAILURE, PANIC):
+    if weight == PANIC:
+        # The message of a panic is the line under the place where it
+        # happened: "thread 'x' panicked at src/a.rs:12:5:" says nothing
+        # on its own, and the line that follows it says what went wrong.
+        # It is a plain sentence without a prefix, so the filter of the
+        # continuation lines does not apply here.
+        block.extend(panic_message(index))
+    elif weight in (CARGO, CARGO_WARNING, KOTLIN, FAILURE):
         block.extend(block_at(index))
     blocks.append((weight, index, " | ".join(block)))
 
