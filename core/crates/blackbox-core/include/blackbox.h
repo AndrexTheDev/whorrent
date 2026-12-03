@@ -84,6 +84,36 @@ uint8_t *bb_add_torrent(int64_t handle, const uint8_t *magnet, size_t len, size_
 /* List the known torrents.  The document carries the list. */
 uint8_t *bb_list_torrents(int64_t handle, size_t *out_len);
 
+/* Publish a content of this node and serve it.
+ *
+ * `data`/`data_len` is the payload, `name`/`name_len` the title that is
+ * indexed, `keywords`/`keywords_len` a JSON array of additional words
+ * (an empty pointer means no additional words) and `discoverable` says
+ * whether the secret of the content travels with the descriptor.
+ *
+ * The document of a successful call is `{"ok":true,"publication":{...}}`
+ * and carries the magnet link.  The link is the whole answer: it names
+ * the content, the secret that opens the plan, the route of the
+ * provider and the identifier of the plan.
+ *
+ * The call is refused when the payload is empty or larger than the index
+ * can address, when the plan of the payload does not fit together and
+ * when the directory refuses the announcement. */
+uint8_t *bb_publish(int64_t handle,
+                    const uint8_t *data,
+                    size_t data_len,
+                    const uint8_t *name,
+                    size_t name_len,
+                    const uint8_t *keywords,
+                    size_t keywords_len,
+                    int32_t discoverable,
+                    size_t *out_len);
+
+/* The contents that this node serves.  The document is
+ * `{"ok":true,"served":[...]}`; a node that serves nothing answers with
+ * an empty list and not with a failure. */
+uint8_t *bb_served(int64_t handle, size_t *out_len);
+
 /* The diagnostics of the running engine. */
 uint8_t *bb_diagnostics(int64_t handle, size_t *out_len);
 

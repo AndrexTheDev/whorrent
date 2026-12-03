@@ -21,6 +21,7 @@
 <nav class="tabs" id="tabs">
     <button class="tab tab-active" data-tab="search">Search</button>
     <button class="tab" data-tab="transfers">Transfers</button>
+    <button class="tab" data-tab="publish">Publish</button>
     <button class="tab" data-tab="privacy">Privacy</button>
     <button class="tab" data-tab="audit">Audit</button>
     <button class="tab" data-tab="settings">Settings</button>
@@ -44,6 +45,55 @@
             <h2>Transfers</h2>
             <p class="hint">Every chunk travels over a compiled private route.</p>
             <div id="transfer-list" class="results"></div>
+        </div>
+    </section>
+
+    <section class="panel" id="panel-publish">
+        <div class="card">
+            <h2>Publish a content</h2>
+            <p class="hint">
+                The node announces the plan of the payload, indexes the words and
+                serves the chunks from that moment on. The magnet link is the whole
+                answer: it is what opens the content for another client.
+            </p>
+            <label class="field">
+                <span>Title</span>
+                <input id="publish-name" type="text" placeholder="a documentary" autocomplete="off">
+            </label>
+            <label class="field">
+                <span>Payload (text, it is published as UTF-8)</span>
+                <textarea id="publish-payload" rows="4" placeholder="the bytes of the content"></textarea>
+            </label>
+            <label class="field">
+                <span>Words for the blind search</span>
+                <input id="publish-keywords" type="text" placeholder="film, documentary" autocomplete="off">
+            </label>
+            <label class="check">
+                <input id="publish-discoverable" type="checkbox">
+                <span>Discoverable - the secret travels with the plan, so everybody who
+                    finds the title can download the content</span>
+            </label>
+            <button id="publish-button" class="primary">Publish</button>
+            <p id="publish-notice" class="hint" role="status"></p>
+            <dl id="publish-outcome" class="facts"></dl>
+            <div id="served-list" class="results"></div>
+        </div>
+        <div class="card">
+            <h2>What publishing does not do</h2>
+            <p class="hint">
+                A publication cannot be withdrawn: the announcement stays in the
+                directory and its slot stays in the index.
+            </p>
+            <p class="hint">
+                The node that published a content is its only seeder. It hands the
+                chunks out of its own memory, over its private route - there is no
+                swarm, and the content is unreachable while the node is offline.
+            </p>
+            <p class="hint">
+                A search result carries no secret. A blind search finds a title,
+                and a content that was published without the discoverable switch is
+                only downloadable with its magnet link.
+            </p>
         </div>
     </section>
 

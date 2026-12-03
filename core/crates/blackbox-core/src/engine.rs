@@ -1146,7 +1146,8 @@ impl Engine {
         // pool page, and the store refuses it by name.  A publication is
         // therefore cut in the blocks that the store keeps, which is also
         // what the seeder of the demonstration does.
-        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32);
+        let chunk_size =
+            crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32);
         if data.len() as u64 > chunk_size as u64 * (crate::discovery::MAX_SLOTS as u64) {
             return Err(Error::InvalidArgument(format!(
                 "the content is too large: at most {} chunks of {chunk_size} bytes",
@@ -2852,8 +2853,8 @@ mod tests {
         let publisher = Engine::new(temp_config("published")).unwrap();
         // Two chunks of the size that a publication uses: the block of the
         // blinded store, so that a content of one block would be one chunk.
-        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32)
-            as usize;
+        let chunk_size =
+            crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32) as usize;
         let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
             .map(|i| (i % 251) as u8)
             .collect();

@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Publish
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
@@ -28,6 +29,7 @@ import org.blackbox.app.Intro
 import org.blackbox.app.IntroPreferences
 import org.blackbox.app.ui.screens.AuditScreen
 import org.blackbox.app.ui.screens.PrivacyScreen
+import org.blackbox.app.ui.screens.PublishScreen
 import org.blackbox.app.ui.screens.SearchScreen
 import org.blackbox.app.ui.screens.SettingsScreen
 import org.blackbox.app.ui.screens.TransfersScreen
@@ -36,6 +38,7 @@ import org.blackbox.app.ui.BlackBoxViewModel
 private enum class Destination(val label: String, val icon: ImageVector) {
     SEARCH("Search", Icons.Filled.Search),
     TRANSFERS("Transfers", Icons.Filled.Download),
+    PUBLISH("Publish", Icons.Filled.Publish),
     PRIVACY("Privacy", Icons.Filled.Security),
     AUDIT("Audit", Icons.Filled.VerifiedUser),
     SETTINGS("Settings", Icons.Filled.Settings)
@@ -91,6 +94,7 @@ fun BlackBoxApp() {
             when (destination) {
                 Destination.SEARCH -> SearchScreen(viewModel, modifier)
                 Destination.TRANSFERS -> TransfersScreen(viewModel, modifier)
+                Destination.PUBLISH -> PublishScreen(viewModel, modifier)
                 Destination.PRIVACY -> PrivacyScreen(viewModel, modifier, status)
                 Destination.AUDIT -> AuditScreen(viewModel, modifier)
                 Destination.SETTINGS -> SettingsScreen(viewModel, modifier)

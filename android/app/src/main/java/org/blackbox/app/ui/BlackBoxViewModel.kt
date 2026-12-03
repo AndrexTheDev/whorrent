@@ -11,8 +11,10 @@ import kotlinx.coroutines.launch
 import org.blackbox.app.EngineSettings
 import org.blackbox.app.PrivacyLevel
 import org.blackbox.app.BlackBoxRepository
+import org.blackbox.core.Publication
 import org.blackbox.core.SearchHit
 import org.blackbox.core.SelfTestReport
+import org.blackbox.core.ServedContent
 
 /** View model that binds the UI to the native engine. */
 class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel() {
@@ -52,6 +54,19 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
 
     /** The reason why the last self test did not answer. */
     val selfTestFailure = repository.selfTestFailure
+
+    /** The contents that this node serves. */
+    val served: StateFlow<List<ServedContent>> = repository.served
+
+    /** The reason why the last publication was refused. */
+    val publishFailure = repository.publishFailure
+
+    /** The reason why the served contents could not be read. */
+    val servedFailure = repository.servedFailure
+
+    /** The publication of this run, once the core accepted it. */
+    private val _publication = MutableStateFlow<Publication?>(null)
+    val publication: StateFlow<Publication?> = _publication.asStateFlow()
 
     /** The report of the last self test. */
     private val _selfTest = MutableStateFlow<SelfTestReport?>(null)
@@ -122,6 +137,25 @@ class BlackBoxViewModel(private val repository: BlackBoxRepository) : ViewModel(
      */
     fun wipeStore() {
         viewModelScope.launch { repository.wipeStore() }
+    }
+
+    /**
+     * Publish the bytes of a file.
+     *
+     * The publication is the answer of the core: the magnet link of the
+     * content that the node serves from now on.  A refusal leaves the last
+     * publication on the screen and carries its reason to
+     * [publishFailure].
+     */
+    fun publish(name: String, bytes: ByteArray, keywords: String, discoverable: Boolean) {
+        viewModelScope.launch {
+            _publication.value = repository.publish(
+                name = name,
+                bytes = bytes,
+                keywordsJson = PublishKeywords.of(keywords),
+                discoverable = discoverable
+            )
+        }
     }
 
     /** Run the adversarial self test. */

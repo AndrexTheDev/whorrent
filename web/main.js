@@ -28,6 +28,11 @@ const state = {
     // The reason of the last download that was refused, for the same
     // reason.
     addReason: null,
+    // The contents that the node serves, and the reason of the last
+    // publication that the core refused.  The two belong to the panel of
+    // the publications and to nothing else.
+    served: null,
+    publishReason: null,
     // The start of the engine is a function of the state, and not a call
     // that is written where it is used: the test suite has to be able to
     // make a start fail, because a refused start has to show its reason
@@ -468,6 +473,10 @@ async function refreshDiagnostics() {
 async function refreshAll() {
     await refreshDiagnostics();
     await refreshTransfers();
+    // The served contents belong to the publications, but the refresh is
+    // shared: a content that was published is served from that moment on,
+    // and the panel has to be able to show it without a reload.
+    await refreshServed();
 }
 
 // ------------------------------------------------------- transfer commands ---
@@ -498,6 +507,122 @@ function runTransferCommand(action, id) {
     return true;
 }
 
+// --------------------------------------------------------------- publish ---
+
+/**
+ * The payload of the console as hexadecimal text.
+ *
+ * The binding takes the payload as hexadecimal text, exactly like the JNI
+ * bridge of the Android client takes it: both front ends share one data
+ * model.
+ */
+function payloadHex(text) {
+    const bytes = new TextEncoder().encode(text);
+    let hex = '';
+    for (const byte of bytes) {
+        hex += byte.toString(16).padStart(2, '0');
+    }
+    return hex;
+}
+
+/** The JSON array of the words that the user typed. */
+function keywordArray(raw) {
+    return JSON.stringify(
+        raw
+            .split(/[, \t\n]+/)
+            .map((word) => word.trim())
+            .filter((word) => word.length > 0)
+            .filter((word, index, words) => words.indexOf(word) === index)
+    );
+}
+
+function renderServed(served, reason) {
+    const box = $('served-list');
+    box.innerHTML = '';
+    if (reason) {
+        const note = document.createElement('p');
+        note.className = 'hint';
+        note.textContent = `The last read of the served contents did not answer: ${reason}`;
+        box.appendChild(note);
+    }
+    if (!served || served.length === 0) {
+        const note = document.createElement('p');
+        note.className = 'hint';
+        note.textContent = reason
+            ? 'The list below is the one of the last read.'
+            : 'Nothing served yet.';
+        box.appendChild(note);
+        return;
+    }
+    for (const content of served) {
+        const card = document.createElement('article');
+        card.className = 'result';
+        const title = document.createElement('h3');
+        title.textContent = content.name;
+        card.appendChild(title);
+        const facts = document.createElement('p');
+        facts.className = 'hint';
+        facts.textContent =
+            `${content.size} bytes - ${content.chunk_count} chunks - ` +
+            (content.discoverable ? 'discoverable' : 'only with the magnet link');
+        card.appendChild(facts);
+        box.appendChild(card);
+    }
+}
+
+async function refreshServed() {
+    const payload = parse(state.engine.served());
+    if (payload.ok) {
+        state.served = payload.value;
+        state.publishReason = null;
+        renderServed(state.served, null);
+        return;
+    }
+    // The list on the screen is the one of the last read, and the reason
+    // of the failed read is shown next to it.
+    renderServed(state.served, describeError(payload));
+}
+
+function runPublish() {
+    const name = $('publish-name').value.trim();
+    const text = $('publish-payload').value;
+    if (name.length === 0 || text.length === 0) {
+        state.publishReason = 'a title and a payload are needed';
+        setEngineState(state.publishReason, 'error');
+        $('publish-notice').textContent = state.publishReason;
+        return;
+    }
+    const payload = parse(
+        state.engine.publish(
+            name,
+            payloadHex(text),
+            keywordArray($('publish-keywords').value),
+            $('publish-discoverable').checked
+        )
+    );
+    if (!payload.ok) {
+        // The reason of a refused publication belongs to the publication
+        // and to nothing else.
+        state.publishReason = describeError(payload);
+        $('publish-notice').textContent = state.publishReason;
+        setEngineState(state.publishReason, 'error');
+        return;
+    }
+    state.publishReason = null;
+    const publication = payload.value;
+    $('publish-notice').textContent =
+        'published - the link opens the content for another client';
+    facts('publish-outcome', [
+        ['Magnet link', publication.magnet_uri],
+        ['Content id', publication.content_id],
+        ['Size', `${publication.size} bytes`],
+        ['Chunks', publication.chunk_count],
+        ['Indexed words', publication.keywords.join(', ')],
+    ]);
+    setEngineState('published', 'ok');
+    refreshServed();
+}
+
 // ------------------------------------------------------------------ boot ---
 
 function connectTabs() {
@@ -508,7 +633,11 @@ function connectTabs() {
             tab.classList.add('tab-active');
             document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('panel-active'));
             $(`panel-${tab.dataset.tab}`).classList.add('panel-active');
-            if (tab.dataset.tab === 'privacy' || tab.dataset.tab === 'settings') {
+            if (
+                tab.dataset.tab === 'privacy' ||
+                tab.dataset.tab === 'settings' ||
+                tab.dataset.tab === 'publish'
+            ) {
                 refreshAll();
             }
         });
@@ -517,6 +646,7 @@ function connectTabs() {
 
 function connectActions() {
     $('search-button').addEventListener('click', runSearch);
+    $('publish-button').addEventListener('click', runPublish);
     $('search-input').addEventListener('keydown', (event) => {
         if (event.key === 'Enter') runSearch();
     });
@@ -620,6 +750,10 @@ async function boot() {
         // engine that is replaced has to be released, and the test has to
         // be able to look at the engine that was replaced.
         window.__blackboxState = state;
+        // The panel of the publications is exposed for the test suite: a
+        // publication that the core refused has to show its reason, and
+        // the served list is what the node answers.
+        window.__blackboxRefreshServed = refreshServed;
         // The browser has no threads, the console pumps the overlay so that
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;

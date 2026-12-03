@@ -20,7 +20,9 @@ import org.blackbox.core.EngineSession
 import org.blackbox.core.NativeBridge
 import org.blackbox.core.NativeResult
 import org.blackbox.core.Parsers
+import org.blackbox.core.Publication
 import org.blackbox.core.SearchHit
+import org.blackbox.core.ServedContent
 import org.blackbox.core.ScreenFailures
 import org.blackbox.core.FailureTopic
 import org.blackbox.core.SelfTestReport
@@ -93,6 +95,17 @@ class BlackBoxRepository(context: Context) {
     private val _hits = MutableStateFlow<List<SearchHit>>(emptyList())
     val hits: StateFlow<List<SearchHit>> = _hits.asStateFlow()
 
+    /**
+     * The contents that this node serves.
+     *
+     * The list is read from the core like the transfers are: the core owns
+     * the store of the served contents, and a screen that kept its own
+     * list would show what the user published in this run and not what the
+     * node serves.
+     */
+    private val _served = MutableStateFlow<List<ServedContent>>(emptyList())
+    val served: StateFlow<List<ServedContent>> = _served.asStateFlow()
+
     private val _diagnostics = MutableStateFlow<Diagnostics?>(null)
     val diagnostics: StateFlow<Diagnostics?> = _diagnostics.asStateFlow()
 
@@ -147,6 +160,12 @@ class BlackBoxRepository(context: Context) {
     /** The reason why the last self test did not answer. */
     val selfTestFailure: StateFlow<String?> = failures.of(FailureTopic.SELF_TEST)
 
+    /** The reason why the last publication was refused. */
+    val publishFailure: StateFlow<String?> = failures.of(FailureTopic.PUBLISH)
+
+    /** The reason why the served contents could not be read. */
+    val servedFailure: StateFlow<String?> = failures.of(FailureTopic.SERVED)
+
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
         // Every run of the engine draws its own seed: a seed that is used
@@ -173,6 +192,7 @@ class BlackBoxRepository(context: Context) {
         // would show the results of an engine that is not running any more.
         _hits.value = emptyList()
         _torrents.value = emptyList()
+        _served.value = emptyList()
         _diagnostics.value = null
         // The reasons of the last engine belong to that engine: they must
         // not stay on the screen of the new one.
@@ -197,6 +217,7 @@ class BlackBoxRepository(context: Context) {
                             scope.launch {
                                 while (true) {
                                     refresh()
+                                    refreshServed()
                                     delay(1000)
                                 }
                             }
@@ -238,6 +259,7 @@ class BlackBoxRepository(context: Context) {
         _status.value = "connected"
         failures.forget(FailureTopic.START)
         refresh()
+        refreshServed()
         true
     }
 
@@ -515,6 +537,105 @@ class BlackBoxRepository(context: Context) {
                 failures.record(FailureTopic.SELF_TEST, parsed.message)
                 null
             }
+        }
+    }
+
+    /**
+     * Publish a content of this node and serve it.
+     *
+     * The payload is read from the content resolver and handed to the core
+     * as hexadecimal text: the bridge is a text surface, and a byte array
+     * would need a second copy of the same size on both sides of the
+     * boundary.  A publication that the core refuses answers with the
+     * reason - an empty file, a file that is too large, a directory that
+     * refused the announcement - and the reason belongs to the publish
+     * subject, not to the transfers.
+     *
+     * @return the publication with its magnet link, or `null` when the
+     *   core refused it or the file could not be read.
+     */
+    suspend fun publish(
+        name: String,
+        bytes: ByteArray,
+        keywordsJson: String,
+        discoverable: Boolean
+    ): Publication? = withContext(Dispatchers.IO) {
+        val handle = session.running()?.handle ?: run {
+            failures.record(FailureTopic.PUBLISH, "the core is not running")
+            return@withContext null
+        }
+        if (bytes.isEmpty()) {
+            failures.record(FailureTopic.PUBLISH, "a content without bytes cannot be published")
+            return@withContext null
+        }
+        val raw = when (
+            val answer = NativeBridge.call("publish") {
+                BlackBoxNative.nativePublish(
+                    handle,
+                    name,
+                    bytes.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) },
+                    keywordsJson,
+                    discoverable
+                )
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                failures.record(FailureTopic.PUBLISH, answer.message)
+                return@withContext null
+            }
+            is NativeBridge.Outcome.Failed -> {
+                failures.record(FailureTopic.PUBLISH, answer.message)
+                return@withContext null
+            }
+        }
+        when (val parsed = Parsers.parsePublication(raw)) {
+            is NativeResult.Success -> {
+                failures.forget(FailureTopic.PUBLISH)
+                refresh()
+                parsed.value
+            }
+            is NativeResult.Failure -> {
+                failures.record(FailureTopic.PUBLISH, parsed.message)
+                null
+            }
+        }
+    }
+
+    /**
+     * Read the contents that this node serves.
+     *
+     * The read is part of the refresh of the screens: a content that was
+     * published is served from that moment on, and the list of the served
+     * contents is what the screen of the publications shows.
+     */
+    suspend fun refreshServed() = withContext(Dispatchers.IO) {
+        val handle = session.running()?.handle ?: return@withContext
+        val raw = when (
+            val answer = NativeBridge.call("served") {
+                BlackBoxNative.nativeServed(handle)
+            }
+        ) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                failures.record(FailureTopic.SERVED, answer.message)
+                return@withContext
+            }
+            is NativeBridge.Outcome.Failed -> {
+                failures.record(FailureTopic.SERVED, answer.message)
+                return@withContext
+            }
+        }
+        when (val parsed = Parsers.parseServed(raw)) {
+            is NativeResult.Success -> {
+                _served.value = parsed.value
+                failures.forget(FailureTopic.SERVED)
+            }
+            // The list on the screen is the one of the last read: the
+            // reason of the failed read is shown, so that the user does
+            // not read it as the list of the served contents now.
+            is NativeResult.Failure ->
+                failures.record(FailureTopic.SERVED, parsed.message)
         }
     }
 

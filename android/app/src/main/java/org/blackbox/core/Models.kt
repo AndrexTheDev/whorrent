@@ -48,6 +48,38 @@ data class TorrentStatus(
         get() = if (chunkCount <= 0L) 0f else (completed.toFloat() / chunkCount.toFloat()).coerceIn(0f, 1f)
 }
 
+/**
+ * A content that this node published and serves.
+ *
+ * The magnet link is the whole answer of a publication: it names the
+ * content, the secret that opens the plan, the route of the provider and
+ * the identifier of the plan.
+ */
+data class Publication(
+    val magnetUri: String,
+    val contentId: String,
+    val descriptorId: String,
+    val size: Long,
+    val chunkCount: Long,
+    val keywords: List<String>
+)
+
+/** One content that this node serves. */
+data class ServedContent(
+    val magnetUri: String,
+    val name: String,
+    val size: Long,
+    val chunkCount: Long,
+    /**
+     * Whether the secret of the content travels with the descriptor.
+     *
+     * A content that is not discoverable can be downloaded by whoever
+     * holds the magnet link and by nobody else: a blind search finds the
+     * title, and the title alone does not open the plan.
+     */
+    val discoverable: Boolean
+)
+
 /** Result of the forensic audit of the blinded store. */
 data class AuditReport(
     val clean: Boolean,
@@ -109,6 +141,23 @@ sealed class NativeResult<out T> {
 
 /** JSON helpers that translate the native payloads into Kotlin models. */
 object Parsers {
+
+    /**
+     * Read a byte field that the core writes as a plain JSON array.
+     *
+     * The fields that are not a digest of the core are arrays of numbers;
+     * an empty answer is an empty string and not a failure: a field that
+     * the core did not write is not a field that the client invents.
+     */
+    private fun readBytes(array: JSONArray?): String {
+        if (array == null || array.length() == 0) {
+            return ""
+        }
+        return (0 until array.length()).joinToString("") { index ->
+            val byte = array.optInt(index) and 0xFF
+            "%02x".format(byte)
+        }
+    }
 
     /**
      * Parse the answer of `nativeStartFailure`.
@@ -204,6 +253,66 @@ object Parsers {
                 completed = item.optLong("completed"),
                 state = TransferState.parse(item.optString("state")),
                 error = if (item.isNull("error")) null else item.optString("error")
+            )
+        })
+    }
+
+    /**
+     * Parse the answer of `nativePublish`.
+     *
+     * The answer carries the magnet link of the content that was published.
+     * A publication that the core refused carries the reason, so that the
+     * user knows what to change - an empty payload, a payload that is too
+     * large or a directory that refused the announcement.
+     */
+    fun parsePublication(raw: String): NativeResult<Publication> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the content could not be published")
+            )
+        }
+        val item = root.optJSONObject("publication")
+            ?: return NativeResult.Failure("parse", "the answer carries no publication")
+        val keywords = item.optJSONArray("keywords") ?: JSONArray()
+        return NativeResult.Success(
+            Publication(
+                magnetUri = item.optString("magnet_uri"),
+                // The content id is a digest, so the core writes it as
+                // hexadecimal text; the identifier of the plan is a plain
+                // array of 16 bytes.
+                contentId = item.optString("content_id"),
+                descriptorId = readBytes(item.optJSONArray("descriptor_id")),
+                size = item.optLong("size"),
+                chunkCount = item.optLong("chunk_count"),
+                keywords = (0 until keywords.length()).map { index ->
+                    keywords.optString(index)
+                }
+            )
+        )
+    }
+
+    /** Parse the answer of `nativeServed`. */
+    fun parseServed(raw: String): NativeResult<List<ServedContent>> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the served contents could not be read")
+            )
+        }
+        val array = root.optJSONArray("served") ?: JSONArray()
+        return NativeResult.Success((0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            ServedContent(
+                magnetUri = item.optString("magnet_uri"),
+                name = item.optString("name"),
+                size = item.optLong("size"),
+                chunkCount = item.optLong("chunk_count"),
+                discoverable = item.optBoolean("discoverable")
             )
         })
     }

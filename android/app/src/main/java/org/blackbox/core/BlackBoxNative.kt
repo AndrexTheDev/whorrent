@@ -51,6 +51,25 @@ object BlackBoxNative {
     /** Diagnostics of the engine, returns `{ "ok": true, "diagnostics": { ... } }`. */
     external fun nativeDiagnostics(handle: Long): String
 
+    /**
+     * Publish a content of this node and serve it.
+     *
+     * The payload travels as hexadecimal text, the keywords as a JSON array
+     * of strings.  Returns `{ "ok": true, "publication": { ... } }` with the
+     * magnet link, the content id, the identifier of the plan, the size, the
+     * number of the chunks and the keywords that were indexed.
+     */
+    external fun nativePublish(
+        handle: Long,
+        name: String,
+        dataHex: String,
+        keywordsJson: String,
+        discoverable: Boolean
+    ): String
+
+    /** The contents that this node serves, `{ "ok": true, "served": [ ... ] }`. */
+    external fun nativeServed(handle: Long): String
+
     /** Run the adversarial self test. */
     external fun nativeSelftest(): String
 

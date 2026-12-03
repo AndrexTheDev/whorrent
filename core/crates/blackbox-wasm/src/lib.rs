@@ -152,6 +152,57 @@ impl BlackBoxEngine {
         }
     }
 
+    /// Publish a content of this node and serve it.
+    ///
+    /// `data_hex` is the payload as hexadecimal text and `keywords_json` a
+    /// JSON array of additional words.  The answer carries the magnet
+    /// link, exactly like the JNI bridge of the Android client.
+    pub fn publish(
+        &self,
+        name: &str,
+        data_hex: &str,
+        keywords_json: &str,
+        discoverable: bool,
+    ) -> String {
+        let data = match hex::decode(data_hex.trim()) {
+            Ok(data) => data,
+            Err(error) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "invalid_argument",
+                    "message": format!("the payload is not hexadecimal text: {error}"),
+                })
+                .to_string()
+            }
+        };
+        let keywords: Vec<String> = if keywords_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_str::<Vec<String>>(keywords_json) {
+                Ok(list) => list,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": "invalid_argument",
+                        "message": format!(
+                            "the keywords are not a JSON array of strings: {error}"
+                        ),
+                    })
+                    .to_string()
+                }
+            }
+        };
+        match self.engine.publish(name, data, &keywords, discoverable) {
+            Ok(publication) => ok_json(&publication),
+            Err(error) => error_json(&error),
+        }
+    }
+
+    /// The contents that this node serves.
+    pub fn served(&self) -> String {
+        ok_json(&self.engine.served())
+    }
+
     /// Run the adversarial self test.
     #[wasm_bindgen(js_name = selfTest)]
     pub fn self_test() -> String {

@@ -457,6 +457,99 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeWipe(
     })
 }
 
+/// Publish a content of this node and serve it.
+///
+/// Returns `{ "ok": true, "publication": { ... } }` with the magnet link,
+/// the content id, the identifier of the plan, the size, the number of
+/// the chunks and the keywords that were indexed.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePublish(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    name: JString,
+    data_hex: JString,
+    keywords_json: JString,
+    discoverable: jni::sys::jboolean,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let name = match env.get_string(&name) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid name"),
+        };
+        let data_hex = match env.get_string(&data_hex) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid payload"),
+        };
+        // The payload travels as hexadecimal text: the bridge is a text
+        // surface, and a byte array would need a second copy of the same
+        // size on both sides of the boundary.
+        let data = match hex::decode(data_hex.trim()) {
+            Ok(data) => data,
+            Err(error) => {
+                return failure(
+                    env,
+                    "invalid_argument",
+                    &format!("the payload is not hexadecimal text: {error}"),
+                )
+            }
+        };
+        let keywords_json = match env.get_string(&keywords_json) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid keywords"),
+        };
+        let keywords: Vec<String> = if keywords_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_str::<Vec<String>>(&keywords_json) {
+                Ok(list) => list,
+                Err(error) => {
+                    return failure(
+                        env,
+                        "invalid_argument",
+                        &format!("the keywords are not a JSON array of strings: {error}"),
+                    )
+                }
+            }
+        };
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.publish(&name, data, &keywords, discoverable != 0) {
+            Ok(publication) => {
+                let payload = serde_json::json!({ "ok": true, "publication": publication });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
+/// The contents that this node serves.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeServed(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        let payload = serde_json::json!({ "ok": true, "served": engine.served() });
+        to_java_string(env, &payload.to_string())
+    })
+}
+
 /// Version information.
 #[no_mangle]
 pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeVersion(
