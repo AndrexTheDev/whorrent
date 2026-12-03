@@ -145,20 +145,13 @@ pub struct EngineConfig {
     /// and the seeder of the catalogue are two nodes of one overlay.
     ///
     /// The field is not serialised: an overlay is a handle of the process
-    /// and not a setting of a file.  The browsers binding therefore refuses
-    /// such a configuration - it cannot carry a handle across the boundary -
-    /// and a caller that wants a second client in the browser builds the
-    /// engine with [`Engine::join`].
+    /// and not a setting of a file.  A document therefore never names an
+    /// overlay, and a caller that wants a second client builds it with
+    /// [`Engine::join`].
     #[serde(skip)]
     pub join: Option<OverlayHandle>,
 }
 
-/// The overlay of a running engine, as another engine sees it.
-///
-/// A handle carries the network of the overlay, the identity of the
-/// directory, the shard nodes with their identities and the route of the
-/// seeder of the demonstration.  It is created by
-/// [`Engine::overlay_handle`] and consumed by [`Engine::join`].
 impl From<&OverlayFacts> for OverlayHandle {
     fn from(facts: &OverlayFacts) -> Self {
         OverlayHandle {
@@ -177,10 +170,11 @@ impl From<&OverlayFacts> for OverlayHandle {
 /// the routes over which they are reached.  A second engine that wants to
 /// download what the first one serves has to be a node of the same overlay
 /// with the same shape; [`Engine::overlay_handle`] hands that out and
-/// [`Engine::join`] takes it.  The handle names the overlay; it holds no
-/// store, no key and no content, and it is not a setting: it is a handle of
-/// the running process.  It is skipped when a configuration is written or
-/// read as a document, so a document can never name an overlay.
+/// [`Engine::join`] takes it.  It carries the network of the overlay, the
+/// identity of the directory, the shards with their identities and the ids
+/// of their private routes; it holds no store, no key and no content.  The
+/// handle names the overlay of a running process and it is not a setting,
+/// it is skipped when a configuration is written or read as a document.
 #[derive(Clone)]
 pub struct OverlayHandle {
     /// The network that carries the packets of the overlay.
@@ -804,7 +798,6 @@ impl Engine {
         // built the overlay, and this engine reaches them over their routes
         // like any other client.
         let mut nodes: Vec<Arc<Node>> = Vec::new();
-        let mut builder_nodes: Vec<Arc<Node>> = Vec::new();
         let (directory_info, shard_infos, shard_routes, built): (
             crate::transport::NodeInfo,
             Vec<crate::transport::NodeInfo>,
@@ -848,7 +841,6 @@ impl Engine {
                 let directory = nodes[0].clone();
                 let provider = nodes[1].clone();
                 let shard_nodes: Vec<Arc<Node>> = nodes[2..2 + config.index_shards].to_vec();
-                builder_nodes = nodes.clone();
 
                 // Everybody knows the directory and the other overlay nodes.
                 for node in &nodes {
@@ -994,12 +986,11 @@ impl Engine {
         // the engine that built the overlay: the demo seeder answers only
         // when somebody moves its packets.
         if !config.background_threads {
-            let mut handles: Vec<Arc<Node>> = nodes.clone();
-            // The nodes of the overlay belong to another engine, but a
-            // single threaded overlay is moved by the callers of every
-            // engine in it: the packets of a seeder that nobody pumps never
-            // leave its queue.
-            handles.extend(builder_nodes.iter().cloned());
+            // Only the nodes of this engine: a node that is polled twice in
+            // one round would pump itself while it is being pumped.  The
+            // nodes of an overlay that this engine joined belong to the
+            // engine that built it, and that engine moves them.
+            let handles: Vec<Arc<Node>> = nodes.clone();
             let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 for node in &handles {
                     node.poll_once();
@@ -1020,7 +1011,6 @@ impl Engine {
         let background_threads = config.background_threads;
         let known_nodes: Vec<crate::transport::NodeInfo> = nodes
             .iter()
-            .chain(builder_nodes.iter())
             .map(|node| node.identity.info.clone())
             .collect();
         let engine = Arc::new(Engine {
@@ -3239,10 +3229,8 @@ mod tests {
 
         // The bytes of the client are the bytes of the publisher, and the
         // publisher still holds its own copy: the transfer copied them.
-        let target = std::env::temp_dir().join(format!(
-            "blackbox-joined-export-{}",
-            std::process::id()
-        ));
+        let target =
+            std::env::temp_dir().join(format!("blackbox-joined-export-{}", std::process::id()));
         let _ = std::fs::remove_file(&target);
         let written = client
             .export(&listed[0].id, &target)
