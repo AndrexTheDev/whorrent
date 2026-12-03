@@ -2136,10 +2136,34 @@ impl DiscoveryClient {
     /// keyword or which slot was wanted.
     pub fn resolve_keyword(&self, keyword: &str) -> Result<IndexSlot> {
         let hash = keyword_hash(keyword);
-        let slot_index = self.resolve_keyword_slot(&hash)?.ok_or_else(|| {
-            Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
-        })?;
+        let slot_index = self
+            .resolve_keyword_slots(&hash)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Error::NotFound(format!("keyword '{keyword}' is not present in the index"))
+            })?;
         self.resolve_slot(slot_index)
+    }
+
+    /// Resolve every content that a keyword names.
+    ///
+    /// A word of a title names the contents that carry it: "documentary" is
+    /// the word of every documentary of the index.  The blinding is the one
+    /// of [`DiscoveryClient::resolve_keyword`] - one bucket is asked for and
+    /// the answers of two operators are combined - and the slots of the
+    /// answer are resolved one by one.  A content is returned once, so two
+    /// words of one title cannot make a hit appear twice.
+    pub fn resolve_keyword_all(&self, keyword: &str) -> Result<Vec<IndexSlot>> {
+        let hash = keyword_hash(keyword);
+        let mut slots: Vec<IndexSlot> = Vec::new();
+        for position in self.resolve_keyword_slots(&hash)? {
+            let slot = self.resolve_slot(position)?;
+            if !slots.iter().any(|held| held.magnet == slot.magnet) {
+                slots.push(slot);
+            }
+        }
+        Ok(slots)
     }
 
     /// Find the position of a keyword in the index, without revealing it.
@@ -2148,7 +2172,7 @@ impl DiscoveryClient {
     /// client knows which bucket to ask for without knowing the
     /// directory.  The blind query over the buckets returns the block of
     /// that bucket, and the block holds the position of the keyword.
-    fn resolve_keyword_slot(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Option<u32>> {
+    fn resolve_keyword_slots(&self, hash: &[u8; KEYWORD_HASH_LEN]) -> Result<Vec<u32>> {
         let bucket = bucket_of(hash, self.bucket_count);
         let count = self.bucket_count;
         // Pick two distinct shards at random for every query so that the
@@ -2194,7 +2218,7 @@ impl DiscoveryClient {
         scalars_a: &[u8],
         scalars_b: &[u8],
         hash: &[u8; KEYWORD_HASH_LEN],
-    ) -> Result<Option<u32>> {
+    ) -> Result<Vec<u32>> {
         let mut answer_a = self.shards[first].blind_keyword_query(scalars_a)?;
         let mut answer_b = match self.shards[second].blind_keyword_query(scalars_b) {
             Ok(answer) => answer,
@@ -2215,7 +2239,13 @@ impl DiscoveryClient {
         }
         wipe_pir_buffer(&mut answer_a);
         wipe_pir_buffer(&mut answer_b);
-        let mut found = None;
+        // Every entry of the block whose hash is the one that was asked
+        // for.  A word names more than one content - "documentary" is the
+        // word of two of them - and a search that answered with the first
+        // one would hide the rest of the index behind it.  The entries of a
+        // bucket are in the order of the directory, so the answers come in a
+        // stable order as well.
+        let mut found = Vec::new();
         for entry in 0..self.bucket_capacity {
             let start = entry * KEYWORD_ENTRY_LEN;
             let mut candidate = [0u8; KEYWORD_HASH_LEN];
@@ -2224,13 +2254,15 @@ impl DiscoveryClient {
                 continue;
             }
             let position = start + KEYWORD_HASH_LEN;
-            found = Some(u32::from_le_bytes([
+            let slot = u32::from_le_bytes([
                 block[position],
                 block[position + 1],
                 block[position + 2],
                 block[position + 3],
-            ]));
-            break;
+            ]);
+            if !found.contains(&slot) {
+                found.push(slot);
+            }
         }
         wipe_pir_buffer(&mut block);
         Ok(found)
@@ -2543,11 +2575,20 @@ mod tests {
             [9u8; 32],
         )
         .unwrap();
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("file3")).unwrap(), Some(3));
+        assert_eq!(
+            client.resolve_keyword_slots(&keyword_hash("file3")).unwrap(),
+            vec![3]
+        );
         // The keyword is normalised before it is hashed.
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("FILE3")).unwrap(), Some(3));
+        assert_eq!(
+            client.resolve_keyword_slots(&keyword_hash("FILE3")).unwrap(),
+            vec![3]
+        );
         // A keyword that is not in the index is not found.
-        assert_eq!(client.resolve_keyword_slot(&keyword_hash("unknown")).unwrap(), None);
+        assert!(client
+            .resolve_keyword_slots(&keyword_hash("unknown"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

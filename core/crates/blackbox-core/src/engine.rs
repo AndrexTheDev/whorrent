@@ -951,33 +951,40 @@ impl Engine {
         if keyword.is_empty() {
             return Err(Error::InvalidArgument("empty search query".into()));
         }
-        let mut hits = Vec::new();
-        let slot = match self.discovery.resolve_keyword(&keyword) {
-            Ok(slot) => slot,
-            Err(Error::NotFound(_)) => return Ok(hits),
+        // A word names every content that carries it.  The result is the
+        // list of them, in the order of the index, and not the first one
+        // that was found: a search that hid the rest of the index behind
+        // its first hit would be useless the moment the overlay holds more
+        // than one content per word.
+        let slots = match self.discovery.resolve_keyword_all(&keyword) {
+            Ok(slots) => slots,
+            Err(Error::NotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        self.remember_slot(slot);
-        let magnet = Magnet {
-            info_hash: slot.magnet,
-            secret: [0u8; 20],
-            name: None,
-            seeds: Vec::new(),
-            provider_node: Some(slot.provider_node),
-            provider_route: Some(slot.provider_route),
-            descriptor_id: Some(slot.descriptor_id),
-            // The announcement of the content is opened with the secret
-            // that its content id derives, not with the secret of the
-            // magnet: a search result carries no magnet secret.
-            descriptor_secret: crate::torrent::announcement_secret(&slot.magnet),
-        };
-        hits.push(SearchHit {
-            magnet: hex::encode(slot.magnet),
-            magnet_uri: magnet.to_uri(),
-            descriptor_id: hex::encode(slot.descriptor_id),
-            size: slot.size,
-            source: self.discovery.mode().label().to_string(),
-        });
+        let mut hits = Vec::with_capacity(slots.len());
+        for slot in slots {
+            self.remember_slot(slot);
+            let magnet = Magnet {
+                info_hash: slot.magnet,
+                secret: [0u8; 20],
+                name: None,
+                seeds: Vec::new(),
+                provider_node: Some(slot.provider_node),
+                provider_route: Some(slot.provider_route),
+                descriptor_id: Some(slot.descriptor_id),
+                // The announcement of the content is opened with the secret
+                // that its content id derives, not with the secret of the
+                // magnet: a search result carries no magnet secret.
+                descriptor_secret: crate::torrent::announcement_secret(&slot.magnet),
+            };
+            hits.push(SearchHit {
+                magnet: hex::encode(slot.magnet),
+                magnet_uri: magnet.to_uri(),
+                descriptor_id: hex::encode(slot.descriptor_id),
+                size: slot.size,
+                source: self.discovery.mode().label().to_string(),
+            });
+        }
         Ok(hits)
     }
 
