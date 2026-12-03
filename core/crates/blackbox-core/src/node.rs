@@ -1483,8 +1483,11 @@ impl Node {
         // The box is therefore asked again and again, until the time of the
         // collection is over or a relay hands the letter over.  The rounds
         // are counted instead of timed: the browser build has no clock.
-        let rounds = 16u32;
-        let slice = (timeout / rounds).max(Duration::from_millis(1));
+        // Every round is one collection, and every collection is a round
+        // trip of the overlay: a round that is too short would be a round
+        // that never completes, so the rounds are few and generous.
+        let rounds = 4u32;
+        let slice = (timeout / 2).max(Duration::from_millis(20));
         for round in 0..rounds {
             match self.sweep_box(reply_box, key, rx, slice)? {
                 Some(message) => return Ok(message),
@@ -1510,8 +1513,10 @@ impl Node {
         rx: &Receiver<PendingResponse>,
         timeout: Duration,
     ) -> Result<Option<Message>> {
-        let per_relay = (timeout / reply_box.relays.len().max(1) as u32)
-            .max(Duration::from_millis(1));
+        // A relay is asked with the whole budget of the round: the request
+        // and the letter travel several hops of the overlay, and a relay that
+        // is merely slow must not be taken for a relay that is dead.
+        let per_relay = timeout.max(Duration::from_millis(20));
         for relay in &reply_box.relays {
             let request = RequestPayload::CollectLetter {
                 box_id: reply_box.box_id,
@@ -4696,7 +4701,13 @@ mod tests {
         // answer: the answer is sealed to the key of the box.
         // The relay reads a message: a letter travels in the compact format,
         // because the body is raw bytes and not text.
-        let letter = crate::wire::decode_request(&inner).expect("the letter is a message");
+        let letter = crate::wire::decode_request(&inner).unwrap_or_else(|error| {
+            panic!(
+                "the letter is a message: {error}; first bytes {:?} of {}",
+                &inner[..inner.len().min(8)],
+                inner.len()
+            )
+        });
         match letter {
             Message::Letter {
                 box_id,
