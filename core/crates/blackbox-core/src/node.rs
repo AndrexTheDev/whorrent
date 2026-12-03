@@ -2149,11 +2149,8 @@ impl Node {
                 // packet count of the answering side does not describe the
                 // transfer either.  A node without a cover setting keeps no
                 // session and skips this.
-                let levelled = self.config.cover_frames > 0
-                    && matches!(
-                        payload,
-                        RequestPayload::Chunk { .. } | RequestPayload::Chunks { .. }
-                    );
+                let levelled =
+                    self.config.cover_frames > 0 && matches!(payload, RequestPayload::Chunk { .. });
                 if levelled {
                     self.begin_session();
                 }
