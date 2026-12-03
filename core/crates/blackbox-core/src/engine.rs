@@ -836,11 +836,12 @@ impl Engine {
                 // client moves the nodes of that engine as well.
                 start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
                 // A node that joins an overlay is a client of its directory
-                // and has to be known to it: the answer of the directory
-                // travels back over a blind reply path, and a relay that
-                // does not know the new node cannot hand the answer over.
-                // The registration is the one that the nodes of the builder
-                // make among themselves.
+                // and has to be known: the answer of a request travels back
+                // over a blind reply path, and a relay that does not know
+                // the new node cannot hand the answer over.  The directory
+                // takes the registration, the way the builder registers its
+                // own nodes, and the nodes of the overlay take the new node
+                // into their routing tables.
                 let directory_node = overlay
                     .nodes
                     .iter()
@@ -851,6 +852,9 @@ impl Engine {
                         )
                     })?;
                 directory_node.register_node(node.identity.info.clone());
+                for other in &overlay.nodes {
+                    other.add_node(node.identity.info.clone());
+                }
                 nodes.push(node);
                 (
                     overlay.directory.clone(),
