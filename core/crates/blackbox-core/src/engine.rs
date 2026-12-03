@@ -162,6 +162,7 @@ impl From<&OverlayFacts> for OverlayHandle {
             shards: facts.shards.clone(),
             shard_routes: facts.shard_routes.clone(),
             known_nodes: facts.known_nodes.clone(),
+            nodes: facts.nodes.clone(),
         }
     }
 }
@@ -190,6 +191,13 @@ pub struct OverlayHandle {
     /// Every node a joining client has to know: the directory, the shards
     /// and the nodes that relay for them.
     known_nodes: Vec<crate::transport::NodeInfo>,
+    /// The nodes of the overlay, for the pump of a client without threads.
+    ///
+    /// The simulated network is a queue per node, and a packet leaves the
+    /// queue only when somebody polls the node.  A joining client without a
+    /// thread of its own has nobody else to move those packets, so its pump
+    /// moves them; with a thread the engine that built the overlay does.
+    nodes: Vec<Arc<Node>>,
 }
 
 /// What an engine knows about the overlay it lives in.
@@ -198,6 +206,8 @@ pub struct OverlayHandle {
 /// directory, the shards and their routes are the shape of the overlay.
 struct OverlayFacts {
     network: crate::net::SimNetwork,
+    /// The nodes of the overlay (the ones that its engine built).
+    nodes: Vec<Arc<Node>>,
     directory: crate::transport::NodeInfo,
     shards: Vec<crate::transport::NodeInfo>,
     shard_routes: Vec<[u8; 32]>,
@@ -822,8 +832,10 @@ impl Engine {
                 )?);
                 nodes.push(node);
                 // The node has to be moved while the requests below wait
-                // for their answer.
-                start_network(&nodes, &stop, config.background_threads);
+                // for their answer, and it shares the overlay with the
+                // engine that built it: without threads, the pump of this
+                // client moves the nodes of that engine as well.
+                start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
                 (
                     overlay.directory.clone(),
                     overlay.shards.clone(),
@@ -862,7 +874,7 @@ impl Engine {
                 }
                 // The nodes answer the requests of the builder below, and
                 // the packets of a node that nobody moves never leave.
-                start_network(&nodes, &stop, config.background_threads);
+                start_network(&nodes, &[], &stop, config.background_threads);
 
                 // The seeder publishes its private route.
                 let provider_route = provider.publish_private_route(node_config.private_hops)?;
@@ -1018,6 +1030,12 @@ impl Engine {
             },
             overlay: Arc::new(OverlayFacts {
                 network: network.clone(),
+                nodes: match &joining {
+                    // The nodes of the overlay belong to the engine that
+                    // was handed the handle, and are moved there.
+                    Some(overlay) => overlay.nodes.clone(),
+                    None => nodes.clone(),
+                },
                 directory: directory_info.clone(),
                 shards: shard_infos.clone(),
                 shard_routes: shard_routes.clone(),
@@ -2345,15 +2363,26 @@ static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// nodes of this engine.  With threads a worker does the same in a loop.
 /// The nodes of another engine are never moved here - they belong to the
 /// engine that built them.
-fn start_network(nodes: &[Arc<Node>], stop: &Arc<AtomicBool>, background_threads: bool) {
-    let handles: Vec<Arc<Node>> = nodes.to_vec();
+fn start_network(
+    own: &[Arc<Node>],
+    extra: &[Arc<Node>],
+    stop: &Arc<AtomicBool>,
+    background_threads: bool,
+) {
+    let handles: Vec<Arc<Node>> = own.to_vec();
     if !background_threads {
+        // Without threads nobody else moves the packets of the overlay: the
+        // pump of a client moves the nodes that came with the handle as
+        // well.  A node is polled once per round, so the list has no
+        // duplicates.
+        let mut polled = handles.clone();
+        polled.extend(extra.iter().cloned());
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            for node in &handles {
+            for node in &polled {
                 node.poll_once();
             }
         });
-        for node in nodes {
+        for node in own {
             node.set_pump(pump.clone());
         }
         return;
