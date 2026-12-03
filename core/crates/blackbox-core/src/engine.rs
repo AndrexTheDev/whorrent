@@ -2774,9 +2774,10 @@ mod tests {
         // reach it through the private route of the provider like every
         // other transfer of the demonstration.
         let client = publisher.clone();
-        let status = client
-            .add_torrent(&published.magnet_uri)
-            .expect("the client resolves the published content");
+        let status = match client.add_torrent(&published.magnet_uri) {
+            Ok(status) => status,
+            Err(error) => panic!("the client does not resolve the published content: {error}"),
+        };
         assert_eq!(status.chunk_count, 2);
         // The transfer is the transfer of this content: the list of the
         // engine may hold the catalogue of the demonstration as well.
