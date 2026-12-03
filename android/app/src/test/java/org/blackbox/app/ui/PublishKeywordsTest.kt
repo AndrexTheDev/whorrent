@@ -37,12 +37,19 @@ class PublishKeywordsTest {
     fun `a repeated word is indexed once`() {
         // Two identical words would take two slots of the keyword directory
         // and hide each other: the word names one place, not two.
-        assertEquals(listOf("film"), words("film Film film".lowercase().let { "film film film" }))
+        assertEquals(listOf("film"), words("film film film"))
         assertEquals(listOf("film"), words("film, film"))
     }
 
     @Test
     fun `a quote or a backslash does not break the array`() {
-        assertEquals(listOf("""he said "no"""", "back\\slash"), words("""he said "no"""", back\\slash"""))
+        // The words travel as a JSON array: a quote or a backslash that is
+        // not escaped would break the document, and the core would refuse
+        // the whole publication.
+        // A word is one token: the separators are commas, spaces, tabs and
+        // line breaks, so the quote and the backslash are inside a word.
+        val quoted = "he\"llo"
+        val slashed = "back\\slash"
+        assertEquals(listOf(quoted, slashed), words("$quoted, $slashed"))
     }
 }
