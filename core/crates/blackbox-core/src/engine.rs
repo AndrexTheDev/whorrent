@@ -2718,7 +2718,17 @@ mod tests {
         assert_eq!(published.chunk_count, 2);
         // The magnet link is the whole answer: it carries the content id,
         // the secret, the route of the provider and the descriptor id.
-        assert!(published.magnet_uri.starts_with("magnet:?xt=urn:whr:0104"));
+        // The scheme token states the length of the body: the content id
+        // and the secret, as their hexadecimal spelling.
+        let scheme = crate::torrent::magnet_scheme();
+        let body = published
+            .magnet_uri
+            .strip_prefix(&scheme)
+            .expect("the link opens with the scheme of the overlay");
+        assert!(
+            body.len() >= crate::torrent::MAGNET_BODY_LEN * 2,
+            "the body of the link carries the content id and the secret"
+        );
         let parsed = Magnet::parse(&published.magnet_uri).expect("the link parses");
         assert_eq!(parsed.info_hash, published.content_id);
         assert_eq!(parsed.provider_route, Some(publisher.node.private_route().unwrap().route_id));
