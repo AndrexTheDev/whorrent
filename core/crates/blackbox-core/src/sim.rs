@@ -366,6 +366,10 @@ fn qa_config(padded: bool) -> NodeConfig {
         // The count of the frames of a session is the invariant of the
         // scenario of the padding, so the sessions are not filled up.
         cover_frames: 0,
+        // The simulated overlay answers over a reply path: the client of the
+        // QA is a node of a network that the directory does not serve boxes
+        // for, and the scenarios count the packets of that path.
+        concealed_reply: false,
     }
 }
 

@@ -7,8 +7,9 @@ The promise is this: *the metadata lookup and the data transfer must not
 reveal who is talking to whom — not to the index, not to the peers and not
 to the relays.  The operator of the local network sees the address of the
 client and the first hop, and item 1.9 below is about that gap.  The peer
-that answers a request reads the identity and the address of the client
-today, and item 1.10 below is about that gap.*
+that answers a request used to read the identity and the address of the
+client; a request can carry a reply box now, and item 1.10 below is about
+that way home and what it does not cover.*
 
 Two rules decide the order of every item below.
 
@@ -313,9 +314,12 @@ over a compiled private route, so the immediate source is the address
 of a *relay*. This does not hide the sender in the reply path. The operator sees
 the size of the query and the time of it, and it can link the queries that
 travel over the same relay together.  It can link them to the client that
-asked for them as well: the reply path of the request ends at the client,
-so the shard reads the identity and the address of the client — that is
-item 1.10 below.
+asked for them as well, as long as the reply path of the request ends at the
+client: the shard then reads the identity and the address of the client.  A
+request can carry a reply box instead (item 1.10), and the shard reads a
+rendezvous then — the index of this version keeps the revealing path, so
+the client of the demo still hands its identity to a shard that answers a
+blind query.
 
 **What is still open.**  A shard that is operated *outside* of the overlay
 and reached over TCP — the protocol of the command line tool
@@ -346,16 +350,18 @@ project does not pretend otherwise: the first hop is the weak point of
 the promise.
 
 **What it needs.** A reviewed network-level anonymity design and an
-explicit threat model for what each observer can see. The current overlay
-also discloses the sender to the answering peer through the reply path;
-there is no general sender-anonymity guarantee (item 1.10).
+explicit threat model for what each observer can see.  A request discloses
+the sender to the answering peer unless it carries a reply box (item 1.10);
+there is no general sender-anonymity guarantee either way, and the local
+observer stays.
 
 **What it is now.**  The gap itself stays — it is a property of every
 onion routing scheme, and a network level anonymiser is not part of this
 project.  The *statement* is made: the README and the interface of the
 client name the operator of the local network as an observer that the
-client does not hide, next to the peer that answers a request (item 1.10
-below).  The checker requires both surfaces to name the observers, so the
+client does not hide.  The peer that answers a request is named next to it:
+a reply box keeps its identity out of the request, but the peer still learns
+where the answer has to wait and when it leaves (item 1.10).  The checker requires both surfaces to name the observers, so the
 statement cannot be dropped silently. The direct `UdpNet::bind` now refuses
 by default; `bind_allowing_direct_ip_exposure` explicitly permits a direct
 socket, whose packets expose the source IP to the next hop. `net::resolve`
@@ -372,42 +378,61 @@ the interface of the client names the operator of the first hop as an
 observer, and the adversarial scenarios of the self test say which of the
 observers they model.
 
-### 1.10 The peer that answers a request learns who is talking to it
+### 1.10 The peer that answers a request learns who is talking to it — closed
 
-The reply path is part of the request, and it ends at the sender.  The
+The reply path is part of the request, and it ended at the sender: the
 provider of a content and the operator of an index shard read the node id
-and the address of the sender, and the header of the answer carries them
-to the relays of the reply path.  A peer that keeps the node id of a
-sender can link every request of that sender together, and it knows the
-address of the sender as well.  The safety route does not help here: it
-hides the sender from the relays of the *request*, not from the peer that
-answers it.
+and the address of the sender, and the header of the answer carried them to
+the relays of the reply path.  A peer that keeps the node id of a sender
+could link every request of that sender together, and it knew the address of
+the sender as well.  The safety route never helped: it hides the sender from
+the relays of the *request*, not from the peer that answers it.
 
-**What it needs.**  A rendezvous point for the reply path: the sender
-hands the peer a point that it keeps to itself, the answer ends at the
-rendezvous and not at the sender, and the peer learns neither the node id
-nor the address of the sender.  It is the mirror of item 1.1, and it
-touches the wire format of the request and of the answer.
+**What closes it.**  A request can carry a reply box instead of a reply path:
 
-**Interim guard.** `NodeConfig::default()` refuses outgoing requests with the
-current revealing reply path. Rust callers must explicitly enable
-`allow_sender_disclosure` to send them; the simulated engine and simulated
-QA deliberately do so. Relaying the traffic of other nodes has its own
-guard (`allow_relaying`, item 1.3), and answering incoming requests has
-its own guard (`allow_answering`): a node that never opted in drops a
-request silently, counts the refusal in `NodeStats::answers_refused` and
-sends nothing, before the reply path is even looked at. This does not
-redesign the wire format
-or control the separate direct `TcpShard` opt-in. It is not an
-anonymous mode or a system-wide kill switch. Adding the configuration field also
-requires existing `NodeConfig` struct literals to be updated.
+- the box names a handful of relays, a random identifier and a public key
+  that exists for this box alone.  It is built for one request and thrown
+  away with it;
+- the peer that answers has no reply path to read.  It seals the frames of
+  the answer to the key of the box and sends the sealed body to a relay of
+  it, as a `Message::Letter`.  It learns the relays of the box and the
+  identifier of it, and neither the node id nor the address of the sender;
+- the relay stores the letter and cannot read it.  The boxes of a relay are
+  bounded in number, in size and in lifetime (the sender asks for a lifetime
+  and the relay bounds it on its own), and the oldest box makes room for a
+  new one: a relay is not a mailbox for the network;
+- the client asks the relays of the box until one of them hands the letter
+  over, opens it with the key of the box and hands the frames to the
+  ordinary inbound path.  The answer travels through the same decoding as on
+  the way back, and the session of the request is what identifies it.
+
+`NodeConfig::concealed_reply` turns the box on, and a node that enables both
+ways prefers the box: the revealing path is the fallback that an operator has
+to opt in to explicitly (`allow_sender_disclosure`), and it is what a peer of
+the first protocol version can use - such a peer cannot answer to a box,
+because it has no reply path to send to, and a box request to it is refused
+with a reason rather than silently dropped.
+
+**What it does not cover.**  A request with a box is two exchanges of the
+overlay instead of one, and the relays of the box learn that a client
+collects an answer and when.  The peer that answers still learns that a
+request arrived and what it asked for; what it no longer learns is who
+asked.  The in-process simulated engine and the simulated QA keep the
+revealing path, because their directory does not serve boxes and the packet
+scenarios count the packets of one reply path.
 
 **How it is proved.**  The regression
-`node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender`
-shows what the peer learns today: it captures the packet of the answer
-and opens the layer with the key of the first hop of the reply path, and
-the header names the sender.  When the gap is closed, the same
-regression has to show a rendezvous instead of the sender.
+`node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` still
+shows the revealing path, so the gap and the way it is closed can be
+compared side by side.  `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
+sends the same request with a box and shows what the peer sends instead: the
+first relay opens the layer of the letter, the header of it names the relay
+itself, the body is opaque to the relay, and nothing of the client appears.
+`node::tests::a_request_with_a_reply_box_is_answered_and_the_answer_is_collected`
+runs the whole round trip through a relay and counts the two exchanges;
+`node::tests::a_relay_does_not_keep_more_boxes_than_it_can_hold` and
+`node::tests::a_box_with_a_reply_path_is_refused` show the bounds of a relay
+and the exclusivity of the two ways home.
 
 ### 1.11 The legacy keyed hash is not standard HMAC-SHA3-512
 
