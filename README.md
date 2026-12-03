@@ -1336,7 +1336,9 @@ These are not footnotes, they are the most important part of this document.
     is served by the node that published it, out of the memory of that node,
     over its private route.  There is no swarm: if the publisher goes offline
     the content is not reachable, and the chunks are handed out by one
-    machine.  This is limitation 20 of the roadmap in its concrete form.
+    machine.  The swarm of the overlay is roadmap item 3.1, and a swarm of
+    the public network is not what it would be: the address of every peer of
+    that swarm would be visible to the others.
 25. **The publisher is a peer of its own content immediately.**  The client
     of the publisher takes the served content into its list of transfers
     without a request, because it holds the bytes and because a node cannot
