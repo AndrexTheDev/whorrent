@@ -1351,7 +1351,18 @@ These are not footnotes, they are the most important part of this document.
     names and it has to be the announced plan — but the transfer of those
     bytes did not happen, and a publisher that expects to see the anonymity
     property of a *download* on its own publication is looking at the wrong
-    direction of the path.
+    direction of the path.  A second client does download it: `Engine::join`
+    takes the handle of an overlay (`Engine::overlay_handle`) and builds an
+    engine that is a node of that overlay with its own store, its own keys
+    and its own seed, and the bytes it ends up with arrived over the private
+    route of the publisher — proved by
+    `engine::tests::a_second_client_downloads_a_published_content_over_the_overlay`.
+    That path is a library and test path: the app and the QA console each run
+    one engine, and joining an overlay of another process is not exposed
+    over the C ABI, JNI or WebAssembly, because the handle names the
+    in-process simulated network and nothing else.  It is therefore a proof
+    that the path works, not a feature of the app: two devices still do not
+    find each other, and the network of the overlay is still simulated.
 
 ---
 
