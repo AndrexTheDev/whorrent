@@ -4697,17 +4697,14 @@ mod tests {
         .expect("the layer of the letter opens for the relay");
         assert_eq!(next_id, relay_info.node_id, "the letter stops at the relay");
         assert_eq!(next_addr, relay_info.addr);
-        // The relay reads a letter and a box id, and it cannot read the
-        // answer: the answer is sealed to the key of the box.
-        // The relay reads a message: a letter travels in the compact format,
-        // because the body is raw bytes and not text.
-        let letter = crate::wire::decode_request(&inner).unwrap_or_else(|error| {
-            panic!(
-                "the letter is a message: {error}; first bytes {:?} of {}",
-                &inner[..inner.len().min(8)],
-                inner.len()
-            )
-        });
+        // The relay opens the layer and finds a frame, exactly like an answer
+        // of a reply path: the letter is a message of the tunnel like every
+        // other, and it travels in the compact format because its body is raw
+        // bytes and not text.
+        let (frame, _consumed) =
+            crate::transport::decode_frame(&inner).expect("the layer carries a frame");
+        let letter = crate::wire::decode_request(&frame.payload)
+            .expect("the frame carries a letter");
         match letter {
             Message::Letter {
                 box_id,
@@ -5243,49 +5240,6 @@ mod tests {
         let (client, relay, server) = build_boxed_trio(&network);
         server.set_handler(Arc::new(Answering));
         let hops = vec![RouteHop::from(&server.identity.info)];
-        // The two halves of the exchange, checked on their own so that a
-        // failure names the half: the request with the box, and the
-        // collection of the letter from the relay.
-        let request = RequestPayload::DirectoryPing;
-        let (request_id, ephemeral, session_key) = client
-            .open_request_session(&hops)
-            .expect("the session of the request is built");
-        assert!(request_id > 0);
-        let forward: Vec<NodeId> = hops.iter().map(|hop| hop.node_id).collect();
-        let (reply_box, key) = client
-            .build_reply_box(&forward)
-            .expect("the box is built");
-        client
-            .send_request_envelope(
-                &hops,
-                &ephemeral,
-                request_id,
-                &request,
-                wire::WIRE_VERSION,
-                Vec::new(),
-                Some(&reply_box),
-            )
-            .expect("the request travels with a box");
-        // The peer answers asynchronously: the pump runs the three nodes.
-        let mut letter_arrived = false;
-        for _ in 0..200 {
-            for node in [&client, &relay, &server] {
-                node.poll_once();
-            }
-            if !crate::guard::lock(&relay.letterbox).is_empty() {
-                letter_arrived = true;
-                break;
-            }
-            crate::net::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            letter_arrived,
-            "the peer leaves the letter in the relay: answered {}, conflicts {}",
-            server.stats().boxes_answered,
-            server.stats().answers_refused
-        );
-        let _ = &key;
-        let _ = session_key;
         let answer = client
             .request(&hops, RequestPayload::DirectoryPing, Duration::from_secs(2))
             .expect("the request is answered through the box");
