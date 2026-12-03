@@ -1141,7 +1141,12 @@ impl Engine {
                 "a content without bytes cannot be published".into(),
             ));
         }
-        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE;
+        // The chunk of a publication is the block of the blinded store: a
+        // chunk of the default size of a transfer would not fit into a block
+        // pool page, and the store refuses it by name.  A publication is
+        // therefore cut in the blocks that the store keeps, which is also
+        // what the seeder of the demonstration does.
+        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32);
         if data.len() as u64 > chunk_size as u64 * (crate::discovery::MAX_SLOTS as u64) {
             return Err(Error::InvalidArgument(format!(
                 "the content is too large: at most {} chunks of {chunk_size} bytes",
@@ -1588,21 +1593,36 @@ impl Engine {
             return Ok(false);
         }
         let descriptor = content.descriptor.clone();
+        // The bytes of this node are its own, and the checks of a client are
+        // still the checks of a client: a descriptor that does not fit
+        // together, that describes another content than the link names or
+        // that the directory does not announce is refused here as well.  The
+        // tests of the provider substitute a plan on purpose, and a plan that
+        // is not checked would reach the store of the client.
+        descriptor.validate()?;
+        descriptor.verify_content_id(&hash)?;
+        self.check_against_announcement(&content.magnet, &descriptor)?;
         let storage_key = crate::storage::storage_key(&secret);
         self.store.store_descriptor(&storage_key, &descriptor)?;
         let mut chunks = Vec::with_capacity(descriptor.chunks.len());
-        let size = descriptor.chunk_size.max(1) as usize;
         for chunk in &descriptor.chunks {
-            let start = chunk.index as usize * size;
-            let end = start.saturating_add(chunk.len as usize).min(content.data.len());
-            if start >= content.data.len() || end > content.data.len() {
+            let (start, end) = crate::torrent::chunk_range(
+                chunk.index,
+                descriptor.chunk_size,
+                content.data.len(),
+            )
+            .ok_or_else(|| {
+                Error::Protocol("the plan of the published content does not fit its bytes".into())
+            })?;
+            let data = &content.data[start..end];
+            // The hash of the chunk is checked before it reaches the store:
+            // the store blinds what it is given and does not know the plan.
+            if crate::crypto::sha3_512(data) != chunk.hash || data.len() != chunk.len as usize {
                 return Err(Error::Protocol(
-                    "the plan of the published content does not fit its bytes".into(),
+                    "the bytes of the served content do not match its plan".into(),
                 ));
             }
-            let entry = self
-                .store
-                .put_chunk(&storage_key, chunk.index, &content.data[start..end])?;
+            let entry = self.store.put_chunk(&storage_key, chunk.index, data)?;
             self.store.append_chunk_entry(&storage_key, &entry)?;
             chunks.push(entry);
         }
@@ -2732,7 +2752,19 @@ mod tests {
         }
 
         let resumed = engine.resume(&status.id).unwrap();
-        assert_eq!(resumed.state, TorrentStateKind::Downloading);
+        // A content of the catalogue is the content of this node: the
+        // resume of it has nothing to fetch, and the transfer is complete
+        // from the first moment.  A content of another node is a transfer.
+        let own = engine
+            .served()
+            .iter()
+            .any(|content| content.magnet_uri == resumed.magnet);
+        if own {
+            assert_eq!(resumed.state, TorrentStateKind::Seeding);
+            assert_eq!(resumed.completed, resumed.chunk_count);
+        } else {
+            assert_eq!(resumed.state, TorrentStateKind::Downloading);
+        }
         assert!(resumed.chunk_count > 0);
         assert!(resumed.error.is_none());
         engine.shutdown();
@@ -2812,10 +2844,10 @@ mod tests {
         // saw those bytes finds them with a blind search and downloads
         // them, and the bytes it holds are the bytes that were published.
         let publisher = Engine::new(temp_config("published")).unwrap();
-        // Two chunks of the default size: the plan of the publication uses
-        // the chunk size of the overlay, and a content of 70 000 bytes would
-        // be one chunk.
-        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE as usize;
+        // Two chunks of the size that a publication uses: the block of the
+        // blinded store, so that a content of one block would be one chunk.
+        let chunk_size = crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32)
+            as usize;
         let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
             .map(|i| (i % 251) as u8)
             .collect();
