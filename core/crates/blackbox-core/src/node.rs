@@ -2149,8 +2149,20 @@ impl Node {
                 // packet count of the answering side does not describe the
                 // transfer either.  A node without a cover setting keeps no
                 // session and skips this.
-                let levelled =
-                    self.config.cover_frames > 0 && matches!(payload, RequestPayload::Chunk { .. });
+                // The reply path is the route of the answer: the cover
+                // frames of the session travel it as well, so the count of
+                // the packets of an answer is levelled on the way back and
+                // not only on the way in.  The last hop of a resolved reply
+                // path is this node itself, and a route that ends where it
+                // starts is not a route.
+                let answer_hops: Vec<crate::transport::RouteHop> = reply_path
+                    .iter()
+                    .filter(|info| info.node_id != self.identity.node_id)
+                    .map(crate::transport::RouteHop::from)
+                    .collect();
+                let levelled = self.config.cover_frames > 0
+                    && matches!(payload, RequestPayload::Chunk { .. })
+                    && !answer_hops.is_empty();
                 if levelled {
                     self.begin_session();
                 }
@@ -2174,14 +2186,7 @@ impl Node {
                     // cover is best effort - the answer is already on its
                     // way, and a frame that cannot be built must not turn
                     // it into an error.
-                    let hops: Vec<crate::transport::RouteHop> = reply_path
-                        .iter()
-                        .filter(|info| info.addr != self.identity.info.addr)
-                        .map(crate::transport::RouteHop::from)
-                        .collect();
-                    if !hops.is_empty() {
-                        let _ = self.close_session(&hops);
-                    }
+                    let _ = self.close_session(&answer_hops);
                 }
                 wipe_key_material(&mut session_key);
                 // The answer is on its way: the node forgets who asked.
@@ -4252,6 +4257,32 @@ mod tests {
         }
     }
 
+    /// A provider of a test: it answers every chunk request with a chunk.
+    ///
+    /// The payload is the one of a real answer, so the answer is a message
+    /// of the size that a chunk has - the count of the frames of the session
+    /// of the provider follows the size of the answer.
+    struct Serving {
+        chunk: Vec<u8>,
+    }
+
+    impl RequestHandler for Serving {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            match payload {
+                RequestPayload::Chunk { index, .. } => Ok(ResponsePayload::Chunk {
+                    index: *index,
+                    data: self.chunk.clone(),
+                }),
+                _ => Ok(ResponsePayload::Ok),
+            }
+        }
+    }
+
     /// One session of `messages` round trips over a fresh pair of nodes.
     ///
     /// Every request is one message and one frame, and its answer is
@@ -4344,7 +4375,9 @@ mod tests {
             ..test_config()
         };
         let (client, server) = build_pair_with(&network, config.clone(), config);
-        server.set_handler(Arc::new(Answering));
+        server.set_handler(Arc::new(Serving {
+            chunk: vec![7u8; 16],
+        }));
         let hops = vec![RouteHop::from(&server.identity.info)];
         // The client opens the session of the round the way the engine does:
         // before the first frame of the round, never after a single message.
@@ -4400,6 +4433,9 @@ mod tests {
             one, two,
             "two rounds of a different size are the same count on the wire"
         );
+        // The provider fills its answer to the level of the same session,
+        // the client fills its own: the exchange is two sessions that are
+        // levelled to the same number.
         assert_eq!(
             one,
             session as u64 * 2,
