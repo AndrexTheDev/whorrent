@@ -619,19 +619,63 @@ indexes.  The shard is bounded at the query (`MAX_SLOTS`), it appends only a
 slot that a directory handed over, and a directory that hands out an
 announcement the shard refuses names the shard and the reason.
 
-**What it still needs.**  The engine still serves the catalogue of the
-demonstration and only the catalogue: `build_demo_catalogue` is the fixed list,
-no engine call announces a content of its own, and there is no way for a user
-to publish or to serve one.  The index can grow now, the publishing path that a
-user can drive end to end — announce, index, serve, and find again after a
-restart — is the part that is left.
+**A node publishes a content of its own.**  `Engine::publish(name, data,
+keywords, discoverable)` is the path a user drives: it builds the plan of the
+bytes, refuses an empty content and one that is larger than the index can
+address, draws the secret of the content from the random source of the node,
+publishes a private route if the node has none (the announcement carries the
+route, so the route comes first), announces the plan to the directory — which
+hands the slot and the keywords to the shards — and only then takes the content
+into its own store and answers chunks from it.  The order is the order of the
+protocol: a slot that named a route nobody published would be a content that
+cannot be reached, and a seeder that announced before it could serve would
+answer the first client with a failure.
+
+The content is cut in the blocks of the blinded store (`POOL_BLOCK_SIZE`), not
+in the chunks of a transfer: the store refuses a chunk that is larger than a
+page of its pool, and a publication is stored the way every other content is
+stored.  The publisher's own client is a peer of the content at once
+(`adopt_own_content`): the descriptor is checked like a descriptor of a
+provider is checked — it has to fit together, it has to be the content that the
+link names and it has to be the plan that the directory announced — the chunks
+are written into the blinded store under the key of the secret, and the
+transfer is complete.  Without that a publisher would send a request over a
+private route that points at itself, which the route check of the transport
+refuses, and rightly so.
+
+`Engine::served()` answers what the node serves, and `PublishOutcome` answers
+the magnet link, the content id, the identifier of the plan, the size, the
+number of the chunks and the keywords that were indexed.
+
+**What it still needs.**  A publication is not reachable from the user
+interface: there is no FFI function, no JNI export and no screen for it, so a
+user of the app cannot publish yet — the path exists in the core and is driven
+by the tests.  There is no way to remove a published content from the directory
+either; an announcement stays until the directory is rebuilt.  The keywords are
+indexed, but a search hit alone does not download a content that the publisher
+did not mark discoverable: the hit carries no secret of the magnet, and the
+secret is what the holder of a link has.
 
 **How it is proved.**  `node::tests::an_announced_content_is_found_by_its_content_id_and_by_a_search`
 publishes from a node that is not the engine, checks that the slot landed in
 every shard with the same commitment, and resolves the content afterwards both
 by its content id and by a word of its title over a client that never searched
 for it.  `a_repeated_announcement_moves_no_slot_and_a_second_publisher_cannot_take_one`
-proves that a second announcement appends nothing, and
+proves that a second announcement appends nothing,
+`engine::tests::a_content_that_a_node_publishes_is_found_and_downloaded` drives
+the whole path — publish, parse the link, serve, add the link, transfer,
+compare the exported bytes with the published ones — and
+`engine::tests::a_published_content_is_found_by_a_blind_search` proves that the
+word of the title and the keyword of the caller both reach the index while an
+unknown word finds nothing, and
+`engine::tests::a_publication_that_the_node_cannot_serve_is_refused` keeps an
+empty publication out.  The last step needed a repair of the index itself: a
+blind keyword query returned the **first** entry of a bucket whose hash
+matched, so two contents that shared a word hid each other — invisible with the
+catalogue, where no word occurred twice, and immediate with the first
+publication.  The query returns every matching position now, and the client
+reads the shape of the index again after an announcement, because the index
+grows by a slot and the shape is the length of a blind query, and
 `a_publisher_announces_a_descriptor_and_a_client_fetches_it` with the two
 regressions next to it keep the directory itself in check — the sealed plan,
 the taken alias and the took-over content id.  The transfer of the chunks of
