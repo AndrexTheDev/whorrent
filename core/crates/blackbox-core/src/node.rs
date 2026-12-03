@@ -4661,7 +4661,11 @@ mod tests {
             .find(|node| node.identity.node_id == relay_info.node_id)
             .expect("the relay of the box is a node of the test network");
         let (next_addr, next_id, inner) =
-            unwrap_onion(&relay.identity.keys.secret_bytes(), relay.node_id, packet)
+            unwrap_onion(
+                &relay.identity.keys.secret_bytes(),
+                relay.identity.node_id,
+                packet,
+            )
                 .expect("the layer of the letter opens for the relay");
         assert_eq!(next_id, relay_info.node_id, "the letter stops at the relay");
         assert_eq!(next_addr, relay_info.addr);
