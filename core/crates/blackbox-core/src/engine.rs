@@ -3575,12 +3575,13 @@ mod tests {
             ..temp_config(name)
         };
         let engine = Engine::new(config).expect("the engine is built");
-        // A content of the catalogue that another test does not serve a
-        // fixture for: the tests of the provider substitute the handler of
-        // the demo seeder, and a test that ran before this one would have
-        // left one behind.
+        // The catalogue of the demonstration is indexed with five titles,
+        // and the seeder serves the third one: the archive of the
+        // demonstration.  A title that the seeder does not hold is refused
+        // by the seeder - named and honestly - and not answered with the
+        // plan of the content that it happens to serve.
         let hit = engine
-            .search("arch")
+            .search("demonstration")
             .expect("the catalogue is searchable")
             .into_iter()
             .next()
