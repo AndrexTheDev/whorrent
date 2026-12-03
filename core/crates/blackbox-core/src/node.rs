@@ -2212,7 +2212,11 @@ impl Node {
 
     /// Handle the payload of a request and wipe its sensitive parts before
     /// they are released, whatever the handling decided.
-    fn handle_request(&self, session_key: &[u8; 32], mut payload: RequestPayload) -> Result<ResponsePayload> {
+    fn handle_request(
+        &self,
+        session_key: &[u8; 32],
+        mut payload: RequestPayload,
+    ) -> Result<ResponsePayload> {
         let result = self.handle_request_inner(session_key, &payload);
         // The scalars of a blind query name the bucket or the slot of the
         // index when they are combined: the copy of the node is wiped as
@@ -4221,6 +4225,32 @@ mod tests {
         }
     }
 
+    /// A provider of a test: it answers every chunk request with a chunk.
+    ///
+    /// The payload is the one of a real answer, so the answer is a message
+    /// of the size that a chunk has - the count of the frames of the session
+    /// of the provider follows the size of the answer.
+    struct Serving {
+        chunk: Vec<u8>,
+    }
+
+    impl RequestHandler for Serving {
+        fn handle(
+            &self,
+            _node: &Node,
+            _session_key: &[u8; 32],
+            payload: &RequestPayload,
+        ) -> Result<ResponsePayload> {
+            match payload {
+                RequestPayload::Chunk { index, .. } => Ok(ResponsePayload::Chunk {
+                    index: *index,
+                    data: self.chunk.clone(),
+                }),
+                _ => Ok(ResponsePayload::Ok),
+            }
+        }
+    }
+
     /// One session of `messages` round trips over a fresh pair of nodes.
     ///
     /// Every request is one message and one frame, and its answer is
@@ -4293,6 +4323,91 @@ mod tests {
         assert_eq!(bare_cover, 0, "the default sends no cover traffic");
         assert_eq!(bare_one, 2, "a request and its answer, and nothing else");
         assert_eq!(bare_three, 6);
+    }
+
+    /// One round of chunk requests over a fresh pair of nodes.
+    ///
+    /// The client asks for `chunks` chunks in one round - that is one
+    /// session of its cover traffic - and the provider answers every one of
+    /// them.  What is returned is the count of the frames of the client and
+    /// the cover frames of the client.
+    fn frames_of_a_chunk_round(
+        chunks: u64,
+        cover_frames: usize,
+        payload: RequestPayload,
+    ) -> (u64, u64) {
+        let network = SimNetwork::new([46u8; 32]);
+        let config = NodeConfig {
+            cover_frames,
+            ..test_config()
+        };
+        let (client, server) = build_pair_with(&network, config.clone(), config);
+        server.set_handler(Arc::new(Serving {
+            chunk: vec![7u8; 16],
+        }));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        // The client opens the session of the round the way the engine does:
+        // before the first frame of the round, never after a single message.
+        client.begin_session();
+        for _ in 0..chunks {
+            client
+                .request(&hops, payload.clone(), Duration::from_secs(2))
+                .expect("the request is answered");
+        }
+        client.close_session(&hops).expect("the session is closed");
+        let client_stats = client.stats();
+        assert_eq!(client_stats.messages_sent, chunks);
+        (
+            client_stats.emitted_frames,
+            client_stats.cover_frames_sent,
+        )
+    }
+
+    #[test]
+    fn a_round_of_chunks_is_one_session_of_cover_traffic() {
+        // Item 2.4, the half that the engine was missing: the node could fill
+        // a session, but a round of two chunks and a round of four chunks were
+        // different counts on the wire.
+        //
+        // A round of the engine asks for a batch, and a batch is at most
+        // `MAX_CHUNK_BATCH` chunks.  With a session of that width every round
+        // of the engine lands on the same count, and the difference is carried
+        // by cover frames.  Without the setting the count follows the round,
+        // which is what the client did before.
+        let request = |index: u64| RequestPayload::Chunk {
+            index,
+            proof: [0u8; 32],
+            extra: Vec::new(),
+        };
+        let session = MAX_CHUNK_BATCH;
+        let (bare_one, _) = frames_of_a_chunk_round(1, 0, request(0));
+        let (bare_two, _) = frames_of_a_chunk_round(2, 0, request(0));
+        assert_eq!(
+            bare_two,
+            bare_one * 2,
+            "without cover the count follows the round"
+        );
+
+        let (one, one_cover) = frames_of_a_chunk_round(1, session, request(0));
+        let (two, two_cover) = frames_of_a_chunk_round(2, session, request(0));
+        assert_eq!(
+            one, two,
+            "two rounds of a different size are the same count on the wire"
+        );
+        assert_eq!(
+            one,
+            session as u64,
+            "the round lands on the grid of the session"
+        );
+        assert!(
+            one_cover > two_cover,
+            "the smaller round hides the difference in cover frames"
+        );
+        assert_eq!(
+            one_cover - two_cover,
+            1,
+            "the one message that the smaller round has less is one cover frame"
+        );
     }
 
     #[test]

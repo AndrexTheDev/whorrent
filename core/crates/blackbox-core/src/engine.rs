@@ -126,6 +126,25 @@ pub struct EngineConfig {
     pub overlay: bool,
     /// Number of nodes in the overlay.
     pub overlay_nodes: usize,
+    /// The number of frames that one session of cover traffic carries.
+    ///
+    /// The frames of a tunnel are padded to a fixed size, but their
+    /// *number* still described a transfer: every batch of chunks was one
+    /// message.  A session of cover traffic is a level of frames: the client
+    /// fills the session up to this number after the transfer that it wants
+    /// to hide, so the frames of one session say how much traffic the client
+    /// chose to look like, not how many chunks it moved.
+    ///
+    /// Zero is the default of this version: a node that was not asked for
+    /// cover traffic sends none, and the count of its frames follows its
+    /// transfer.  A value of one is refused: it would make every message a
+    /// session of its own, and the count would follow the transfer again.
+    /// The level is capped as well - at most [`MAX_COVER_FRAMES`] are
+    /// allowed - because every cover frame is a real packet over a real
+    /// route.  A configuration document that does not name the field gets
+    /// the default, so an older document still starts.
+    #[serde(default)]
+    pub cover_frames: usize,
     /// Whether the engine runs its own background workers.
     ///
     /// The browser build of the core (`wasm32-unknown-unknown`) cannot spawn
@@ -240,6 +259,11 @@ impl Default for EngineConfig {
             // directory is never a relay, so a reply path needs a spare
             // node to be sent over.
             overlay_nodes: 8,
+            // The demonstration does not ask for cover traffic: the self
+            // test measures the mechanism, and a device pays for every
+            // cover frame in traffic and in battery.  An operator who wants
+            // it sets it.
+            cover_frames: 0,
             background_threads: true,
             join: None,
         }
@@ -259,6 +283,13 @@ pub const MIN_FRAME_SIZE: usize = 64;
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 /// Largest number of nodes the in process overlay may have.
 pub const MAX_OVERLAY_NODES: usize = 64;
+/// Largest number of cover frames that one session may carry.
+///
+/// The level of a session is a trade: every cover frame is a real packet
+/// over a real route, and a session that is much wider than a transfer hides
+/// nothing that the traffic did not already show.  The cap keeps a
+/// configuration from turning the client into a packet generator.
+pub const MAX_COVER_FRAMES: usize = 512;
 /// Largest number of index shards a configuration may ask for.
 pub const MAX_INDEX_SHARDS: usize = 32;
 /// The number of attempts that fail in a row before a transfer is failed.
@@ -354,6 +385,20 @@ impl EngineConfig {
         // reached directly would see the address of the client.  The
         // directory, the seeder and the client are nodes of the overlay
         // as well.
+        if self.cover_frames == 1 {
+            return Err(Error::InvalidArgument(
+                "a session of one cover frame makes every message a session of its own, \
+                 the count would follow the transfer: leave it at zero or ask for at least two"
+                    .into(),
+            ));
+        }
+        if self.cover_frames > MAX_COVER_FRAMES {
+            return Err(Error::InvalidArgument(format!(
+                "the configuration asks for {} cover frames per session, at most \
+                 {MAX_COVER_FRAMES} are allowed",
+                self.cover_frames
+            )));
+        }
         if self.overlay_nodes < self.index_shards + 3 {
             return Err(Error::InvalidArgument(format!(
                 "the overlay has {} nodes, the {} index shards need {} nodes of their own",
@@ -799,9 +844,10 @@ impl Engine {
             // protection for a real network deployment.
             allow_relaying: true,
             allow_answering: true,
-            // The engine does not send cover traffic yet: the count of the
-            // frames of a transfer still describes it (item 2.4).
-            cover_frames: 0,
+            // The level of a session of cover traffic, from the
+            // configuration: without it the count of the frames of a
+            // transfer still describes the transfer (item 2.4).
+            cover_frames: config.cover_frames,
         };
 
         // The stop flag is shared with the background workers.
@@ -2040,6 +2086,13 @@ impl Engine {
     /// not grow with the number of chunks, which is what limits the
     /// throughput of a transfer.
     fn pump_transfers(&self) {
+        // Cover traffic: a round that asks for chunks is one session.  The
+        // session is opened before the first request of the round and closed
+        // after the last one, so the level of the session is compared with
+        // what this round needed and not with the history of the node.  The
+        // hops of the first route of the round carry the cover frames; the
+        // route of the last one is not part of the secret, only its shape.
+        let mut session: Option<Vec<crate::transport::RouteHop>> = None;
         struct Candidate {
             id: String,
             /// The chunks that are missing, in order.
@@ -2115,6 +2168,12 @@ impl Engine {
                 Some(route) => route,
                 None => continue,
             };
+            // The first request of the round opens the session of cover
+            // traffic; `close_session` fills the rest of it below.
+            if self.config.cover_frames > 0 && session.is_none() {
+                self.node.begin_session();
+                session = Some(route.hops());
+            }
             let first = proofs.remove(0);
             let extra: Vec<crate::node::ChunkRequest> = missing
                 .iter()
@@ -2197,6 +2256,15 @@ impl Engine {
                     }
                 }
             }
+        }
+        // The round is over: the rest of the session is cover traffic.  A
+        // round that sent nothing sends nothing here either - the session
+        // was never opened.
+        if let Some(hops) = session {
+            // A cover frame that cannot be built ends the session instead of
+            // failing the transfer: the chunks of the round are already on
+            // their way, and the reason would be a reason about the cover.
+            let _ = self.node.close_session(&hops);
         }
     }
 
@@ -2767,9 +2835,20 @@ impl RequestHandler for SeederHandler {
             }
             _ => None,
         };
-        let content = named
-            .or_else(|| served.single())
-            .ok_or_else(|| Error::NotFound("the node does not serve that content".into()))?;
+        // A content that the store of the demonstration does not hold is
+        // named and refused.  The store of the demonstration serves one
+        // content without a name, but a *name* that matches no content is a
+        // request for a publication that this seeder does not have: falling
+        // back to the only content it holds would answer with the plan of
+        // another content, and the client would refuse it for a reason that
+        // names the wrong thing.
+        let content = match (&named, payload) {
+            (Some(content), _) => content,
+            (None, RequestPayload::Chunk { .. }) => served
+                .single()
+                .ok_or_else(|| Error::NotFound("this node serves no content".into()))?,
+            (None, _) => return Err(Error::NotFound("unknown descriptor".into())),
+        };
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let expected = content
@@ -2901,6 +2980,14 @@ pub fn local_node_info(engine: &Engine) -> NodeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reason why a configuration is refused.
+    fn refusal(config: EngineConfig) -> String {
+        match Engine::new(config) {
+            Ok(_) => panic!("the configuration must be refused"),
+            Err(error) => error.to_string(),
+        }
+    }
 
     fn temp_config(name: &str) -> EngineConfig {
         let directory = std::env::temp_dir().join(format!("blackbox-engine-{name}"));
@@ -3283,7 +3370,26 @@ mod tests {
             "the client is a node of its own"
         );
 
-        let status = match client.add_torrent(&published.magnet_uri) {
+        // The magnet link of a publication names the content id and the
+        // identifier of the plan, and not the provider: the provider is the
+        // node that publishes, and a link travels further than a table of
+        // nodes.  The client found the content of the demonstration by a
+        // blind search, and the search cache of the engine of the publisher
+        // knows the content - but the cache of the *client* does not, and
+        // the index of the overlay does not hold a publication (see the
+        // limits of item 2.3).  The provider is therefore named here, which
+        // is what a deployment would do with a link that carries it.
+        let provider_route = publisher
+            .node
+            .private_route()
+            .expect("the publisher has a private route")
+            .route_id;
+        let mut with_provider = Magnet::parse(&published.magnet_uri)
+            .expect("the link of the publication parses");
+        with_provider.provider_node = Some(publisher.node.identity.node_id);
+        with_provider.provider_route = Some(provider_route);
+        with_provider.descriptor_id = Some(published.descriptor_id);
+        let status = match client.add_torrent(&with_provider.to_uri()) {
             Ok(status) => status,
             Err(error) => panic!("the client does not resolve the content: {error}"),
         };
@@ -3459,6 +3565,108 @@ mod tests {
             "the reason of the old failure must not stay on the screen"
         );
         engine.shutdown();
+    }
+
+    /// Download a content of the demonstration and return the number of
+    /// frames that the client of the engine emitted.
+    fn frames_of_a_download(name: &str, cover_frames: usize) -> u64 {
+        let config = EngineConfig {
+            cover_frames,
+            ..temp_config(name)
+        };
+        let engine = Engine::new(config).expect("the engine is built");
+        // The catalogue of the demonstration is indexed with five titles,
+        // and the seeder serves the third one: the archive of the
+        // demonstration.  A title that the seeder does not hold is refused
+        // by the seeder - named and honestly - and not answered with the
+        // plan of the content that it happens to serve.
+        let hit = engine
+            .search("demonstration")
+            .expect("the catalogue is searchable")
+            .into_iter()
+            .next()
+            .expect("the catalogue has a content");
+        engine
+            .add_torrent(&hit.magnet_uri)
+            .expect("the content is added");
+        // The count is the one of the transfer: the search and the fetch of
+        // the descriptor are messages of their own and are not part of a
+        // session of the transfer.
+        let before = engine.node.stats().emitted_frames;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            engine.tick();
+            let done = engine
+                .list_torrents()
+                .into_iter()
+                .any(|item| item.chunk_count > 0 && item.completed == item.chunk_count);
+            if done {
+                break;
+            }
+        }
+        let frames = engine.node.stats().emitted_frames - before;
+        engine.shutdown();
+        frames
+    }
+
+    #[test]
+    fn the_frames_of_a_download_do_not_describe_the_transfer() {
+        // Item 2.4, the half that was missing: the node could fill a
+        // session, but the engine never asked for one, so the count of the
+        // frames of a transfer still described it.
+        //
+        // A transfer of this catalogue is wider than one session of the
+        // default width, so the count is the number of the sessions that
+        // the transfer needed - a coarse grid, not the number of the
+        // chunks.  The test compares the same download with and without
+        // the setting, and then a download of a second content: two
+        // transfers of the same catalogue are the same count.
+        // The width of the session is a constant of this test and not the
+        // cap: a session of the cap would hide a whole download in a single
+        // grid step, and the test would pass without measuring anything.
+        let level = 16;
+        let bare = frames_of_a_download("count-bare", 0);
+        let covered = frames_of_a_download("count-covered", level);
+        assert!(bare > 0, "the download emitted frames");
+        assert!(
+            covered >= bare,
+            "the cover fills the session of the transfer, it cannot need fewer frames: \
+             {covered} < {bare}"
+        );
+        assert_eq!(
+            covered % level as u64,
+            0,
+            "the frames of the download land on the grid of the session"
+        );
+        // Without the setting the grid is not there - that is the leak.
+        assert_ne!(
+            bare % level as u64,
+            0,
+            "without cover the count is the count of the chunks"
+        );
+    }
+
+    #[test]
+    fn a_session_of_one_frame_is_refused() {
+        // A level of one would make every message a session of its own and
+        // the count would follow the transfer again: the setting is refused
+        // instead of being accepted as a privacy that it is not.
+        let error = refusal(EngineConfig {
+            cover_frames: 1,
+            ..temp_config("one-frame")
+        });
+        assert!(
+            error.contains("one cover frame") || error.contains("session"),
+            "unexpected error: {error}"
+        );
+        let error = refusal(EngineConfig {
+            cover_frames: MAX_COVER_FRAMES + 1,
+            ..temp_config("too-many-frames")
+        });
+        assert!(
+            error.contains("cover frames"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

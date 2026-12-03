@@ -1338,10 +1338,17 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
 /// in the code of the scenario and would rot the moment a request grows a
 /// field; the measurement keeps the scenario about the mechanism.
 ///
+/// The scenario counts the frames that the **client** emits, because the
+/// client is the side that can open and close a session: a provider cannot
+/// know where a round of a client starts, so its answers are frames of their
+/// own.  That limit is named here and in the summary of the scenario.
+///
 /// The scenario names what the mechanism buys and what it does not: the grid
 /// is a multiple, not a constant, so a transfer that outgrows a session is
-/// still wider than one that fits into it, and the count of the answers of
-/// the provider is not levelled by the client's session.
+/// still wider than one that fits into it, and the grid is only as fine as
+/// the level of the session - a transfer of one chunk and one of two chunks
+/// are the same count, but the width of the grid still says roughly how much
+/// traffic the session carried.
 pub fn scenario_packet_count() -> Result<ScenarioResult> {
     let bare = TestOverlay::build(
         [73u8; 32],
@@ -1448,6 +1455,11 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
             "the content has {available} chunks, the scenario asked for {chunks}"
         )));
     }
+    // The session of the round is the one of the client: it opens it before
+    // the first frame and closes it after the last one.  The answers of the
+    // provider are frames of their own and are not levelled - a node that
+    // answers cannot know where a round starts -, and the scenario says so
+    // instead of counting both sides and calling the count levelled.
     overlay.client.begin_session();
     let before = overlay.client.stats().emitted_frames;
     for index in 0..chunks {

@@ -617,6 +617,7 @@ fn a_configuration_cannot_ask_for_a_single_operator() {
         overlay: false,
         overlay_nodes: 8,
         background_threads: false,
+        cover_frames: 0,
         join: None,
     };
     let mut document = serde_json::to_value(&config).expect("the configuration is a document");
