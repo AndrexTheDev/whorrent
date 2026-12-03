@@ -2211,22 +2211,10 @@ impl DiscoveryClient {
     /// counter, so a shape that is read while an announcement lands is
     /// either the one before it or the one after it.
     pub fn apply_shape(&self, shape: IndexShape) -> Result<()> {
-        // The fields are a cache of what the shards announce; they are
-        // written under the lock of the random source so that a query never
-        // reads half of a shape.
-        let _guard = crate::guard::lock(&self.rng);
-        // Safety of the interior mutability: the guard above is the write
-        // side of every query of this client, because a query draws its
-        // scalars under the same lock before it reads the shape.
-        let this = self as *const DiscoveryClient as *mut DiscoveryClient;
-        // SAFETY: see above - the write happens while the lock of the
-        // random source is held, and every reader holds it as well.
-        unsafe {
-            (*this).bucket_count = shape.bucket_count;
-            (*this).bucket_capacity = shape.bucket_capacity;
-            (*this).slot_count = shape.slot_count;
-            (*this).keyword_count = shape.keyword_count;
-        }
+        // The write happens lock-free and atomic: a query may read the
+        // shape while an announcement rewrites it, and each of the four
+        // numbers is read on its own by the query that uses it.
+        self.shape.apply(shape);
         Ok(())
     }
 
@@ -2869,7 +2857,7 @@ mod tests {
         let slot = client.resolve_keyword("file7").expect("the keyword resolves");
         assert_eq!(slot.magnet, [7u8; crate::torrent::CONTENT_ID_LEN]);
         let wiped = WIPED_PIR.with(|watch| watch.borrow_mut().take().unwrap());
-        let block_len = client.bucket_capacity * KEYWORD_ENTRY_LEN;
+        let block_len = client.shape().bucket_capacity * KEYWORD_ENTRY_LEN;
         let lengths: Vec<usize> = wiped.iter().map(Vec::len).collect();
         // Keyword query: the two answers and the block, then the two
         // scalar vectors.  Slot query: the two answers and the raw slot,
@@ -2878,9 +2866,9 @@ mod tests {
             lengths,
             vec![
                 block_len, block_len, block_len,
-                client.bucket_count, client.bucket_count,
+                client.shape().bucket_count, client.shape().bucket_count,
                 SLOT_LEN, SLOT_LEN, SLOT_LEN,
-                client.slot_count, client.slot_count,
+                client.shape().slot_count, client.shape().slot_count,
             ],
             "every buffer of both queries is wiped exactly once"
         );

@@ -1148,7 +1148,7 @@ impl Engine {
                 crate::discovery::MAX_SLOTS
             )));
         }
-        let mut descriptor = TorrentDescriptor::from_bytes(name, &data, chunk_size);
+        let descriptor = TorrentDescriptor::from_bytes(name, &data, chunk_size);
         descriptor.validate()?;
         // The secret of the content: it travels in the magnet link and in
         // the proof of a chunk request, and it seals the plan.  It is drawn
