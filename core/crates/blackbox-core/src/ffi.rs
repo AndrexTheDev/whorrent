@@ -875,7 +875,7 @@ mod tests {
                 .as_str()
                 .expect("the publication carries its link");
             assert!(
-                link.starts_with(crate::torrent::magnet_scheme()),
+                link.starts_with(&crate::torrent::magnet_scheme()),
                 "the link opens with the scheme of the overlay: {link}"
             );
             assert_eq!(publication["size"], serde_json::json!(payload.len()));

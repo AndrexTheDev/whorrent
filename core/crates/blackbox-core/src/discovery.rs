@@ -2460,6 +2460,14 @@ impl DiscoveryClient {
         Ok(())
     }
 
+    /// Resolve a content id into an index slot, without blinding.
+    ///
+    /// The client already holds the content id - it travels in the magnet
+    /// link that the user pasted - so the lookup of the content reveals
+    /// nothing that the client did not bring with it.  It asks one shard,
+    /// picked at random so that no single operator sees every lookup of a
+    /// client, and the answer is the slot of the content or `None` when the
+    /// index does not hold it.
     pub fn resolve_content(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<Option<IndexSlot>> {
         // One shard is enough: the answer is not blinded, so there is no
         // pair of halves to combine.  The shard is picked at random so
