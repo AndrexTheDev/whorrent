@@ -647,14 +647,24 @@ refuses, and rightly so.
 the magnet link, the content id, the identifier of the plan, the size, the
 number of the chunks and the keywords that were indexed.
 
-**What it still needs.**  A publication is not reachable from the user
-interface: there is no FFI function, no JNI export and no screen for it, so a
-user of the app cannot publish yet — the path exists in the core and is driven
-by the tests.  There is no way to remove a published content from the directory
-either; an announcement stays until the directory is rebuilt.  The keywords are
-indexed, but a search hit alone does not download a content that the publisher
-did not mark discoverable: the hit carries no secret of the magnet, and the
-secret is what the holder of a link has.
+**The path has a surface.**  The C ABI exports `bb_publish` and `bb_served`,
+the JNI bridge exports `nativePublish` and `nativeServed`, and the
+WebAssembly binding exports `publish` and `served`, so the same path runs in
+the Android application and in the browser QA console.  The Android client has
+a screen of its own: a file picker, a title, the words for the blind search, a
+switch for the discoverable secret and the link of the last publication; the
+limits of a publication stand next to the button that publishes.  The payload
+crosses the JNI bridge as hexadecimal text — the bridge is a text surface, and
+a byte array would need a second copy of the same size on both sides of the
+boundary.
+
+**What it still needs.**  There is no way to remove a published content from
+the directory: an announcement stays until the directory is rebuilt.  The
+keywords are indexed, but a search hit alone does not download a content that
+the publisher did not mark discoverable — the hit carries no secret of the
+magnet, and the secret is what the holder of a link has.  The whole payload is
+read into the memory of the process before it is published, so a file that does
+not fit into the memory of the device cannot be published.
 
 **How it is proved.**  `node::tests::an_announced_content_is_found_by_its_content_id_and_by_a_search`
 publishes from a node that is not the engine, checks that the slot landed in
@@ -669,7 +679,11 @@ compare the exported bytes with the published ones — and
 word of the title and the keyword of the caller both reach the index while an
 unknown word finds nothing, and
 `engine::tests::a_publication_that_the_node_cannot_serve_is_refused` keeps an
-empty publication out.  The last step needed a repair of the index itself: a
+empty publication out, `ffi::tests::a_publication_over_the_c_abi_answers_with_its_link`
+drives the C ABI — publish, list what is served, refuse an empty payload, name
+keywords that are not an array — and the browser QA console publishes a content
+in Chromium (`web/tests/console.spec.js`) and finds it again with a blind
+search.  The last step needed a repair of the index itself: a
 blind keyword query returned the **first** entry of a bucket whose hash
 matched, so two contents that shared a word hid each other — invisible with the
 catalogue, where no word occurred twice, and immediate with the first
