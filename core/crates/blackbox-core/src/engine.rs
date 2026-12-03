@@ -3589,6 +3589,10 @@ mod tests {
         engine
             .add_torrent(&hit.magnet_uri)
             .expect("the content is added");
+        // The count is the one of the transfer: the search and the fetch of
+        // the descriptor are messages of their own and are not part of a
+        // session of the transfer.
+        let before = engine.node.stats().emitted_frames;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
             engine.tick();
@@ -3600,7 +3604,7 @@ mod tests {
                 break;
             }
         }
-        let frames = engine.node.stats().emitted_frames;
+        let frames = engine.node.stats().emitted_frames - before;
         engine.shutdown();
         frames
     }
