@@ -1189,6 +1189,12 @@ impl Engine {
                 "the directory announced another content id than the plan".into(),
             ));
         }
+        // The index grew by the slot of this publication, and the number of
+        // the slots is the length of a blind query.  The engine reads the
+        // shape again before anything else queries the index: a client that
+        // kept the old shape would send a query that no shard holds any
+        // more, and its searches would fail until the next start.
+        self.refresh_index()?;
         let magnet_uri = magnet.to_uri();
         // The content is in the store before the answer: a client that reads
         // the magnet out of this answer can ask for a chunk immediately.
@@ -1216,6 +1222,19 @@ impl Engine {
             chunk_count: descriptor.chunk_count(),
             keywords: announced,
         })
+    }
+
+    /// Read the shape of the index again.
+    ///
+    /// The discovery client is shared behind an `Arc`, so its shape is
+    /// refreshed through a short write of the fields that describe the
+    /// index.  A client that searches while an announcement lands sees
+    /// either the shape before it or the one after it, never a mixture: the
+    /// two are read from the shards and nothing is derived from a local
+    /// counter.
+    fn refresh_index(&self) -> Result<()> {
+        let shape = crate::discovery::read_index_shape(&self.discovery.shards())?;
+        self.discovery.apply_shape(shape)
     }
 
     /// The contents that this node serves.
