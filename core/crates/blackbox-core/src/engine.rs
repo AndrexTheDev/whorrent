@@ -830,11 +830,6 @@ impl Engine {
                     node_config.clone(),
                     node_seed,
                 )?);
-                // The node has to be moved while the requests below wait
-                // for their answer, and it shares the overlay with the
-                // engine that built it: without threads, the pump of this
-                // client moves the nodes of that engine as well.
-                start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
                 // A node that joins an overlay is a client of its directory
                 // and has to be known: the answer of a request travels back
                 // over a blind reply path, and a relay that does not know
@@ -856,6 +851,11 @@ impl Engine {
                     other.add_node(node.identity.info.clone());
                 }
                 nodes.push(node);
+                // The node has to be moved while the requests below wait
+                // for their answer, and it shares the overlay with the
+                // engine that built it: without threads, the pump of this
+                // client moves the nodes of that engine as well.
+                start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
                 (
                     overlay.directory.clone(),
                     overlay.shards.clone(),
