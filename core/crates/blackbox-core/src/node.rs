@@ -2143,6 +2143,20 @@ impl Node {
                 // The shared secret has done its work once the session key
                 // exists; the session key once the answer is sent.
                 wipe_key_material(&mut shared);
+                // A request that asks for chunks opens a session of the
+                // cover traffic of this node: the level of the session is
+                // compared with the frames that the answer needed, so the
+                // packet count of the answering side does not describe the
+                // transfer either.  A node without a cover setting keeps no
+                // session and skips this.
+                let levelled = self.config.cover_frames > 0
+                    && matches!(
+                        payload,
+                        RequestPayload::Chunk { .. } | RequestPayload::Chunks { .. }
+                    );
+                if levelled {
+                    self.begin_session();
+                }
                 let response = self.handle_request(&session_key, payload);
                 let reply = WipeResponse(match response {
                     Ok(payload) => Message::Response {
@@ -2156,6 +2170,22 @@ impl Node {
                 });
                 let result =
                     self.send_response(&reply_path, &reply.0, &session_key, request_id, compact);
+                if levelled && result.is_ok() {
+                    // The cover frames follow the reply path of the request:
+                    // they are packets of this node over a route that the
+                    // requester chose, which is what an answer is.  The
+                    // cover is best effort - the answer is already on its
+                    // way, and a frame that cannot be built must not turn
+                    // it into an error.
+                    let hops: Vec<crate::transport::RouteHop> = reply_path
+                        .iter()
+                        .filter(|info| info.addr != self.identity.info.addr)
+                        .map(crate::transport::RouteHop::from)
+                        .collect();
+                    if !hops.is_empty() {
+                        let _ = self.close_session(&hops);
+                    }
+                }
                 wipe_key_material(&mut session_key);
                 // The answer is on its way: the node forgets who asked.
                 wipe_reply_path(&mut reply_path);
@@ -2212,7 +2242,11 @@ impl Node {
 
     /// Handle the payload of a request and wipe its sensitive parts before
     /// they are released, whatever the handling decided.
-    fn handle_request(&self, session_key: &[u8; 32], mut payload: RequestPayload) -> Result<ResponsePayload> {
+    fn handle_request(
+        &self,
+        session_key: &[u8; 32],
+        mut payload: RequestPayload,
+    ) -> Result<ResponsePayload> {
         let result = self.handle_request_inner(session_key, &payload);
         // The scalars of a blind query name the bucket or the slot of the
         // index when they are combined: the copy of the node is wiped as
@@ -4293,6 +4327,99 @@ mod tests {
         assert_eq!(bare_cover, 0, "the default sends no cover traffic");
         assert_eq!(bare_one, 2, "a request and its answer, and nothing else");
         assert_eq!(bare_three, 6);
+    }
+
+    /// One round of chunk requests over a fresh pair of nodes.
+    ///
+    /// The client asks for `chunks` chunks in one round - that is one
+    /// session of its cover traffic - and the provider answers every one of
+    /// them.  Both nodes have the same level, so both sides of the exchange
+    /// are levelled: what is returned is the count of the frames of the
+    /// whole overlay of the two nodes and the cover frames of both.
+    fn frames_of_a_chunk_round(
+        chunks: u64,
+        cover_frames: usize,
+        payload: RequestPayload,
+    ) -> (u64, u64, u64) {
+        let network = SimNetwork::new([46u8; 32]);
+        let config = NodeConfig {
+            cover_frames,
+            ..test_config()
+        };
+        let (client, server) = build_pair_with(&network, config.clone(), config);
+        server.set_handler(Arc::new(Answering));
+        let hops = vec![RouteHop::from(&server.identity.info)];
+        // The client opens the session of the round the way the engine does:
+        // before the first frame of the round, never after a single message.
+        client.begin_session();
+        for _ in 0..chunks {
+            client
+                .request(&hops, payload.clone(), Duration::from_secs(2))
+                .expect("the request is answered");
+        }
+        // The end of the session: the rest of it is cover traffic.
+        client.close_session(&hops).expect("the session is closed");
+        let client_stats = client.stats();
+        let server_stats = server.stats();
+        assert_eq!(client_stats.messages_sent, chunks);
+        let frames = client_stats.emitted_frames + server_stats.emitted_frames;
+        (
+            frames,
+            client_stats.cover_frames_sent,
+            server_stats.cover_frames_sent,
+        )
+    }
+
+    #[test]
+    fn a_round_of_chunks_is_one_session_of_cover_traffic() {
+        // Item 2.4, second half: the node filled its own session, but the
+        // engine never asked for it, so a transfer of two chunks and one of
+        // four chunks were different counts on the wire.
+        //
+        // A round of the engine asks for a batch, and a batch is at most
+        // `MAX_CHUNK_BATCH` chunks.  With a session of that width every
+        // round of the engine lands on the same count, and the difference is
+        // carried by cover frames.  Without the setting the count follows
+        // the round, which is what the client did before.
+        // The request that the round carries is a request for a chunk: the
+        // session of the answering side is the one of a provider.
+        let request = |index: u64| RequestPayload::Chunk {
+            index,
+            proof: [0u8; 32],
+            extra: Vec::new(),
+        };
+        let session = MAX_CHUNK_BATCH;
+        let (bare_one, _, _) = frames_of_a_chunk_round(1, 0, request(0));
+        let (bare_two, _, _) = frames_of_a_chunk_round(2, 0, request(0));
+        assert_eq!(
+            bare_two,
+            bare_one * 2,
+            "without cover the count follows the round"
+        );
+
+        let (one, one_cover, one_answer_cover) = frames_of_a_chunk_round(1, session, request(0));
+        let (two, two_cover, two_answer_cover) = frames_of_a_chunk_round(2, session, request(0));
+        assert_eq!(
+            one, two,
+            "two rounds of a different size are the same count on the wire"
+        );
+        assert_eq!(
+            one,
+            session as u64 * 2,
+            "both halves of the exchange are levelled to the session"
+        );
+        assert!(
+            one_cover > two_cover,
+            "the smaller round hides the difference in cover frames"
+        );
+        // The answering side is levelled as well: the answers of the
+        // provider described the transfer before this.
+        assert!(one_answer_cover > 0 && two_answer_cover > 0);
+        assert_eq!(
+            one_cover - two_cover,
+            two_answer_cover - one_answer_cover,
+            "the side that sent less covers exactly the difference"
+        );
     }
 
     #[test]

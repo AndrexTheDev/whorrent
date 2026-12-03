@@ -1338,10 +1338,18 @@ pub fn scenario_reply_path_to_a_stranger() -> Result<ScenarioResult> {
 /// in the code of the scenario and would rot the moment a request grows a
 /// field; the measurement keeps the scenario about the mechanism.
 ///
+/// The scenario counts the frames of **both** sides: the client opens its
+/// session before the first request of a round, and the provider levels the
+/// frames of its answer (`Node::poll_once`).  The count of the scenario is
+/// therefore the count of the whole exchange and not the one of the half
+/// that was easy to measure.
+///
 /// The scenario names what the mechanism buys and what it does not: the grid
 /// is a multiple, not a constant, so a transfer that outgrows a session is
-/// still wider than one that fits into it, and the count of the answers of
-/// the provider is not levelled by the client's session.
+/// still wider than one that fits into it, and the grid is only as fine as
+/// the level of the session - a transfer of one chunk and one of two chunks
+/// are the same count, but the width of the grid still says roughly how much
+/// traffic the session carried.
 pub fn scenario_packet_count() -> Result<ScenarioResult> {
     let bare = TestOverlay::build(
         [73u8; 32],
@@ -1448,7 +1456,14 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
             "the content has {available} chunks, the scenario asked for {chunks}"
         )));
     }
+    // The session of the round covers both sides of the exchange: the
+    // client opens its own before the first frame, and the provider opens
+    // and closes its own when it answers a request for chunks.  The count
+    // of the scenario is the count of the whole overlay, because a count
+    // that only looked at the client would describe the transfer on the
+    // side of the provider and call the scenario passed.
     overlay.client.begin_session();
+    let provider_before = overlay.provider.stats().emitted_frames;
     let before = overlay.client.stats().emitted_frames;
     for index in 0..chunks {
         let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, index);
@@ -1472,7 +1487,8 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
     }
     // The end of the session: the rest of it is cover traffic.
     overlay.client.close_session(&hops)?;
-    let frames = overlay.client.stats().emitted_frames - before;
+    let frames = (overlay.client.stats().emitted_frames - before)
+        + (overlay.provider.stats().emitted_frames - provider_before);
     Ok(frames as usize)
 }
 
