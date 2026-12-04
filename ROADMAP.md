@@ -122,26 +122,44 @@ zero with no safety hop left - has no relay to hand the layer over, and the
 sender still addresses the receiver directly; the scenario reports that case
 as the residue it is.
 
-**What it is now.**  Nothing of the route format changed: the exit of the
-route is still the receiver.  What changed is that the gap is a number
-instead of a sentence.  `sim::scenario_receiver_of_a_route` is the twelfth
-scenario of the self test: it fetches the route of the provider the way a
-client does and reads the two facts that the rendezvous point has to make
-false - the exit of the route is the address of the provider, and the
-packets of the client go to that address.  It appears in the report that the
-console and the application show, next to the scenarios that pass because a
-gap is closed.
+**What is now closed.**  The first half, and the half that matters most: a
+sender is no longer handed the address of the machine that holds the
+content.  The route of a content still names the receiver - the node id and
+the public key, because the path has to end at it - and it no longer carries
+the address of the receiver.  `Node::fetch_private_route` clears the address
+of the exit when the route has a relay in front of it, and
+`Node::build_compiled_route_with_safety` clears it as well, so a route that a
+caller holds in full cannot put it back into the path.  The relay that ends
+the route forwards the layer by the node id of its header and takes the
+address from its own routing table, which is the table that the directory
+writes (item 1.3): the packet of the sender never names the receiver, and the
+packet of the last relay does.
 
-The scenario passes *today because the gap is there*, which is the opposite
-of what a green self test usually means.  `sim::tests::the_receiver_of_a_route_was_visible`
-is the snapshot that says so: when the rendezvous point lands, the scenario
-starts to fail and that test is the one that gets rewritten.  A reader of
-the report is told which of the twelve measure a gap that is open - the
-roadmap is that list, and this entry is the first one of it.
+`sim::scenario_receiver_of_a_route` is the twelfth scenario of the self test,
+and it now measures the closed half: the route that a sender receives does
+not carry the address of the receiver, no packet of the client goes to that
+address, and the content is served all the same.  It appears in the report
+that the console and the application show.
+`sim::tests::the_sender_is_not_handed_the_address_of_the_receiver` is the
+tripwire in the other direction: a build that puts the address back into the
+route of a sender fails there, with the metrics of the scenario.
 
-**How it is proved.**  The scenario above, and the `liveness_leak` scenario
-extended to the rendezvous once the route ends at one: the client never
-contacts the destination directly.
+**What is still open.**  The directory.  It still opens the route to hand it
+out, so it still learns the machine that serves the content, and the metric
+`the_route_carries_the_address_of_the_receiver` of the scenario is where that
+stays visible: it reports `false` now, which says that the sender is not
+handed the address, while the directory still knows.  Hiding the receiver
+from the *answering peer* is a different half and it is item 1.10, which the
+reply box closes.  A route whose first hop already is the receiver - a
+receiver that picked the sender as its only relay - has no relay to hand the
+layer over, and there the sender still addresses the receiver;
+`node::tests::a_route_without_a_relay_is_addressed_by_the_sender` names that
+residue so that nobody can mistake it for closed.
+
+**How it is proved.**  The scenario above and its tripwire, and the node
+regression `node::tests::a_sender_is_not_handed_the_address_of_the_receiver`,
+which fetches a published route through a relay and checks that the receiver
+is still named and that its address is gone.
 
 ### 1.2 The directory accepts a route from everybody
 

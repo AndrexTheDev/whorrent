@@ -201,7 +201,7 @@ test.describe('BlackBox core in the browser', () => {
         // the console instead of only in the roadmap.  The scenario passes
         // while the receiver of a route is the exit of it.
         await expect(scenarios.nth(11)).toContainText(
-            'The directory hands the sender the address of the receiver'
+            'The route stops at a relay and not at the receiver'
         );
     });
 

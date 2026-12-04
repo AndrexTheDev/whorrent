@@ -1201,14 +1201,19 @@ These are not footnotes, they are the most important part of this document.
    behavior changes for existing Rust callers, not a network-wide kill
    switch: raw sockets, other transports and the opted-in UDP transport
    remain outside the guard.
-7. **The receiver of a route is not hidden.**  The private route is sealed to
-   the publisher and the directory, but the directory has to open it to hand
-   it out to a sender, and the exit of the route *is* the receiver, with its
-   address and its public key.  The slot of the index names the provider as
-   well.  The directory and the index therefore know whom they serve, and
-   every sender knows whom it downloads from.  Hiding the receiver would
-   need a rendezvous point instead of the exit of the route, that is not
-   implemented.
+7. **The receiver of a route is hidden from the sender and not from the
+   directory.**  The private route is sealed to the publisher and the
+   directory, and the directory has to open it to hand it out to a sender, so
+   the exit of the route *is* the receiver and the directory, and the index
+   next to it, know whom they serve.  A sender is no longer told *where* the
+   receiver lives: the route it receives names the node id and the public key
+   of the receiver and not its address, the last relay of the route resolves
+   that address out of the routing table that the directory writes, and the
+   packets of a sender therefore never address the machine that holds the
+   content.  What stays: the directory still knows the machine that serves a
+   content, a route whose first hop already is the receiver is addressed by
+   the sender itself, and the peer that answers a request is a separate
+   question (limitation 21 and the reply box of the roadmap).
 8. **The overlay in the demo and in the self test is simulated.**  The
    default engine configuration starts an in-process overlay (directory,
    seeder, relays) so that the application is usable without external
