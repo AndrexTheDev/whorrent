@@ -927,20 +927,35 @@ chunk instead of a constant, and reads both sides of the exchange.
 These items do not weaken anything.  They make the anonymous network
 usable at a scale that the demonstration does not reach.
 
-### 3.1 The content distribution of the overlay is a single seeder
+### 3.1 The content distribution of the overlay is a single seeder — a list of sources
 
-There is no swarming, no piece selection and no incentive mechanism in the
-overlay: a single seeder serves the chunks.  A swarm is not only a
-technical question: a swarm of the public network would give the address
-of the client to every peer of it, so a swarm of the overlay has to be
-built first, over the private route, with a blind choice of the pieces.
+**What is there now.**  A content has a list of sources instead of one
+seeder.  A client that finished a transfer offers itself to the directory as
+a further source of the content, the directory answers the clients that look
+the content up with the route of the announcement and the routes of the
+seeds, and a client that transfers works through that list: the descriptor
+is asked of the source of the link first and of the seeds after it, a source
+that does not answer or answers without a chunk costs its own timeout and
+not the transfer, and the rounds rotate over the sources.  A content whose
+publisher went offline is reachable from whoever downloaded it and kept it
+(`engine::tests::a_content_outlives_the_publisher_that_went_offline`), and
+a seed of the overlay answers a peer while its own transfer loop is idle,
+because the engine that built the overlay moves the clients that joined it.
+
+The gap that is left is the rest of a swarm, and it is not smaller than it
+was: there is no piece selection that is blind, no incentive to keep a
+content seeded, and no proof that a seed holds what it says it holds.  A
+swarm is not only a technical question: a swarm of the public network would
+give the address of the client to every peer of it, so a swarm of the
+overlay has to be built first, over the private route, with a blind choice
+of the pieces.
 
 **What it needed first.**  A content with more than one source at all.
-Today the publisher is the only node that serves a content: if it goes
-offline the content is not reachable, whatever the clients that hold the
-bytes would be willing to do.  A link that came out of a blind search
-carries no route of a provider either, so a client has to be told where
-the sources are.
+Before this item the publisher was the only node that served a content: if
+it went offline the content was not reachable, whatever the clients that
+held the bytes would have been willing to do.  A link that came out of a
+blind search carried no route of a provider either, so a client had to be
+told where the sources are.
 
 **The second source.**  A client that finished a transfer holds every
 chunk of the content in the blinded store of its own disk.  It offers
