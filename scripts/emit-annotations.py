@@ -183,7 +183,11 @@ for index, line in enumerate(lines):
         diagnostics.append((GRADLE, index, stripped))
         continue
 
-    kotlin = kotlin_pattern.match(line)
+    # The indentation of a line is not part of its diagnostic: a test
+    # runner indents the block of a failure, and a reader that only
+    # matched the beginning of the line lost the reason of the failure
+    # that the block named.
+    kotlin = kotlin_pattern.match(stripped)
     if kotlin:
         # The Kotlin compiler names the file, the line and the column of
         # the problem: the whole line is the diagnostic.
@@ -191,7 +195,7 @@ for index, line in enumerate(lines):
         diagnostics.append((weight, index, stripped))
         continue
 
-    cargo = cargo_pattern.search(line)
+    cargo = cargo_pattern.search(stripped)
     if cargo and "could not compile" not in line:
         # A warning and an error are not worth the same: the reader
         # wants to see the failure of the build first.
@@ -200,7 +204,7 @@ for index, line in enumerate(lines):
         diagnostics.append((weight, index, stripped))
         continue
 
-    if failed_pattern.search(line):
+    if failed_pattern.search(stripped):
         # The place where a test failed and the assertion that failed
         # with it say more than the name of the test: the reader of the
         # run has to see what the test compared.

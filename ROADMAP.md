@@ -935,9 +935,72 @@ technical question: a swarm of the public network would give the address
 of the client to every peer of it, so a swarm of the overlay has to be
 built first, over the private route, with a blind choice of the pieces.
 
-**What it needs.**  A swarm of the overlay: the pieces of a content are
-spread over the peers that hold them, and the choice of the pieces is
-blind in the same way as the choice of the keyword is.
+**What it needed first.**  A content with more than one source at all.
+Today the publisher is the only node that serves a content: if it goes
+offline the content is not reachable, whatever the clients that hold the
+bytes would be willing to do.  A link that came out of a blind search
+carries no route of a provider either, so a client has to be told where
+the sources are.
+
+**The second source.**  A client that finished a transfer holds every
+chunk of the content in the blinded store of its own disk.  It offers
+itself to the directory as a further source of that content: it publishes
+a private route the way a publisher does, it answers the plan and the
+chunks out of its own store under the same proofs, and the directory
+remembers the route of the seed next to the route of the publisher.
+
+The protocol grows two requests, `OfferSeed` and `FetchSeeds`, and the
+announcement carries the route of the publisher as well
+(`PublishedDescriptor::provider_route`), so that a link without a provider
+can resolve at all.  The offer carries the content id and the route id of
+the seed and **nothing else**: the plan of a content is the plan that the
+publisher announced, sealed to the secret of the content id, and a seed
+that announced a plan of its own could hand out another plan under the
+name of the content.  The directory takes an offer only for a content it
+holds and only for a route that exists; a seed that is already named is a
+no-op, and a list that holds `MAX_SEEDS_PER_CONTENT` routes refuses the
+offer instead of pushing an older seed out, so one node cannot take the
+seeds of a content over.  `FetchSeeds` answers the route of the
+announcement first and the seeds after it, without duplicates, and it
+skips a route of the announcement that no longer exists.
+
+The client side is a list of sources per transfer.  The descriptor is
+asked of the source of the link first and of the seeds after it; a source
+that does not answer, or answers without a chunk, is dropped from the
+rotation and the next one is tried before the transfer is counted as
+failed; the directory is asked for the list at most once per transfer, and
+again after a retry.  A source that answered is where the next round
+starts, and a round that brought chunks moves on to the next source, so
+the chunks of a content come from several peers in one transfer.
+
+**What it does not cover.**  This is reachability of the bytes, not a
+swarm.  The choice of the pieces is the neighbour of the blind choice of
+the keyword and it is not built: a source that answers a round learns how
+many chunks the round asked for and how often it was asked, so the peers of
+one transfer can count a part of it.  There is no incentive to keep a
+content seeded, the seeds are whoever downloaded it and kept it, and
+nothing keeps them online.  The list holds at most 32 seeds per content and
+the directory is the one node that knows all of them and which client asked
+for which content id and when.  The offers are not signed beyond the route
+they name: a client that publishes plenty of routes can name a content it
+never downloaded, and the directory cannot tell what a seed holds.  A
+content that nobody downloaded is still reachable from one machine.
+
+**How it is proved.**
+`engine::tests::a_content_outlives_the_publisher_that_went_offline`
+publishes a content, has a first client download it from the publisher,
+reads the offered route out of the directory's seed list, takes the
+endpoint of the publisher out of the network, and then has a second client
+download the same link: the plan and the chunks come from the seed, and
+the exported bytes are the bytes of the publisher.
+`node::tests::a_directory_takes_a_seed_once_and_bounded` keeps the offers
+in check (a duplicate, an offer for a route nobody published, an offer for
+a content the directory does not hold, and a full list),
+`node::tests::the_sources_of_a_content_name_the_publisher_first` keeps the
+order of the answer and the source of the announcement in check, and
+`engine::tests::a_failed_source_is_dropped_and_not_asked_again` shows that a
+route that failed this transfer is not handed back by a later question for
+the sources.
 
 ### 3.2 The overlay of the demonstration is simulated
 

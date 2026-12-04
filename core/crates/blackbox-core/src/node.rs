@@ -78,6 +78,14 @@ pub const MAX_ROUTES_PER_PUBLISHER: usize = 64;
 /// blob may be up to [`MAX_ROUTE_BLOB`] bytes large, so 4096 routes would
 /// be 256 MiB.
 pub const MAX_DIRECTORY_ROUTE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of seeds that the directory keeps for one content.
+///
+/// A seed is a route id, so the list is small: the number bounds the memory
+/// of the directory and the length of an answer, and it is the number of
+/// peers a client asks before it reports that a content cannot be had.  The
+/// seeds are the peers that downloaded the content, so the number is
+/// generous for the overlay that this version builds.
+pub const MAX_SEEDS_PER_CONTENT: usize = 32;
 /// Largest number of nodes in the routing table of a node.
 ///
 /// A directory that answers with a huge node list must not be able to
@@ -125,7 +133,7 @@ pub const CHUNK_ROUND_MARGIN: usize = 2;
 ///
 /// The bound keeps the answer of a batch inside the budget of the
 /// reassembly buffer of the receiver.
-pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
+pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 /// A reply box that a client deposited in the directory.
 ///
@@ -224,6 +232,15 @@ pub struct PublishedDescriptor {
     pub alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
     /// The public key of the publisher that announced the descriptor.
     pub publisher: [u8; 32],
+    /// The route under which the publisher serves the content.
+    ///
+    /// The route is the first source of the content, and the directory
+    /// hands it out with the seeds.  A publisher that announced before it
+    /// published a route announced a route of zeroes: the directory repeats
+    /// it as it is, and a client that resolves such a content finds the
+    /// seeds instead.
+    #[serde(default)]
+    pub provider_route: [u8; 32],
     /// The sealed descriptor.
     pub blob: Vec<u8>,
 }
@@ -342,6 +359,39 @@ pub enum RequestPayload {
         /// publisher that announced the content.
         blob: Vec<u8>,
     },
+    /// Offer this node as a further source of a content.
+    ///
+    /// A client that downloaded a content holds every chunk of it and can
+    /// hand it out (item 3.1).  The offer names the content and the route of
+    /// the seed, and nothing else: the directory already holds the plan of
+    /// the content, and a seed that announced a plan of its own could hand
+    /// out another plan under the name of the content.  A seed is therefore
+    /// never asked what the content is - it only says where it can be had.
+    ///
+    /// The route is a route of the seed, and the directory cannot tell
+    /// whether the seed is the publisher, a client that downloaded the
+    /// content or a peer of it.  The offers of a content are bounded, so one
+    /// node cannot take the list of the seeds of a content over.
+    OfferSeed {
+        /// The content id that the seed holds.
+        #[serde(with = "crate::crypto::digest")]
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+        /// The route under which the seed published its private route.
+        route_id: [u8; 32],
+    },
+    /// Ask the directory where a content can be had.
+    ///
+    /// The first route is the one of the announcement, the others are the
+    /// seeds that offered themselves.  A client asks for the list when the
+    /// source of its link stops answering.  Like the lookup of a content id,
+    /// the answer is not blind: the content id travels in the link that the
+    /// client already carries, and the routes are what a peer learns about a
+    /// seeder anyway.
+    FetchSeeds {
+        /// The content id whose sources are asked for.
+        #[serde(with = "crate::crypto::digest")]
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    },
     /// Ask the directory for the descriptor of a content.
     ///
     /// The content id is not a secret: it travels in the link that the
@@ -419,6 +469,24 @@ pub enum ResponsePayload {
         /// The public alias that the publisher claimed for it.
         #[serde(default)]
         alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
+        /// The route under which the publisher serves the content.
+        ///
+        /// The route is the first source of the content: a magnet link that
+        /// came out of a blind search carries no route, and this is the one
+        /// a client reaches a provider with.  A publisher that announced
+        /// before it published a route announced a route of zeroes, and the
+        /// answer repeats it as it is.
+        #[serde(default)]
+        provider_route: [u8; 32],
+    },
+    /// The routes that serve a content.
+    ///
+    /// The first one is the source of the announcement, the others are the
+    /// seeds that offered themselves.  A client asks one of them, and the
+    /// next one when the first one stops answering.
+    Seeds {
+        /// Route identifiers, in the order of the directory.
+        routes: Vec<[u8; 32]>,
     },
     /// A list of known nodes.
     Nodes {
@@ -1217,6 +1285,16 @@ pub struct Node {
     /// Two publishers cannot claim one alias: the second claim is refused
     /// with a reason instead of shadowing the first one.
     pub directory_aliases: Mutex<HashMap<[u8; crate::torrent::ALIAS_LEN], [u8; 32]>>,
+    /// Directory role: the seeds of a content, by content id.
+    ///
+    /// A content is served by its publisher and by every client that
+    /// finished a transfer of it.  The directory hands the route of the
+    /// publisher out with the announcement; the routes of the seeds are
+    /// offered afterwards, and a client that cannot reach the publisher asks
+    /// for them.  The list is bounded per content and holds routes, not
+    /// nodes.
+    pub directory_seeds:
+        Mutex<HashMap<[u8; crate::torrent::CONTENT_ID_LEN], Vec<[u8; 32]>>>,
     /// Directory role: known nodes.
     ///
     /// The registry is private: it is filled through
@@ -1282,6 +1360,7 @@ impl Node {
             directory_routes: Mutex::new(HashMap::new()),
             directory_descriptors: Mutex::new(HashMap::new()),
             directory_aliases: Mutex::new(HashMap::new()),
+            directory_seeds: Mutex::new(HashMap::new()),
             directory_nodes: Mutex::new(HashMap::new()),
             index_shards: Mutex::new(Vec::new()),
             letterbox: Mutex::new(HashMap::new()),
@@ -1739,6 +1818,7 @@ impl Node {
         secret: &[u8; crate::torrent::SECRET_LEN],
         descriptor: &crate::torrent::TorrentDescriptor,
         keywords: &[String],
+        provider_route: Option<[u8; 32]>,
     ) -> Result<[u8; crate::torrent::CONTENT_ID_LEN]> {
         let directory = self
             .directory()
@@ -1797,10 +1877,19 @@ impl Node {
             .map(|keyword| crate::discovery::normalise_keyword(keyword))
             .filter(|keyword| !keyword.is_empty())
             .collect();
-        let provider_route = crate::guard::lock(&self.private_route)
-            .as_ref()
-            .map(|route| route.route_id)
-            .unwrap_or([0u8; 32]);
+        // The route under which the publisher serves the content is the
+        // route of the node, unless the caller names one: a caller that
+        // announces for a route it holds itself names it, so that the
+        // announcement and the route cannot disagree.  A node without a
+        // route announces a route of zeroes, and a client that resolves such
+        // a content is told the truth about it: there is a plan and no way
+        // to reach a source of it.
+        let provider_route = provider_route.unwrap_or_else(|| {
+            crate::guard::lock(&self.private_route)
+                .as_ref()
+                .map(|route| route.route_id)
+                .unwrap_or([0u8; 32])
+        });
         let request = RequestPayload::PublishDescriptor {
             content_id,
             alias: descriptor.alias,
@@ -1891,6 +1980,27 @@ impl Node {
         &self,
         content_id: [u8; crate::torrent::CONTENT_ID_LEN],
     ) -> Result<(Vec<u8>, Option<[u8; crate::torrent::ALIAS_LEN]>)> {
+        let (blob, alias, _) = self.fetch_announcement(content_id)?;
+        Ok((blob, alias))
+    }
+
+    /// Fetch the announcement of a content with the route of its publisher.
+    ///
+    /// The route travels with the announcement because it is the first
+    /// source of the content: a magnet link that came out of a blind search
+    /// carries no route at all, and the route of the announcement is how a
+    /// client reaches a provider without having been told one.  A publisher
+    /// that announced before it published a route announced a route of
+    /// zeroes, and the answer is the truth about that content at that
+    /// moment.
+    pub fn fetch_announcement(
+        &self,
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<(
+        Vec<u8>,
+        Option<[u8; crate::torrent::ALIAS_LEN]>,
+        [u8; 32],
+    )> {
         let directory = self
             .directory()
             .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
@@ -1898,9 +2008,90 @@ impl Node {
         let hops = self.hops_to_node(&directory);
         match self.request(&hops, request, self.config.request_timeout)? {
             Message::Response {
-                payload: ResponsePayload::PublishedDescriptor { blob, alias },
+                payload:
+                    ResponsePayload::PublishedDescriptor {
+                        blob,
+                        alias,
+                        provider_route,
+                    },
                 ..
-            } => Ok((blob, alias)),
+            } => Ok((blob, alias, provider_route)),
+            Message::Error { message, .. } => {
+                Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            unexpected => {
+                discard_response(unexpected);
+                Err(Error::Protocol("unexpected directory response".into()))
+            }
+        }
+    }
+
+    /// Offer this node as a further source of a content.
+    ///
+    /// The offer is what makes a content outlive the peer that served it: a
+    /// client that finished a transfer names a route of its own, and the
+    /// clients that ask the directory where the content can be had find it
+    /// next to the publisher (item 3.1).  The directory checks that the
+    /// route exists and that it holds the content, and it remembers the
+    /// route - nothing else travels, because the plan of the content is the
+    /// plan that the publisher announced.
+    pub fn offer_seed(
+        &self,
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+        route_id: [u8; 32],
+    ) -> Result<()> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let request = RequestPayload::OfferSeed {
+            content_id,
+            route_id,
+        };
+        let hops = self.hops_to_node(&directory);
+        match self.request(&hops, request, self.config.request_timeout)? {
+            Message::Response {
+                payload: ResponsePayload::Ok,
+                ..
+            } => Ok(()),
+            Message::Error { message, .. } => {
+                Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            unexpected => {
+                discard_response(unexpected);
+                Err(Error::Protocol("unexpected directory response".into()))
+            }
+        }
+    }
+
+    /// Ask the directory which routes serve a content.
+    ///
+    /// The first route is the one of the announcement, the others are the
+    /// seeds that offered themselves.  The list is what a client works
+    /// through when a source stops answering, and it is the list a client
+    /// that finished a transfer joins by offering itself.
+    ///
+    /// A content that the directory does not hold answers with no route at
+    /// all instead of an error: a client that fell back to this list still
+    /// has the source of its link, and a content of a deployment whose
+    /// directory does not answer is not a broken request.
+    pub fn fetch_seeds(
+        &self,
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Vec<[u8; 32]>> {
+        let directory = self
+            .directory()
+            .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
+        let request = RequestPayload::FetchSeeds { content_id };
+        let hops = self.hops_to_node(&directory);
+        match self.request(&hops, request, self.config.request_timeout)? {
+            Message::Response {
+                payload: ResponsePayload::Seeds { routes },
+                ..
+            } => Ok(routes),
+            // A directory that does not hold the content names the reason,
+            // and the reason is what the caller has to read: an unknown
+            // content and a content whose seeds are all gone are different
+            // answers, and only one of them tells the user to try again.
             Message::Error { message, .. } => {
                 Err(Error::Protocol(format!("directory error: {message}")))
             }
@@ -2048,6 +2239,7 @@ impl Node {
         let mut private = private_route.clone();
         private.hops = private_hops;
         CompiledRoute {
+            route_id: private_route.route_id,
             safety: SafetyRoute {
                 hops: safety_hops,
             },
@@ -3134,7 +3326,12 @@ impl Node {
 
     /// Handle the payload of a request and wipe its sensitive parts before
     /// they are released, whatever the handling decided.
-    fn handle_request(
+    ///
+    /// The visibility is wider than the module because the handler of a node
+    /// of the index in the engine hands the questions about a content to the
+    /// directory of the overlay directly (see `DirectoryHandlers`): the
+    /// directory runs the index, and the two roles are one deployment.
+    pub(crate) fn handle_request(
         &self,
         session_key: &[u8; 32],
         mut payload: RequestPayload,
@@ -3371,6 +3568,7 @@ impl Node {
                         content_id: announced,
                         alias: *alias,
                         publisher,
+                        provider_route: *provider_route,
                         blob: sealed,
                     },
                 );
@@ -3513,7 +3711,88 @@ impl Node {
                 Ok(ResponsePayload::PublishedDescriptor {
                     blob: entry.blob.clone(),
                     alias: entry.alias,
+                    provider_route: entry.provider_route,
                 })
+            }
+            RequestPayload::OfferSeed {
+                content_id,
+                route_id,
+            } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                // A seed says where a content can be had and is taken at its
+                // word about nothing else.  The route has to be one that the
+                // seed published: a route id that nobody published leads a
+                // client into a route that does not exist, and the directory
+                // is the one place that knows which routes exist.
+                if !crate::guard::lock(&self.directory_routes).contains_key(route_id) {
+                    return Err(Error::NotFound("unknown route id".into()));
+                }
+                // A seed of a content that the directory does not hold is
+                // not remembered: the directory has no plan to hand out for
+                // it, so a client that asked for the seed of that content
+                // could not use it.
+                let primary = {
+                    let descriptors = crate::guard::lock(&self.directory_descriptors);
+                    match descriptors.get(content_id) {
+                        Some(entry) => entry.provider_route,
+                        None => return Err(Error::NotFound("unknown content id".into())),
+                    }
+                };
+                if primary == *route_id {
+                    // The publisher names itself: the source of the
+                    // announcement is named with the announcement.
+                    return Ok(ResponsePayload::Ok);
+                }
+                let mut seeds = crate::guard::lock(&self.directory_seeds);
+                let list = seeds.entry(*content_id).or_default();
+                if !list.contains(route_id) {
+                    if list.len() >= MAX_SEEDS_PER_CONTENT {
+                        // The list is full: the offer is refused instead of
+                        // pushing a seed that is already there out of it, so
+                        // a node cannot take the seeds of a content over by
+                        // offering itself in a loop.
+                        return Err(Error::Protocol(
+                            "the directory holds enough seeds of this content".into(),
+                        ));
+                    }
+                    list.push(*route_id);
+                }
+                // An offer that was made before is not an error: a client
+                // that announces itself again says nothing new.
+                Ok(ResponsePayload::Ok)
+            }
+            RequestPayload::FetchSeeds { content_id } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                // The first route is the one of the announcement, the seeds
+                // follow.  A content that the directory does not hold has no
+                // route at all, and a client that asks for one is told so
+                // instead of being sent to a route of another content.
+                let primary = crate::guard::lock(&self.directory_descriptors)
+                    .get(content_id)
+                    .map(|entry| entry.provider_route);
+                let seeds = crate::guard::lock(&self.directory_seeds)
+                    .get(content_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let routes = crate::guard::lock(&self.directory_routes);
+                let mut answer: Vec<[u8; 32]> = Vec::with_capacity(1 + seeds.len());
+                if let Some(primary) = primary.filter(|route| routes.contains_key(route)) {
+                    answer.push(primary);
+                }
+                drop(routes);
+                for route in seeds {
+                    if !answer.contains(&route) {
+                        answer.push(route);
+                    }
+                }
+                if answer.is_empty() {
+                    return Err(Error::NotFound("unknown content id".into()));
+                }
+                Ok(ResponsePayload::Seeds { routes: answer })
             }
             RequestPayload::FetchRoute {
                 route_id,
@@ -4265,7 +4544,7 @@ mod tests {
         ]);
         let (descriptor, secret) = a_descriptor_of(Some(alias));
         let content_id = publisher
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the directory accepts the descriptor");
         assert_eq!(crate::guard::lock(&directory.directory_descriptors).len(), 1);
         // The lookups are asked through the list of the directory, which is
@@ -4361,7 +4640,7 @@ mod tests {
         let (directory, publisher, client) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_of(None);
         let content_id = publisher
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the directory accepts the descriptor");
         assert_eq!(content_id, descriptor.info_hash);
         // The directory holds it sealed and can hand it out.
@@ -4380,6 +4659,147 @@ mod tests {
         let error = client
             .fetch_descriptor([0xEEu8; crate::torrent::CONTENT_ID_LEN])
             .expect_err("the content is not announced");
+        assert!(error.to_string().contains("unknown content id"), "{error}");
+    }
+
+    #[test]
+    fn a_directory_takes_a_seed_once_and_bounded() {
+        // Item 3.1: a client that finished a transfer offers itself to the
+        // directory as a further source of the content.  The directory is
+        // the one node that decides which offers exist, so its rules are
+        // the whole of the admission: an offer for a route nobody
+        // published, an offer for a content the directory does not hold, a
+        // duplicate and a list that is full.
+        let network = SimNetwork::new([86u8; 32]);
+        let (directory_node, publisher, client) = build_publishing_trio(&network);
+        let (descriptor, secret) = a_descriptor_named(None, "a seeded documentary");
+        let keywords = vec!["seeded".to_string()];
+        let content_id = publisher
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
+            .expect("the directory accepts the descriptor");
+        // The route of the seed is one that the seed published: the
+        // directory knows the routes of the overlay and nothing else.
+        let seed_route = client
+            .publish_private_route(1)
+            .expect("the client publishes a route of its own")
+            .route_id;
+        client
+            .offer_seed(content_id, seed_route)
+            .expect("the directory takes the first offer");
+        // The offer of a route that nobody published leads a client into a
+        // route that does not exist, and it is refused.
+        let error = client
+            .offer_seed(content_id, [0x5Au8; 32])
+            .expect_err("a route that does not exist is refused");
+        assert!(error.to_string().contains("unknown route id"), "{error}");
+        // A seed of a content that the directory does not hold cannot be
+        // used by anybody: there is no plan to hand out with it.
+        let error = client
+            .offer_seed([0x6Bu8; crate::torrent::CONTENT_ID_LEN], seed_route)
+            .expect_err("a content that is not announced is refused");
+        assert!(error.to_string().contains("unknown content id"), "{error}");
+        // An offer that was made before is not an error and does not grow
+        // the list: a client that announces itself again says nothing new.
+        client
+            .offer_seed(content_id, seed_route)
+            .expect("a repeated offer is a no-op");
+        assert_eq!(
+            crate::guard::lock(&directory_node.directory_seeds)
+                .get(&content_id)
+                .map(|routes| routes.len()),
+            Some(1),
+            "the directory holds the seed once"
+        );
+        // The list of the seeds of a content is bounded.  A node that
+        // publishes many routes and offers all of them fills it, and the
+        // offer that would leave the bound is refused instead of pushing a
+        // seed that is already there out of it.
+        let mut offered = 1usize;
+        let mut refused = false;
+        for _ in 0..MAX_SEEDS_PER_CONTENT + 4 {
+            let route = client
+                .publish_private_route(1)
+                .expect("the client publishes another route")
+                .route_id;
+            match client.offer_seed(content_id, route) {
+                Ok(()) => offered += 1,
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("enough seeds of this content"),
+                        "the list is refused for its bound: {error}"
+                    );
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused, "the directory refuses an offer beyond its bound");
+        assert!(
+            offered <= MAX_SEEDS_PER_CONTENT,
+            "the directory holds at most the bound: {offered}"
+        );
+    }
+
+    #[test]
+    fn the_sources_of_a_content_name_the_publisher_first() {
+        // Item 3.1: the answer of the directory is the list a client works
+        // through when a source stops answering.  The route of the
+        // announcement comes first - it is the source that the link names -
+        // and the seeds follow in the order they offered themselves, once
+        // each.
+        let network = SimNetwork::new([87u8; 32]);
+        let (_directory, publisher, client) = build_publishing_trio(&network);
+        let (descriptor, secret) = a_descriptor_named(None, "a listed documentary");
+        let keywords = vec!["listed".to_string()];
+        let provider_route = publisher
+            .publish_private_route(1)
+            .expect("the publisher publishes a route")
+            .route_id;
+        let content_id = publisher
+            .publish_descriptor(&secret, &descriptor, &keywords, Some(provider_route))
+            .expect("the directory accepts the descriptor");
+        let announced = client
+            .fetch_announcement(content_id)
+            .expect("the client receives the announcement");
+        assert_eq!(
+            announced.2, provider_route,
+            "the announcement carries the route of the publisher"
+        );
+        // No seed offered itself yet: the answer is the publisher alone.
+        assert_eq!(
+            client
+                .fetch_seeds(content_id)
+                .expect("the directory answers the question"),
+            vec![provider_route]
+        );
+        // Two offers, in this order.
+        let mut seeds = Vec::new();
+        for _ in 0..2 {
+            let route = client
+                .publish_private_route(1)
+                .expect("the client publishes a route")
+                .route_id;
+            client
+                .offer_seed(content_id, route)
+                .expect("the directory takes the offer");
+            seeds.push(route);
+        }
+        let routes = client
+            .fetch_seeds(content_id)
+            .expect("the directory answers the question");
+        assert_eq!(
+            routes,
+            vec![provider_route, seeds[0], seeds[1]],
+            "the publisher is named first, the seeds follow in their order"
+        );
+        // A content that the directory does not hold has no source at all,
+        // and a client that asks for one is told so instead of being sent to
+        // the route of another content.
+        let error = client
+            .fetch_seeds([0x7Cu8; crate::torrent::CONTENT_ID_LEN])
+            .expect_err("an unknown content has no source");
         assert!(error.to_string().contains("unknown content id"), "{error}");
     }
 
@@ -4412,7 +4832,7 @@ mod tests {
             "documentary".to_string(),
         ];
         let content_id = publisher
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the announcement is accepted");
         // The slot is in the index of every shard, and the two shards hold
         // the same index: the directory wrote to them in one order.
@@ -4481,11 +4901,11 @@ mod tests {
         let (descriptor, secret) = a_descriptor_named(None, "the repeated documentary");
         let keywords = vec!["repeated".to_string()];
         let content_id = publisher
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the first announcement is accepted");
         let first = shard.slot_digest();
         publisher
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the second announcement is accepted as well");
         assert_eq!(shard.slot_count(), 1, "the content is one slot");
         assert_eq!(shard.slot_digest(), first, "the index did not move");
@@ -4506,7 +4926,7 @@ mod tests {
         let alias = [0x33u8; crate::torrent::ALIAS_LEN];
         let (descriptor, secret) = a_descriptor_of(Some(alias));
         let first_id = first
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the first claim of the alias is accepted");
         let after_first = crate::guard::lock(&directory.directory_descriptors)
             .get(&first_id)
@@ -4530,7 +4950,7 @@ mod tests {
         // the two contents are different, only the alias is the same.
         assert!(other.claims_alias(&alias));
         let error = second
-            .publish_descriptor(&other_secret, &other, &keywords)
+            .publish_descriptor(&other_secret, &other, &keywords, None)
             .expect_err("the alias is already claimed");
         assert!(
             error.to_string().contains("claimed by another publisher"),
@@ -4566,7 +4986,7 @@ mod tests {
         let (directory, first, _) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_of(None);
         let content_id = first
-            .publish_descriptor(&secret, &descriptor, &keywords)
+            .publish_descriptor(&secret, &descriptor, &keywords, None)
             .expect("the first announcement is accepted");
 
         // The thief does not go through the client helper: it builds the
