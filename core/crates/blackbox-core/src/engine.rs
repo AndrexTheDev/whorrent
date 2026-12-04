@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::discovery::{
     DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, SearchHit, ShardDb, ShardHandler,
@@ -759,7 +759,9 @@ impl SeedPayload {
     /// The bytes, taken: the caller becomes responsible for them.
     ///
     /// A pass is for the one path that has to hold the payload without a copy
-    /// (the key derived from the whole content), and for nothing else.
+    /// (the key derived from the whole content), and for nothing else.  The
+    /// guard is disarmed by taking the bytes out, which is the only way the
+    /// type hands out an unguarded buffer.
     pub fn take(mut self) -> Vec<u8> {
         std::mem::take(&mut self.0)
     }
