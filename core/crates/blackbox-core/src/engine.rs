@@ -3625,8 +3625,13 @@ mod tests {
         // The node does not serve the bytes any more: a peer that asks for a
         // chunk of the content finds nothing.
         assert!(!engine.serves(&content_id));
+        // The catalogue of the demonstration is served by every engine and
+        // stays: what left the list is the publication that was withdrawn.
         assert!(
-            engine.served().is_empty(),
+            engine
+                .served()
+                .iter()
+                .all(|item| item.content_id != content_id),
             "the withdrawn content is not served any more"
         );
         // The title is gone from the search, so a user who does not have the

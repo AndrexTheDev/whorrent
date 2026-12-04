@@ -712,15 +712,13 @@ impl ShardDb {
         slot: IndexSlot,
         keywords: &[String],
     ) -> Result<Option<u32>> {
-        // A withdrawal is a slot of the same content id that says the
-        // content is gone; it is not an announcement, so it does not keep the
-        // content from being announced again.
-        if self
-            .entries
-            .slots
-            .iter()
-            .any(|held| held.magnet == slot.magnet && held.flags & SLOT_FLAG_RETRACTED == 0)
-        {
+        // A content that the index resolves is held: the first announcement
+        // won and a second one moves nothing.  The question is asked of the
+        // view and not of the slot vector, because a withdrawal appends a
+        // slot and leaves the live slot where it was - a content that was
+        // withdrawn is not held any more, so announcing it again is a new
+        // announcement, not a repeat of the old one.
+        if self.view.content_index.contains_key(&slot.magnet) {
             return Ok(None);
         }
         if self.entries.slots.len() + 1 > MAX_SLOTS {
