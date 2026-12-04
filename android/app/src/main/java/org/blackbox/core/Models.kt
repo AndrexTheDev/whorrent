@@ -98,6 +98,15 @@ data class Diagnostics(
     val hops: Int,
     val frameSize: Int,
     val midLatency: Boolean,
+    /**
+     * The level of one session of cover traffic, in frames.
+     *
+     * Zero means that this client sends no cover frames: the count of the
+     * frames of a transfer follows the transfer.
+     */
+    val coverFrames: Int,
+    /** The level that the core recommends for a session of cover traffic. */
+    val recommendedCoverFrames: Int,
     val discoveryMode: String,
     val indexShards: Int,
     val indexedKeywords: Int,
@@ -361,6 +370,10 @@ object Parsers {
                 hops = item.optInt("hops"),
                 frameSize = item.optInt("frame_size"),
                 midLatency = item.optBoolean("mid_latency"),
+                // A document of an older core does not name the cover
+                // traffic: zero is what such a core does, not a guess.
+                coverFrames = item.optInt("cover_frames", 0),
+                recommendedCoverFrames = item.optInt("recommended_cover_frames", 0),
                 discoveryMode = item.optString("discovery_mode"),
                 indexShards = item.optInt("index_shards"),
                 indexedKeywords = item.optInt("indexed_keywords"),

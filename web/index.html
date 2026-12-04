@@ -171,6 +171,20 @@
                 </select>
                 <button id="apply-settings" class="primary">Apply</button>
             </div>
+            <p class="hint">
+                The frames of a tunnel are padded to a fixed size, but the number of
+                them still describes a transfer. A session of cover traffic fills the
+                session up to a level of frames, so one round of a transfer does not say
+                how many chunks it moved. Zero sends none. The level has to be at least
+                two - a session of one frame makes every message a session of its own -
+                and every cover frame is a real packet over a real route.
+            </p>
+            <div class="row">
+                <label for="cover-frames">Cover frames per session</label>
+                <input id="cover-frames" type="number" min="0" step="1" value="0"
+                       autocomplete="off">
+            </div>
+            <p id="cover-recommendation" class="hint" role="status"></p>
             <p id="settings-notice" class="hint" role="status"></p>
         </div>
         <div class="card">

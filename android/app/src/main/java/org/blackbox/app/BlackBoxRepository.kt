@@ -53,7 +53,16 @@ data class EngineSettings(
     val dataDirectory: String,
     val indexShards: Int = 2,
     val jitterRate: Double = 6.0,
-    val frameSize: Int = 10 * 1024
+    val frameSize: Int = 10 * 1024,
+    /**
+     * The level of one session of cover traffic, in frames.
+     *
+     * Zero is the default of the core: the count of the frames of a
+     * transfer follows the transfer.  A session wide enough for a whole
+     * round covers a round of any size - the core names the number in its
+     * diagnostics, and the screen offers it next to this field.
+     */
+    val coverFrames: Int = 0
 )
 
 /**
@@ -189,6 +198,11 @@ class BlackBoxRepository(context: Context) {
             // The directory, the seeder and the client are nodes as well.
             put("overlay_nodes", maxOf(8, settings.indexShards + 3))
             put("background_threads", true)
+            // The cover traffic of this client: zero sends none, which is
+            // what the app does unless its operator asks otherwise.  The
+            // core refuses a level of one - every message would be a
+            // session of its own - and the screen does not offer it.
+            put("cover_frames", settings.coverFrames)
         }
         // The engine that is replaced knows nothing about the transfers of
         // its predecessor.  Its state is cleared, otherwise the screen

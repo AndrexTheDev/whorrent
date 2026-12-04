@@ -459,17 +459,28 @@ the engine can switch it on: `EngineConfig::cover_frames` is the level of one
 session, the client opens a session before the first request of a round of
 the transfer and closes it after the last one.  A value of one is refused (it
 would make every message a session of its own, and the count would follow the
-transfer again), and the level is capped at 512.  The default is **zero**: a
-node that was not asked for cover traffic sends none, and the app does not
-ask for it, so the count of the frames of a default transfer still follows the
+transfer again), and the level is capped at 512.  The default is **zero**, and
+a node that is not asked for cover traffic sends none.  The core names the
+level it recommends for this protocol version — a session wide enough for a
+whole round of a transfer, one batch of chunks plus the request and the answer
+(`RECOMMENDED_COVER_FRAMES`) — and the diagnostics carry it next to the level
+that is actually in force, so a surface offers the number of the protocol and
+not a constant of its own.  Both clients the project ships offer the setting:
+the settings screen of the Android application reads the number as it is
+written (zero, or at least two — the core refuses a session of one frame) and
+the browser QA console does the same, and both say what the trade is, because
+every cover frame is a real packet over a real route.  A client that leaves
+the field at zero still has the count of the frames of its transfer follow the
 transfer.  The levelling covers the side of the **client**: a provider cannot
 know where a round of a client starts, so the frames of its answers are still
 one per answer.  The invariants are checked by
 `node::tests::the_number_of_the_packets_of_a_session_does_not_describe_the_transfer`,
 `node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` (two rounds
-of a different size are the same count from the client) and
+of a different size are the same count from the client),
 `engine::tests::the_frames_of_a_download_do_not_describe_the_transfer` (a
-download of the engine lands on the grid).
+download of the engine lands on the grid) and
+`engine::tests::the_recommended_level_of_cover_traffic_covers_a_whole_round`
+(the recommendation is a level for a round and the diagnostics name it).
 
 The configuration of the engine is checked before anything is allocated: the
 frame size (64 bytes to 1 MiB), the number of nodes of the overlay (at most
@@ -916,6 +927,7 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::a_round_of_chunks_is_one_session_of_cover_traffic` | a round of one chunk and a round of two chunks are the same count from the client, the round lands on the grid of the session, and the message that the smaller round has less is one more cover frame |
 | `engine::tests::the_frames_of_a_download_do_not_describe_the_transfer` | a download of the engine with cover traffic lands on the grid of the session, the same download without the setting does not |
 | `engine::tests::a_session_of_one_frame_is_refused` | a level of one (every message its own session) and a level above the cap are refused with a reason |
+| `engine::tests::the_recommended_level_of_cover_traffic_covers_a_whole_round` | the recommended level of a session is a batch of chunks plus the request and the answer, the engine accepts it, and the diagnostics name the level in force next to the recommendation |
 | `node::tests::a_cover_frame_is_dropped_by_the_peer_and_opens_no_session` | a cover frame is counted and dropped by the peer, is not answered and leaves no reassembly buffer |
 | `transport::tests::a_cover_frame_never_completes_a_message` | a cover frame is dropped before any buffer is allocated and survives the encoding round trip, and a message of the same channel still arrives |
 | `node::tests::a_batch_with_a_wrong_proof_is_refused` | a batch that contains a wrong proof is refused as a whole |
@@ -1067,7 +1079,7 @@ The transport and the store have their own regressions, they are part of
 | `console.spec.js: a refused restart shows its reason` | a start that the core refuses names the reason: the console that ignored the refusal would keep the old engine and say nothing about it |
 | `console.spec.js: the engine that is replaced is released` | the engine of the console lives in the memory of the module of the browser: an engine that is replaced but not released stays there for the whole life of the tab |
 | `console.spec.js: a restart removes the results of the engine that was replaced` | the magnet links of the last search name the provider of the engine that answered it: a restart leaves the console with another engine, and the results of the old one have to leave the screen |
-| `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small and a rate that is not a number are named instead of being corrected in silence |
+| `SettingsInputTest` | the numbers of the settings screen of the client are read as they are written: a shard count that is too small, a rate that is not a number and a session of one cover frame are named instead of being corrected in silence |
 | `ScreenFailuresTest` | the reasons of the failures belong to the operation that produced them: a failed read of the transfers does not say on the screen of the search that the search did not answer |
 | `ffi::tests::a_start_that_is_refused_names_its_reason` | a start that the core refuses answers with `-1` and nothing else, but the reason of the refusal is asked for with `bb_last_start_failure`: the user has to know what to change |
 | `ffi::tests::a_refusal_carries_its_own_reason` | the reason of a refusal travels with the refusal: a caller that starts engines from several threads gets the reason of its own refusal and not the reason of a refusal that happened in between |

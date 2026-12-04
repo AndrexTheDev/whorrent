@@ -290,6 +290,22 @@ pub const MAX_OVERLAY_NODES: usize = 64;
 /// nothing that the traffic did not already show.  The cap keeps a
 /// configuration from turning the client into a packet generator.
 pub const MAX_COVER_FRAMES: usize = 512;
+
+/// The level of cover traffic that the engine recommends to an operator.
+///
+/// A round of the transfer asks for one batch of at most
+/// [`crate::node::MAX_CHUNK_BATCH`] chunks plus its answer, and a request
+/// has a frame of its own.  A session that is that wide therefore covers a
+/// whole round of any size: the count of the frames of a session says how
+/// much traffic the client chose to look like, and not how many chunks the
+/// round moved.
+///
+/// The number is a recommendation and not the default.  Cover traffic costs
+/// traffic and battery on a device, the operator makes that trade - but an
+/// operator who wants the trade should not have to derive the number from
+/// the protocol, and a surface that offers the setting shows this one.
+pub const RECOMMENDED_COVER_FRAMES: usize =
+    crate::node::MAX_CHUNK_BATCH + crate::node::CHUNK_ROUND_MARGIN;
 /// Largest number of index shards a configuration may ask for.
 pub const MAX_INDEX_SHARDS: usize = 32;
 /// The number of attempts that fail in a row before a transfer is failed.
@@ -618,6 +634,20 @@ pub struct Diagnostics {
     pub frame_size: usize,
     /// Whether mid latency shaping is active.
     pub mid_latency: bool,
+    /// The level of one session of cover traffic, in frames.
+    ///
+    /// Zero means that the client sends no cover frames and the count of
+    /// the frames of a transfer follows the transfer.  The number is shown
+    /// so that an operator sees the state that the transmission actually
+    /// has, and not the setting that was once written down.
+    pub cover_frames: usize,
+    /// The level of cover traffic that the engine recommends.
+    ///
+    /// A session of this width covers a whole round of a transfer of any
+    /// size.  The number travels with the diagnostics so that a surface
+    /// offers the value that belongs to this protocol version, and not a
+    /// constant that a release makes stale.
+    pub recommended_cover_frames: usize,
     /// Discovery mode.
     pub discovery_mode: String,
     /// Number of index shards.
@@ -1752,6 +1782,8 @@ impl Engine {
                 0
             },
             mid_latency: self.config.privacy.mid_latency(),
+            cover_frames: self.config.cover_frames,
+            recommended_cover_frames: RECOMMENDED_COVER_FRAMES,
             discovery_mode: self.discovery.mode().label().to_string(),
             index_shards: self.discovery.shard_count(),
             indexed_keywords: self.discovery.keyword_count(),
@@ -3847,6 +3879,47 @@ mod tests {
         assert!(
             error.contains("cover frames"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_recommended_level_of_cover_traffic_covers_a_whole_round() {
+        // Item 2.4 left the mechanism in the core and the setting at zero on
+        // every surface.  A surface that offers the setting needs a level
+        // for this protocol version, and a level for a whole round is one
+        // that no round of the engine can outgrow: the round asks for at
+        // most one batch of chunks, and the request and the answer are
+        // frames of their own.
+        let round = crate::node::MAX_CHUNK_BATCH + crate::node::CHUNK_ROUND_MARGIN;
+        assert_eq!(RECOMMENDED_COVER_FRAMES, round);
+        // The recommendation is a level that the configuration accepts, and
+        // it is not a session of one frame.
+        assert!(RECOMMENDED_COVER_FRAMES > 1);
+        assert!(RECOMMENDED_COVER_FRAMES <= MAX_COVER_FRAMES);
+        EngineConfig {
+            cover_frames: RECOMMENDED_COVER_FRAMES,
+            ..temp_config("recommended-cover")
+        }
+        .validate()
+        .expect("the recommended level is a level the engine accepts");
+
+        // The diagnostics name the level the client runs with and the one
+        // the engine recommends: a surface reads both, so it can neither
+        // show a level that is not in force nor carry a constant that a
+        // release makes stale.
+        let engine = Engine::new(temp_config("recommended-cover-diagnostics")).unwrap();
+        let diagnostics = engine.diagnostics();
+        assert_eq!(diagnostics.cover_frames, 0, "the default sends no cover");
+        assert_eq!(diagnostics.recommended_cover_frames, RECOMMENDED_COVER_FRAMES);
+        let engine = Engine::new(EngineConfig {
+            cover_frames: RECOMMENDED_COVER_FRAMES,
+            ..temp_config("recommended-cover-on")
+        })
+        .unwrap();
+        assert_eq!(
+            engine.diagnostics().cover_frames,
+            RECOMMENDED_COVER_FRAMES,
+            "the diagnostics follow the setting"
         );
     }
 

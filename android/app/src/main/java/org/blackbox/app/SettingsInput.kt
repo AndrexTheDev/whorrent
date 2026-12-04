@@ -29,19 +29,33 @@ object SettingsInput {
     sealed interface Reading {
 
         /** The numbers that the core can work with. */
-        data class Valid(val shards: Int, val jitterRate: Double) : Reading
+        data class Valid(
+            val shards: Int,
+            val jitterRate: Double,
+            val coverFrames: Int
+        ) : Reading
 
         /** The reason why the numbers cannot be used. */
         data class Invalid(val reason: String) : Reading
     }
 
     /**
+     * The smallest level of cover traffic that the core accepts.
+     *
+     * The core refuses a level of one: every message would be a session of
+     * its own, and the count of the frames would follow the transfer
+     * again.  Zero is not a level, it is the absence of cover traffic.
+     */
+    const val MINIMUM_COVER_FRAMES = 2
+
+    /**
      * Read the numbers of the settings screen.
      *
      * @param shards the text of the field of the index shards.
      * @param jitter the text of the field of the messages per second.
+     * @param cover the text of the field of the cover frames of a session.
      */
-    fun read(shards: String, jitter: String): Reading {
+    fun read(shards: String, jitter: String, cover: String = "0"): Reading {
         val count = shards.trim().toIntOrNull()
             ?: return Reading.Invalid("the number of the index shards has to be a whole number")
         if (count < MINIMUM_SHARDS) {
@@ -58,6 +72,17 @@ object SettingsInput {
         if (rate < 0.0) {
             return Reading.Invalid("the number of messages per second cannot be negative")
         }
-        return Reading.Valid(count, rate)
+        val frames = cover.trim().toIntOrNull()
+            ?: return Reading.Invalid("the cover frames of a session have to be a whole number")
+        if (frames == 1) {
+            return Reading.Invalid(
+                "a session of one cover frame makes every message a session of its own, " +
+                    "leave it at zero or ask for at least $MINIMUM_COVER_FRAMES"
+            )
+        }
+        if (frames < 0) {
+            return Reading.Invalid("the cover frames of a session cannot be negative")
+        }
+        return Reading.Valid(count, rate, frames)
     }
 }

@@ -324,9 +324,25 @@ function renderPrivacy(diagnostics, reason) {
         ['Privacy level', diagnostics.privacy],
         ['Frame size', `${diagnostics.frame_size} B`],
         ['Jitter', diagnostics.mid_latency ? 'active' : 'off'],
+        // Zero is not "off but quiet": the count of the frames of a
+        // transfer follows the transfer, and the panel says so.
+        [
+            'Cover traffic',
+            diagnostics.cover_frames > 0
+                ? `${diagnostics.cover_frames} frames per session`
+                : 'off - the count of the frames follows the transfer',
+        ],
         ['Index shards', diagnostics.index_shards],
         ['Routing table', `${diagnostics.routing_table} nodes`],
     ]);
+    // The level that the core recommends is a number of the protocol, so
+    // the console reads it from the engine and not from a constant.
+    const recommendation = $('cover-recommendation');
+    if (recommendation && diagnostics.recommended_cover_frames > 0) {
+        recommendation.textContent =
+            `The core recommends ${diagnostics.recommended_cover_frames} frames per session: ` +
+            'a session of that width covers a whole round of a transfer.';
+    }
 }
 
 // ----------------------------------------------------------------- audit ---
@@ -403,6 +419,11 @@ async function applySettings() {
         const config = engineConfig();
         config.privacy = state.privacy;
         config.background_threads = false;
+        // The cover traffic of this client.  The field is read as it is
+        // written: a number that the core refuses is refused by the core,
+        // with its reason, and the engine that runs stays the one that ran.
+        const cover = Number.parseInt($('cover-frames').value.trim(), 10);
+        config.cover_frames = Number.isNaN(cover) ? 0 : cover;
         // The new engine is built first: a start that fails leaves the
         // console with the engine that runs, and the reason of the failure
         // is shown.

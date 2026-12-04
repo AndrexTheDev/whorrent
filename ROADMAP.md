@@ -856,9 +856,24 @@ the count would follow the transfer again.  The level is capped at
 real route.
 
 The default stays `0`: a node sends no cover traffic unless its operator asks
-for it, the Android app does not ask for it, and without the setting the
-count of the frames follows the transfer as before.  Cover traffic costs
-traffic and battery on a device, and it is the operator's trade to make.
+for it, and without the setting the count of the frames follows the transfer
+as before.  Cover traffic costs traffic and battery on a device, and it is the
+operator's trade to make.
+
+**The clients offer the trade.**  The mechanism was reachable from the Rust
+API and from no surface, so every client the project ships ran with a count
+of frames that described its transfer.  `RECOMMENDED_COVER_FRAMES` is the
+level of one session for this protocol version: a round of the engine asks
+for one batch of at most `MAX_CHUNK_BATCH` chunks, and the request and the
+answer add `CHUNK_ROUND_MARGIN` frames, so a session of that width covers a
+round of any size.  The diagnostics of the engine carry the level that is in
+force (`cover_frames`) next to the recommendation
+(`recommended_cover_frames`), and the surfaces read both: the settings screen
+of the Android application has a field for the level - read as it is written,
+zero or at least two, a session of one frame is refused with its reason - and
+so has the browser QA console, which shows the recommendation and the level
+that the running engine reports.  The app still starts at zero: the trade is
+the operator's, the field is the place where the operator makes it.
 
 **The scenario of the self test.**  `sim::scenario_packet_count` makes three
 transfers of one, two and four chunks and counts the frames of the client with
@@ -874,9 +889,11 @@ a chunk costs.  The scenario names its own limits in the summary: the count is
 the one of the client, and the grid is only as fine as the level of a session,
 so it says roughly how much a session carried and not nothing.
 
-**What it still needs.**  The mechanism is available, not the default: the
-demonstration and the app run with `cover_frames: 0`, so their count of the
-frames still follows the transfer until an operator switches it on.  And the
+**What it still needs.**  The mechanism is available, and it is the default
+nowhere: the demonstration and the app start with `cover_frames: 0`, so their
+count of the frames follows the transfer until an operator switches the
+setting on.  A default is a decision about a device that pays for the traffic,
+and the project does not make it for the operator.  And the
 grid is only as fine as the level of a session: cover traffic levels the
 count per session, it does not hide the number of the sessions, the timing of
 the frames inside a session, or the fact that a client is downloading at
@@ -893,7 +910,12 @@ less carried by one more cover frame;
 a real download of the demonstration with the setting and shows that it lands
 on the grid, and that the same download without the setting does not, and
 `engine::tests::a_session_of_one_frame_is_refused` keeps a level of one and a
-level above the cap out.  `sim::scenario_packet_count` is the adversarial
+level above the cap out; `engine::tests::the_recommended_level_of_cover_traffic_covers_a_whole_round`
+proves that the recommendation is a level that covers a round and that the
+engine accepts, and that the diagnostics name the level in force next to it;
+`ParsersTest` and `SettingsInputTest` read the two numbers and refusals of the
+settings of the app, and the scenario of the console switches the level on and
+reads it back from the engine that runs.  `sim::scenario_packet_count` is the adversarial
 scenario: it measures the frame count of three transfers of a different size
 with and without cover, calibrates the level from the measured cost of one
 chunk instead of a constant, and reads both sides of the exchange.

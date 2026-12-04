@@ -112,6 +112,15 @@ pub const MAX_REPLY_PATH: usize = 16;
 /// does not grow with the number of chunks.  The batch is bounded, so a
 /// request cannot make the provider build an endless answer.
 pub const MAX_CHUNK_BATCH: usize = 16;
+/// Frames that one round of a transfer adds on top of its chunks.
+///
+/// The request of a round is a frame of its own and so is the answer, and
+/// a round of the engine that collapsed both would be a session of one
+/// frame - which is refused, because it makes every message a session.
+/// The rounding up of [`crate::engine::RECOMMENDED_COVER_FRAMES`] needs the
+/// number, and a session of a round is only level when it covers it.
+pub const CHUNK_ROUND_MARGIN: usize = 2;
+
 /// Largest number of bytes that the answer of a batched request may carry.
 ///
 /// The bound keeps the answer of a batch inside the budget of the
