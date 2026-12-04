@@ -2565,7 +2565,13 @@ impl Engine {
         // as such and not as an unannounced one.
         self.check_against_announcement(&magnet, &descriptor)?;
 
-        {
+        // The plan of the content is kept in this block, and the lock of the
+        // transfers is released before a route is fetched: the fetch is a
+        // request of the overlay, and a request is answered by the nodes of
+        // this engine.  A second lock of the same mutex is a panic that ends
+        // the process of the browser build, where a lock cannot be taken
+        // twice by the same thread.
+        let ordered: Vec<[u8; 32]> = {
             let mut torrents = crate::guard::lock(&self.torrents);
             let entry = torrents
                 .iter_mut()
@@ -2620,20 +2626,22 @@ impl Engine {
                     ordered.push(*route);
                 }
             }
-            // The routes are fetched before the lock is held for the list:
-            // every one of them is a request of its own, and a node that
-            // asked the directory with the list of its transfers in hand
-            // would hold it for the whole timeout of a source that is gone.
-            let alternates: Vec<CompiledRoute> = {
-                let node = &self.node;
-                ordered
-                    .iter()
-                    .filter_map(|route| {
-                        let private = node.fetch_private_route(*route).ok()?;
-                        Some(node.build_compiled_route(&private))
-                    })
-                    .collect()
-            };
+            ordered
+        };
+        // The routes are fetched with no lock of this engine held: every one
+        // of them is a request of its own, and a node that asked the
+        // directory with the list of its transfers in hand would hold it for
+        // the whole timeout of a source that is gone - and would take the
+        // lock of the list a second time, because the handler of a peer reads
+        // the list to find the plan of a seed.
+        let alternates: Vec<CompiledRoute> = ordered
+            .iter()
+            .filter_map(|route| {
+                let private = self.node.fetch_private_route(*route).ok()?;
+                Some(self.node.build_compiled_route(&private))
+            })
+            .collect();
+        {
             let mut torrents = crate::guard::lock(&self.torrents);
             if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                 entry.alternates = alternates;
@@ -3745,6 +3753,7 @@ impl RequestHandler for SeederHandler {
         if served.is_empty() {
             return Err(Error::NotFound("this node serves no content".into()));
         }
+
         // A request names its content by the identifier of the descriptor
         // or by the content id that the chunk proof is bound to.  A node
         // that serves one content - the seeder of the demonstration - is
@@ -3765,13 +3774,24 @@ impl RequestHandler for SeederHandler {
         // back to the only content it holds would answer with the plan of
         // another content, and the client would refuse it for a reason that
         // names the wrong thing.
-        let content = match (&named, payload) {
-            (Some(content), _) => content,
+        // The content is copied out of the store above: the lock of the
+        // store is not held while the chunks of the seed are read, and a
+        // request of the store cannot meet a request of this handler.
+        let content: ProviderContent = match (&named, payload) {
+            (Some(content), _) => (*content).clone(),
             (None, RequestPayload::Chunk { .. }) => served
                 .single()
+                .cloned()
                 .ok_or_else(|| Error::NotFound("this node serves no content".into()))?,
             (None, _) => return Err(Error::NotFound("unknown descriptor".into())),
         };
+        // The store is not held any more: the content is a copy now, and a
+        // request of the seed that follows must not meet the lock of the
+        // store of this very handler.  This is the one place where a lock of
+        // the handler was held while another request could be answered, and
+        // the reentrant lock of the browser build ends the process.
+        drop(served);
+
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 let expected = content
