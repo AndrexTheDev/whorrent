@@ -89,6 +89,39 @@ from.
 the sender answers to a point that the receiver keeps to itself, and the
 route ends at the rendezvous and not at the receiver.
 
+**The shape of the fix.**  The route already ends at a relay - that is what
+`safety hops ++ private hops` buy - and the leak is only the *last* hop: the
+sender appends the exit, and the exit carries the address of the machine
+that holds the content.  A fix therefore does not need a new routing scheme:
+the sender has to stop being handed the address, and the relay that ends the
+route has to be the node that sends the last layer on.  Two facts make that
+possible, and both are already true in the code:
+
+- a relay never trusts the address of an onion header.  It resolves the next
+  hop in its own routing table, which the directory writes (item 1.3), so a
+  hop that carries a node id and no address is a hop the relay can still
+  deliver to;
+- the routing table of every node holds the receiver, because the directory
+  announced it when the node joined.
+
+So the increment is: `CompiledRoute::hops()` carries the node id and the
+public key of the receiver but no address when a relay stands in front of it,
+and the last relay of the route forwards the layer it opened to the address of
+the directory's table.  The packet of the sender then never names the
+receiver; the packet of the last relay does, and that relay is the one node
+that would have learned it anyway.
+
+**What the increment does not do.**  It hides the receiver from the *sender*,
+which is the half that makes every leecher know the address of every seeder.
+It does not hide the receiver from the directory, which still opens the
+route to hand it out; that is the second half and it needs the blob of the
+route to lose its exit, which changes `PrivateRoute` and every place that
+compares the exit.  A route whose first hop already is the receiver - a
+receiver that picked the sender as its only relay, or a `private_hops` of
+zero with no safety hop left - has no relay to hand the layer over, and the
+sender still addresses the receiver directly; the scenario reports that case
+as the residue it is.
+
 **What it is now.**  Nothing of the route format changed: the exit of the
 route is still the receiver.  What changed is that the gap is a number
 instead of a sentence.  `sim::scenario_receiver_of_a_route` is the twelfth
