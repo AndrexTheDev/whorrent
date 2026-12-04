@@ -344,12 +344,16 @@ class ParsersTest {
     fun `served contents are translated and a failure is not an empty list`() {
         val ok = Parsers.parseServed(
             """{"ok": true, "served": [{"magnet_uri": "magnet:?xt=urn:whr:00", "name": "a film",
-               "size": 12, "chunk_count": 1, "discoverable": false}]}"""
+               "content_id": "00", "size": 12, "chunk_count": 1, "discoverable": false}]}"""
         )
         assertTrue(ok is NativeResult.Success)
         val list = (ok as NativeResult.Success).value
         assertEquals(1, list.size)
         assertEquals("a film", list[0].name)
+        // The id of the content travels with the served list: it is what a
+        // withdrawal names, and a screen that had to ask for it elsewhere
+        // could withdraw a publication the user did not mean.
+        assertEquals("00", list[0].contentId)
         assertEquals(false, list[0].discoverable)
 
         val refused = Parsers.parseServed(
@@ -357,5 +361,21 @@ class ParsersTest {
         )
         assertTrue(refused is NativeResult.Failure)
         assertEquals("not_found", (refused as NativeResult.Failure).code)
+    }
+
+    @Test
+    fun `a withdrawal answers whether a publication was taken back`() {
+        val withdrawn = Parsers.parseWithdrawal("""{"ok": true, "withdrawn": true}""")
+        assertTrue(withdrawn is NativeResult.Success)
+        assertEquals(true, (withdrawn as NativeResult.Success).value)
+        // A content that is gone already is not a failure: the publication
+        // is gone either way.
+        val gone = Parsers.parseWithdrawal("""{"ok": true, "withdrawn": false}""")
+        assertEquals(false, (gone as NativeResult.Success).value)
+        val refused = Parsers.parseWithdrawal(
+            """{"ok": false, "code": "invalid_argument", "message": "invalid content id"}"""
+        )
+        assertTrue(refused is NativeResult.Failure)
+        assertEquals("invalid_argument", (refused as NativeResult.Failure).code)
     }
 }

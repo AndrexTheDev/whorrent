@@ -533,6 +533,59 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePublish(
     })
 }
 
+/// Withdraw a content that this node published.
+///
+/// `content_id` is the hexadecimal spelling that `nativePublish` answered
+/// with.  Returns `{ "ok": true, "withdrawn": true }`, or `withdrawn: false`
+/// for a content that is gone already: the publication is gone either way.
+#[no_mangle]
+pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeWithdraw(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    content_id: JString,
+) -> jstring {
+    guarded(&mut env, |env| {
+        let text = match env.get_string(&content_id) {
+            Ok(value) => value.to_string_lossy().to_string(),
+            Err(_) => return failure(env, "invalid_argument", "invalid content id"),
+        };
+        let bytes = match hex::decode(text.trim()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return failure(
+                    env,
+                    "invalid_argument",
+                    &format!("the content id is not hexadecimal text: {error}"),
+                )
+            }
+        };
+        if bytes.len() != blackbox_core::torrent::CONTENT_ID_LEN {
+            return failure(env, "invalid_argument", "invalid content id");
+        }
+        let mut content_id = [0u8; blackbox_core::torrent::CONTENT_ID_LEN];
+        content_id.copy_from_slice(&bytes);
+        let engine = match engine_of(handle) {
+            Some(engine) => engine,
+            None => return failure(env, "not_found", "invalid handle"),
+        };
+        match engine.withdraw(content_id) {
+            Ok(withdrawn) => {
+                let payload = serde_json::json!({ "ok": true, "withdrawn": withdrawn });
+                to_java_string(env, &payload.to_string())
+            }
+            Err(error) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "code": error.code(),
+                    "message": error.to_string(),
+                });
+                to_java_string(env, &payload.to_string())
+            }
+        }
+    })
+}
+
 /// The contents that this node serves.
 #[no_mangle]
 pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeServed(
@@ -545,7 +598,23 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativeServed(
             Some(engine) => engine,
             None => return failure(env, "not_found", "invalid handle"),
         };
-        let payload = serde_json::json!({ "ok": true, "served": engine.served() });
+        // The content id is spelled the way `nativePublish` spelled it, so
+        // that a caller withdraws a publication with the id it already has.
+        let served: Vec<serde_json::Value> = engine
+            .served()
+            .into_iter()
+            .map(|content| {
+                serde_json::json!({
+                    "magnet_uri": content.magnet_uri,
+                    "name": content.name,
+                    "content_id": hex::encode(content.content_id),
+                    "size": content.size,
+                    "chunk_count": content.chunk_count,
+                    "discoverable": content.discoverable,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({ "ok": true, "served": served });
         to_java_string(env, &payload.to_string())
     })
 }

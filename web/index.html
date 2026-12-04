@@ -81,8 +81,11 @@
         <div class="card">
             <h2>What publishing does not do</h2>
             <p class="hint">
-                A publication cannot be withdrawn: the announcement stays in the
-                directory and its slot stays in the index.
+                A withdrawal takes the announcement out of this directory,
+                releases the alias and stops the chunks of this node. It does not
+                reach a client that already downloaded the bytes, and it does not
+                revoke the magnet link: a client that resolves the link afterwards
+                is told that the content was withdrawn.
             </p>
             <p class="hint">
                 The node that published a content is its only seeder. It hands the

@@ -109,6 +109,23 @@ uint8_t *bb_publish(int64_t handle,
                     int32_t discoverable,
                     size_t *out_len);
 
+/* Withdraw a content that this node published.  `content_id` is the
+ * hexadecimal spelling that `bb_publish` answered with.
+ *
+ * The document is `{"ok":true,"withdrawn":true}`; a content that was
+ * withdrawn already answers `{"ok":true,"withdrawn":false}`, because the
+ * publication is gone either way.  The call is refused for a content id
+ * that is not the spelling of a content id of the right length.
+ *
+ * A withdrawal is the withdrawal of this directory: it does not reach a
+ * client that already downloaded the bytes, and it does not revoke the
+ * magnet link - a client that resolves the link afterwards is told that
+ * the content was withdrawn. */
+uint8_t *bb_withdraw(int64_t handle,
+                     const uint8_t *content_id,
+                     size_t content_id_len,
+                     size_t *out_len);
+
 /* The contents that this node serves.  The document is
  * `{"ok":true,"served":[...]}`; a node that serves nothing answers with
  * an empty list and not with a failure. */

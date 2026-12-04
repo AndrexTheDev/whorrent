@@ -245,6 +245,110 @@ pub const OP_ANNOUNCE_SLOT: u8 = 0x0a;
 /// length and the bytes of every keyword.  It is length prefixed, so a
 /// keyword that contains a separator cannot shift the fields after it.
 pub const ANNOUNCE_SLOT_HEADER_LEN: usize = SLOT_LEN + 2;
+
+/// The withdrawal of a content from the index of a shard.
+///
+/// A slot is appended and never moved or removed: its position is the PIR
+/// index of it, and moving one would invalidate the query of every client
+/// that is in flight.  A withdrawal therefore appends a slot of the same
+/// content id with [`SLOT_FLAG_RETRACTED`] set, and every reader of the
+/// index skips a position whose last word is a withdrawal.  Nothing is
+/// erased: the slot vector and the keyword directory of every shard stay
+/// the same length, so two shards that took the same order of announcements
+/// and withdrawals still commit to the same digest.
+pub const OP_RETRACT_SLOT: u8 = 0x0b;
+
+/// The payload of [`OP_RETRACT_SLOT`]: the content id that is withdrawn.
+///
+/// The payload is the id alone.  The directory only hands a withdrawal to
+/// the shards after it checked that the request comes from the publisher
+/// that announced the content, so the shard does not repeat the check: it
+/// does not know the publishers, and a second key would be a second way to
+/// get it wrong.
+pub const RETRACT_SLOT_LEN: usize = crate::torrent::CONTENT_ID_LEN;
+
+/// The prefix of the answer of a content that was withdrawn.
+///
+/// The answer of a content lookup is a slot, which is [`SLOT_LEN`] bytes, or
+/// empty when the index does not know the content.  A withdrawn content is
+/// neither: the index knows it and has nothing to point at, and a client
+/// that kept the magnet link has to be told the difference between "nobody
+/// announced this" and "the publisher took it back".  The answer is this
+/// marker followed by the position of the withdrawal.  The marker is not
+/// what tells the two apart - a content id could begin with those sixteen
+/// bytes - the length is: an answer of a slot is [`SLOT_LEN`] bytes and the
+/// answer of a withdrawal is twenty, so the reader never has to guess.
+pub const WITHDRAWN_ANSWER: &[u8; 17] = b"blackbox-retract-";
+
+/// Build the answer of a content that was withdrawn.
+pub fn withdrawn_answer(position: u32) -> Vec<u8> {
+    let mut answer = Vec::with_capacity(WITHDRAWN_ANSWER.len() + 4);
+    answer.extend_from_slice(WITHDRAWN_ANSWER);
+    answer.extend_from_slice(&position.to_le_bytes());
+    answer
+}
+
+/// Read the answer of a content lookup.
+///
+/// The answer is either empty, the slot of the content, or the marker of a
+/// withdrawal.  Anything else is malformed and is refused: a client that
+/// guessed would act on an answer that a shard did not write.
+pub fn decode_content_answer(answer: &[u8]) -> Result<Option<ContentAnswer>> {
+    if answer.is_empty() {
+        return Ok(None);
+    }
+    if answer.len() == WITHDRAWN_ANSWER.len() + 4 && answer.starts_with(WITHDRAWN_ANSWER) {
+        let position = u32::from_le_bytes([
+            answer[WITHDRAWN_ANSWER.len()],
+            answer[WITHDRAWN_ANSWER.len() + 1],
+            answer[WITHDRAWN_ANSWER.len() + 2],
+            answer[WITHDRAWN_ANSWER.len() + 3],
+        ]);
+        return Ok(Some(ContentAnswer::Withdrawn(position)));
+    }
+    if answer.len() != SLOT_LEN {
+        return Err(Error::Protocol(format!(
+            "the answer of a content lookup carries {} bytes, a slot has {SLOT_LEN}",
+            answer.len()
+        )));
+    }
+    let mut raw = [0u8; SLOT_LEN];
+    raw.copy_from_slice(answer);
+    Ok(Some(ContentAnswer::Slot(IndexSlot::from_bytes(&raw))))
+}
+
+/// The reason of a content that the index withdrew.
+///
+/// The prefix is public and stable: a client tells a withdrawal from an
+/// unknown content by it, and a test can match it without parsing prose.
+pub const WITHDRAWN_REASON: &str = "the content was withdrawn by its publisher";
+
+/// The error of a withdrawn content.
+///
+/// The position is named when the index handed one out: it is the slot that
+/// records the withdrawal, and a client that keeps the error in a log can
+/// find the publication by it.  It is left out when the client only learned
+/// that the lookup answered with nothing.
+pub fn withdrawn_error(position: Option<u32>) -> Error {
+    match position {
+        Some(position) => Error::NotFound(format!("{WITHDRAWN_REASON} (at position {position})")),
+        None => Error::NotFound(WITHDRAWN_REASON.to_string()),
+    }
+}
+
+/// Whether an error says that the content was withdrawn.
+pub fn is_withdrawn(error: &Error) -> bool {
+    error.to_string().contains(WITHDRAWN_REASON)
+}
+
+/// What the index answered about a content id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentAnswer {
+    /// The slot of the content: the index knows it and names a provider.
+    Slot(IndexSlot),
+    /// The content was withdrawn, at this position of the index.
+    Withdrawn(u32),
+}
 /// Largest number of keywords that one announcement may carry.
 ///
 /// The keywords come from the title and the file name of a content; the
@@ -316,6 +420,16 @@ pub struct IndexSlot {
 /// The flag is a hint and not a promise; the plan of the content is what
 /// the client acts on.
 pub const SLOT_FLAG_ANNOUNCED: u32 = 1 << 0;
+
+/// The flag of a slot that withdraws the content it names.
+///
+/// A withdrawn content is not erased from the index: the position of a slot
+/// is the PIR index of it and the index is what every shard commits to, so
+/// a withdrawal is another slot of the same content id, appended in the
+/// order that the directory took it.  A client that resolves the content
+/// finds the withdrawal and reports the content as withdrawn; a blind
+/// search does not offer it any more.
+pub const SLOT_FLAG_RETRACTED: u32 = 1 << 1;
 
 impl IndexSlot {
     /// Build a slot.
@@ -517,14 +631,21 @@ impl ShardView {
     /// positions are a function of the slots and the keyword directory.
     fn derive(entries: &ShardEntries) -> ShardView {
         let layout = layout(&entries.keywords);
-        // The position of a content id is the first slot that names it.  A
-        // content that is announced twice is still one content: the first
-        // announcement wins, so that a lookup cannot be answered with the
-        // second provider of a content that is already known.
+        // The position of a content id is the first slot that names it and
+        // that is not withdrawn.  A content that is announced twice is still
+        // one content: the first announcement wins, so that a lookup cannot
+        // be answered with the second provider of a content that is already
+        // known.  A withdrawal takes the position away - and a later
+        // announcement of the same content takes it back, at a new position:
+        // the withdrawal of one publication is not a ban of the content.
         let mut content_index: HashMap<[u8; crate::torrent::CONTENT_ID_LEN], u32> =
             HashMap::with_capacity(entries.slots.len());
         for (position, slot) in entries.slots.iter().enumerate() {
-            content_index.entry(slot.magnet).or_insert(position as u32);
+            if slot.flags & SLOT_FLAG_RETRACTED != 0 {
+                content_index.remove(&slot.magnet);
+            } else {
+                content_index.entry(slot.magnet).or_insert(position as u32);
+            }
         }
         ShardView {
             buckets: layout.buckets,
@@ -591,7 +712,13 @@ impl ShardDb {
         slot: IndexSlot,
         keywords: &[String],
     ) -> Result<Option<u32>> {
-        if self.entries.slots.iter().any(|held| held.magnet == slot.magnet) {
+        // A content that the index resolves is held: the first announcement
+        // won and a second one moves nothing.  The question is asked of the
+        // view and not of the slot vector, because a withdrawal appends a
+        // slot and leaves the live slot where it was - a content that was
+        // withdrawn is not held any more, so announcing it again is a new
+        // announcement, not a repeat of the old one.
+        if self.view.content_index.contains_key(&slot.magnet) {
             return Ok(None);
         }
         if self.entries.slots.len() + 1 > MAX_SLOTS {
@@ -614,6 +741,69 @@ impl ShardDb {
         Ok(Some(position))
     }
 
+    /// Append the withdrawal of a content to the index.
+    ///
+    /// Nothing is removed and nothing moves: the withdrawal is another slot
+    /// of the same content id, with [`SLOT_FLAG_RETRACTED`] set, and the
+    /// position of every live slot stays the position it had.  The
+    /// withdrawal carries no keyword: a blind search that finds a withdrawn
+    /// position checks the slot vector at that position and skips it, so the
+    /// keyword directory of a shard keeps the length that every other shard
+    /// commits to.
+    ///
+    /// A content that the shard does not hold, or that is withdrawn
+    /// already, is left alone: the answer is `None` and nothing changed, so
+    /// a repeated withdrawal does not grow the index either.
+    pub fn retract_slot(
+        &mut self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Result<Option<u32>> {
+        let live = self
+            .view
+            .content_index
+            .get(content)
+            .and_then(|position| self.entries.slots.get(*position as usize))
+            .copied();
+        let withdrawn = match live {
+            Some(slot) => slot,
+            None => return Ok(None),
+        };
+        if self.entries.slots.len() + 1 > MAX_SLOTS {
+            return Err(Error::Protocol(format!(
+                "the shard holds too many slots: the index is limited to {MAX_SLOTS}"
+            )));
+        }
+        let position = self.entries.slots.len() as u32;
+        self.entries.slots.push(IndexSlot {
+            magnet: withdrawn.magnet,
+            descriptor_id: [0u8; 16],
+            provider_node: withdrawn.provider_node,
+            provider_route: [0u8; 32],
+            size: 0,
+            flags: SLOT_FLAG_RETRACTED,
+        });
+        // The keywords of the withdrawn content leave the directory: a
+        // title that a publisher took back must not be offered by a search
+        // any more.  Every shard removes the same entries in the same pass -
+        // the entries point at the position of the live slot, and that
+        // position is the same on every shard - so the two shards of a pair
+        // still commit to the same directory.  A content that is announced
+        // again puts its keywords back.
+        let live_position = self
+            .entries
+            .slots
+            .iter()
+            .position(|slot| slot.magnet == *content && slot.flags & SLOT_FLAG_RETRACTED == 0)
+            .map(|position| position as u32);
+        if let Some(live_position) = live_position {
+            self.entries
+                .keywords
+                .retain(|(_, slot)| *slot != live_position);
+        }
+        self.view = ShardView::derive(&self.entries);
+        Ok(Some(position))
+    }
+
     /// The slot of a content id, if the index knows the content.
     ///
     /// The lookup is not blind on purpose: the content id comes from the
@@ -630,6 +820,43 @@ impl ShardDb {
             .content_index
             .get(content)
             .and_then(|position| self.entries.slots.get(*position as usize))
+    }
+
+    /// The answer of a content lookup.
+    ///
+    /// The slot of the content, the marker of its withdrawal, or nothing.
+    /// Every reader of the index answers with this, so the local path, the
+    /// path over a route and the path over a socket cannot disagree.
+    pub fn lookup_answer(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Vec<u8> {
+        match self.slot_of_content(content) {
+            Some(slot) => slot.to_bytes().to_vec(),
+            None => match self.withdrawal_of(content) {
+                Some(position) => withdrawn_answer(position),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// The position of the withdrawal of a content, if the index has one.
+    ///
+    /// The withdrawal is the last slot that names the content and carries
+    /// the flag.  A content that is announced again after a withdrawal is
+    /// live again: the live announcement is what the lookup answers with.
+    pub fn withdrawal_of(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<u32> {
+        if self.view.content_index.contains_key(content) {
+            return None;
+        }
+        self.entries
+            .slots
+            .iter()
+            .rposition(|slot| slot.magnet == *content && slot.flags & SLOT_FLAG_RETRACTED != 0)
+            .map(|position| position as u32)
     }
 
     /// Number of contents that the index can resolve by their id.
@@ -913,7 +1140,9 @@ pub trait PirBackend: Send + Sync {
     /// The lookup is not blind, and it does not have to be: a content id
     /// is carried by the link that a client pasted, so the shard learns
     /// nothing that the client did not bring.  An empty answer means that
-    /// the index does not know the content.
+    /// the index does not know the content; the answer of a content that was
+    /// withdrawn is the marker of the withdrawal (see [`WITHDRAWN_ANSWER`]),
+    /// so the two are told apart.
     fn content_lookup(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN])
         -> Result<Vec<u8>>;
 
@@ -921,7 +1150,9 @@ pub trait PirBackend: Send + Sync {
     ///
     /// `body` is the payload built by [`announce_slot_payload`] and
     /// `keywords` travels in it.  The answer is the position of the slot,
-    /// or `None` when the shard already held the content.
+    /// or `None` when the shard already held the content.  A content whose
+    /// publication was withdrawn is not held: a later announcement of the
+    /// same content takes it back into the index at a new position.
     ///
     /// The default refuses: a backend that cannot write has to say so, and
     /// a publisher learns it before a client looks for a content that was
@@ -929,6 +1160,18 @@ pub trait PirBackend: Send + Sync {
     fn announce_slot(&self, _body: &[u8]) -> Result<Option<u32>> {
         Err(Error::Unsupported(
             "this index shard cannot take an announcement".into(),
+        ))
+    }
+
+    /// Withdraw a content from the index of the shard.
+    ///
+    /// The payload is the one of [`OP_RETRACT_SLOT`].  The default refuses,
+    /// like the announcement: a backend that cannot write has to say so, so
+    /// that a publisher learns that its publication is still indexed
+    /// instead of believing in a withdrawal that never happened.
+    fn retract_slot(&self, _body: &[u8]) -> Result<Option<u32>> {
+        Err(Error::Unsupported(
+            "this index shard cannot take a withdrawal".into(),
         ))
     }
 
@@ -1139,14 +1382,20 @@ impl PirBackend for InProcessShard {
         &self,
         content: &[u8; crate::torrent::CONTENT_ID_LEN],
     ) -> Result<Vec<u8>> {
-        Ok(match self.db.slot_of_content(content) {
-            Some(slot) => slot.to_bytes().to_vec(),
-            None => Vec::new(),
-        })
+        Ok(self.db.lookup_answer(content))
     }
 
     fn supports_content_lookup(&self) -> bool {
         true
+    }
+
+    fn retract_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        let _ = body;
+        Err(Error::Unsupported(
+            "the in-process shard is a read-only view of an index; a node that takes \
+             withdrawals serves them through its handler"
+                .into(),
+        ))
     }
 
     fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
@@ -1437,6 +1686,15 @@ impl ShardHandler {
         crate::guard::write(&self.db).publish_slot(slot, keywords)
     }
 
+    /// Take the withdrawal of a content into the index.
+    ///
+    /// The answer is the position of the withdrawal slot, or `None` when the
+    /// content was not live: a shard that is asked twice does not grow, and a
+    /// directory that repeats a withdrawal gets the same index.
+    pub fn retract(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<Option<u32>> {
+        crate::guard::write(&self.db).retract_slot(content)
+    }
+
     /// Decode and take the payload of [`OP_ANNOUNCE_SLOT`].
     fn announce_payload(&self, payload: &[u8]) -> Result<Option<u32>> {
         let (slot, keywords) = decode_announce_slot(payload)?;
@@ -1497,13 +1755,10 @@ impl ShardHandler {
                 }
                 let mut content = [0u8; crate::torrent::CONTENT_ID_LEN];
                 content.copy_from_slice(scalars);
-                match crate::guard::read(&self.db).slot_of_content(&content) {
-                    Some(slot) => Ok(slot.to_bytes().to_vec()),
-                    // A content that the index does not know is not an
-                    // error of the protocol: the answer says that there is
-                    // nothing to resolve.
-                    None => Ok(Vec::new()),
-                }
+                // A content that the index does not know is not an error of
+                // the protocol: the answer says that there is nothing to
+                // resolve.  A content that was withdrawn is another answer.
+                Ok(crate::guard::read(&self.db).lookup_answer(&content))
             }
             OP_ANNOUNCE_SLOT => {
                 // An announcement is the write side of a lookup: it is the
@@ -1516,6 +1771,17 @@ impl ShardHandler {
                     None => Ok(Vec::new()),
                 }
             }
+            OP_RETRACT_SLOT => {
+                // A withdrawal appends a slot of the same content id: the
+                // answer says where it landed, and nothing moved.
+                let content = decode_retract_slot(scalars)?;
+                match crate::guard::write(&self.db).retract_slot(&content)? {
+                    Some(position) => Ok(position.to_le_bytes().to_vec()),
+                    // The shard holds no live slot of the content: there is
+                    // nothing to withdraw.
+                    None => Ok(Vec::new()),
+                }
+            }
             other => Err(Error::Unsupported(format!(
                 "the shard does not know the operation 0x{other:02x}"
             ))),
@@ -1524,6 +1790,14 @@ impl ShardHandler {
 }
 
 impl PirBackend for ShardHandler {
+    fn retract_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        // The directory hands a withdrawal over this call, the same payload
+        // that travels as `OP_RETRACT_SLOT`: the local path and the path
+        // over the wire cannot disagree.
+        let content = decode_retract_slot(body)?;
+        crate::guard::write(&self.db).retract_slot(&content)
+    }
+
     fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
         // The directory is a local writer of the shards that it runs or
         // that it reaches over their routes, and it hands the slot over
@@ -1565,10 +1839,9 @@ impl PirBackend for ShardHandler {
         &self,
         content: &[u8; crate::torrent::CONTENT_ID_LEN],
     ) -> Result<Vec<u8>> {
-        Ok(match crate::guard::read(&self.db).slot_of_content(content) {
-            Some(slot) => slot.to_bytes().to_vec(),
-            None => Vec::new(),
-        })
+        // The lookup that travels over a route answers like the local one:
+        // a withdrawn content is told apart from an unknown one.
+        Ok(crate::guard::read(&self.db).lookup_answer(content))
     }
 
     fn supports_content_lookup(&self) -> bool {
@@ -1755,6 +2028,37 @@ pub fn announce_slot_payload(slot: &IndexSlot, keywords: &[String]) -> Result<Ve
     Ok(body)
 }
 
+/// Build the payload of [`OP_RETRACT_SLOT`].
+///
+/// The payload is the content id alone: the shard does not know the
+/// publishers, and the directory is the one place that can tell whether the
+/// request comes from the publisher that announced the content.
+pub fn retract_slot_payload(
+    content: &[u8; crate::torrent::CONTENT_ID_LEN],
+) -> Vec<u8> {
+    content.to_vec()
+}
+
+/// Read the payload of [`OP_RETRACT_SLOT`] back into the content id.
+///
+/// The decoder refuses a payload of another length: a withdrawal of a
+/// content id of the wrong size is not a withdrawal of anything, and a
+/// shard that took it would commit to an index of a layout of its own.
+pub fn decode_retract_slot(
+    body: &[u8],
+) -> Result<[u8; crate::torrent::CONTENT_ID_LEN]> {
+    if body.len() != RETRACT_SLOT_LEN {
+        return Err(Error::Protocol(format!(
+            "a withdrawal carries {} bytes, it has to carry {}",
+            body.len(),
+            RETRACT_SLOT_LEN
+        )));
+    }
+    let mut content = [0u8; crate::torrent::CONTENT_ID_LEN];
+    content.copy_from_slice(body);
+    Ok(content)
+}
+
 /// Read the payload of [`OP_ANNOUNCE_SLOT`] back into a slot and its
 /// keywords.
 ///
@@ -1830,7 +2134,32 @@ impl OverlayShard {
     }
 }
 
+impl OverlayShard {
+    /// Withdraw a content from the shard; `body` is built by
+    /// [`retract_slot_payload`].
+    ///
+    /// The answer is the position of the withdrawal, or `None` when the
+    /// shard held no live slot of the content.  The query travels the way
+    /// an announcement travels.
+    pub fn retract(&self, body: &[u8]) -> Result<Option<u32>> {
+        let raw = self.query(OP_RETRACT_SLOT, body)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() != 4 {
+            return Err(Error::Protocol(
+                "the shard returned a malformed withdrawal position".into(),
+            ));
+        }
+        Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
+    }
+}
+
 impl PirBackend for OverlayShard {
+    fn retract_slot(&self, body: &[u8]) -> Result<Option<u32>> {
+        self.retract(body)
+    }
+
     fn announce_slot(&self, body: &[u8]) -> Result<Option<u32>> {
         self.announce(body)
     }
@@ -2259,11 +2588,24 @@ impl DiscoveryClient {
     /// the answers of two operators are combined - and the slots of the
     /// answer are resolved one by one.  A content is returned once, so two
     /// words of one title cannot make a hit appear twice.
+    /// Find every content that carries a keyword, withdrawn ones left out.
+    ///
+    /// A withdrawal takes the keywords of the content out of the directory
+    /// (the shard drops every entry that points at a withdrawn position), so
+    /// a title that a publisher took back is not offered any more - and a
+    /// content that is announced again after a withdrawal puts its keywords
+    /// back by announcing them again.
     pub fn resolve_keyword_all(&self, keyword: &str) -> Result<Vec<IndexSlot>> {
         let hash = keyword_hash(keyword);
         let mut slots: Vec<IndexSlot> = Vec::new();
         for position in self.resolve_keyword_slots(&hash)? {
             let slot = self.resolve_slot(position)?;
+            // A withdrawal is in the index like every other slot; a client
+            // that reached one skips it instead of offering a content that
+            // nobody serves.
+            if slot.flags & SLOT_FLAG_RETRACTED != 0 {
+                continue;
+            }
             if !slots.iter().any(|held| held.magnet == slot.magnet) {
                 slots.push(slot);
             }
@@ -2460,6 +2802,42 @@ impl DiscoveryClient {
         Ok(())
     }
 
+    /// Withdraw a content from the index of every shard.
+    ///
+    /// The withdrawal is a slot of its own, appended in the same order to
+    /// every shard: the position of a slot is the PIR index of it, and the
+    /// two shards of a pair have to hold the same index.  A shard that
+    /// refuses ends the withdrawal instead of being skipped silently, so a
+    /// publisher is not told that its content is gone while one index still
+    /// serves it.
+    ///
+    /// A content that the shards do not hold is not an error: the answer is
+    /// `Ok(false)` and nothing changed.
+    pub fn retract(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<bool> {
+        for shard in &self.shards {
+            if !shard.supports_content_lookup() {
+                return Err(Error::Unsupported(
+                    "a shard of the index cannot take a withdrawal: the index of this \
+                     deployment can only be searched by keyword"
+                        .into(),
+                ));
+            }
+        }
+        let body = retract_slot_payload(content);
+        let mut withdrew = false;
+        for (number, shard) in self.shards.iter().enumerate() {
+            let position = shard.retract_slot(&body).map_err(|error| {
+                Error::Protocol(format!(
+                    "the index shard {number} refused the withdrawal: {error}"
+                ))
+            })?;
+            if position.is_some() {
+                withdrew = true;
+            }
+        }
+        Ok(withdrew)
+    }
+
     /// Resolve a content id into an index slot, without blinding.
     ///
     /// The client already holds the content id - it travels in the magnet
@@ -2468,6 +2846,10 @@ impl DiscoveryClient {
     /// picked at random so that no single operator sees every lookup of a
     /// client, and the answer is the slot of the content or `None` when the
     /// index does not hold it.
+    ///
+    /// A content that was withdrawn is not `None`: the error names the
+    /// withdrawal (`is_withdrawn`), because a client that kept the link is
+    /// otherwise told to wait for a provider that is gone.
     pub fn resolve_content(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<Option<IndexSlot>> {
         // One shard is enough: the answer is not blinded, so there is no
         // pair of halves to combine.  The shard is picked at random so
@@ -2493,27 +2875,45 @@ impl DiscoveryClient {
             }
         };
         let raw = chosen.content_lookup(content)?;
-        if raw.is_empty() {
-            return Ok(None);
+        match decode_content_answer(&raw)? {
+            None => Ok(None),
+            // A withdrawn content is not an unknown one: the index knows it
+            // and its publisher took it back.  The lookup of a content is not
+            // blind, so the shard learns which content a client asked about
+            // either way - and it already knew that the content existed.
+            Some(ContentAnswer::Withdrawn(position)) => Err(withdrawn_error(Some(position))),
+            Some(ContentAnswer::Slot(slot)) => {
+                // The shard has to answer with the content that was asked
+                // for: a shard that answers with another slot would send the
+                // client to another content.
+                if slot.magnet != *content {
+                    return Err(Error::Protocol(
+                        "the content lookup answered with another content".into(),
+                    ));
+                }
+                Ok(Some(slot))
+            }
         }
-        if raw.len() != SLOT_LEN {
-            return Err(Error::Protocol(format!(
-                "the content lookup answered with {} bytes, a slot has {SLOT_LEN}",
-                raw.len()
-            )));
+    }
+
+    /// Whether the index withdrew a content, without asking for its slot.
+    ///
+    /// A client that holds the magnet link and asks for a content that is
+    /// not there can learn that the publisher took it back instead of
+    /// concluding that nobody ever announced it - the two are different
+    /// answers, and only one of them tells the user to wait for a provider.
+    ///
+    /// A deployment that cannot answer the lookup has not withdrawn
+    /// anything: the answer is `Ok(false)`, not a failure.  The alternative
+    /// would turn a shard of the first protocol version into a client that
+    /// reports every missing content as withdrawn.
+    pub fn content_withdrawn(&self, content: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Result<bool> {
+        match self.resolve_content(content) {
+            Ok(_) => Ok(false),
+            Err(error) if is_withdrawn(&error) => Ok(true),
+            Err(Error::Unsupported(_)) => Ok(false),
+            Err(error) => Err(error),
         }
-        let mut slot_bytes = [0u8; SLOT_LEN];
-        slot_bytes.copy_from_slice(&raw);
-        let slot = IndexSlot::from_bytes(&slot_bytes);
-        // The shard has to answer with the content that was asked for: a
-        // shard that answers with another slot would send the client to
-        // another content.
-        if slot.magnet != *content {
-            return Err(Error::Protocol(
-                "the content lookup answered with another content".into(),
-            ));
-        }
-        Ok(Some(slot))
     }
 
     /// Resolve a slot position without revealing it.
@@ -2840,10 +3240,7 @@ mod tests {
             &self,
             content: &[u8; crate::torrent::CONTENT_ID_LEN],
         ) -> Result<Vec<u8>> {
-            Ok(match self.db.slot_of_content(content) {
-                Some(slot) => slot.to_bytes().to_vec(),
-                None => Vec::new(),
-            })
+            Ok(self.db.lookup_answer(content))
         }
         fn supports_content_lookup(&self) -> bool {
             true
@@ -3146,10 +3543,7 @@ mod tests {
             &self,
             content: &[u8; crate::torrent::CONTENT_ID_LEN],
         ) -> Result<Vec<u8>> {
-            Ok(match self.db.slot_of_content(content) {
-                Some(slot) => slot.to_bytes().to_vec(),
-                None => Vec::new(),
-            })
+            Ok(self.db.lookup_answer(content))
         }
         fn supports_content_lookup(&self) -> bool {
             true
@@ -3188,6 +3582,114 @@ mod tests {
             .resolve_content(&[0xEEu8; crate::torrent::CONTENT_ID_LEN])
             .expect("the lookup answers")
             .is_none());
+    }
+
+    #[test]
+    fn a_withdrawal_takes_the_content_out_without_shrinking_the_index() {
+        // A withdrawal is a slot of the same content id with the withdrawal
+        // flag, appended: nothing is erased and no position moves, so two
+        // shards that took the same order of announcements and withdrawals
+        // still commit to the same slot vector.
+        // The database is handed over by value: `demo_db` hands out a
+        // handle, and a handle is for reading - only a handler that owns its
+        // index takes the writes of a directory.
+        let mut db = (*demo_db()).clone();
+        let content = db.slots()[0].magnet;
+        let slots_before = db.slot_count();
+        let digest_before = db.slot_digest();
+        assert!(db.slot_of_content(&content).is_some());
+
+        let position = db
+            .retract_slot(&content)
+            .expect("the withdrawal is taken")
+            .expect("the content was live");
+        assert_eq!(position as usize, slots_before);
+        assert_eq!(db.slot_count(), slots_before + 1, "nothing was removed");
+        assert_ne!(db.slot_digest(), digest_before);
+        // The lookup does not find the content any more, and the answer of
+        // the lookup says that it was withdrawn instead of saying nothing.
+        assert!(db.slot_of_content(&content).is_none());
+        let answer = db.lookup_answer(&content);
+        assert!(answer.starts_with(WITHDRAWN_ANSWER));
+        assert_eq!(
+            decode_content_answer(&answer).expect("the answer is read"),
+            Some(ContentAnswer::Withdrawn(position))
+        );
+        assert!(db.withdrawal_of(&content).is_some());
+        // The keywords of the content leave the directory, so a search does
+        // not offer a title that its publisher took back.  The demo index has
+        // one keyword per slot, and only the keyword of this content goes.
+        assert!(db.keywords().iter().all(|(_, slot)| *slot != position));
+        assert_eq!(db.keyword_count(), 15);
+
+        // A second withdrawal of the same content changes nothing: the
+        // withdrawal of one publication is not a ban, and a repeated one is
+        // not a way to grow the index.
+        assert!(db
+            .retract_slot(&content)
+            .expect("the second withdrawal is read")
+            .is_none());
+        assert_eq!(db.slot_count(), slots_before + 1);
+    }
+
+    #[test]
+    fn a_content_that_is_announced_again_after_a_withdrawal_is_live_again() {
+        // The withdrawal of one publication is not a ban of the content: a
+        // publisher that announces the same content again - a new plan, a
+        // new route - is found again, at the position it was given.
+        let mut db = (*demo_db()).clone();
+        let content = db.slots()[0].magnet;
+        let descriptor_id = db.slots()[0].descriptor_id;
+        let node = db.slots()[0].provider_node;
+        db.retract_slot(&content).expect("the withdrawal is taken");
+        assert!(db.slot_of_content(&content).is_none());
+
+        let fresh = IndexSlot::new(
+            content,
+            descriptor_id,
+            node,
+            [7u8; 32],
+            1234,
+            SLOT_FLAG_ANNOUNCED,
+        );
+        db.publish_slot(fresh, &["again".to_string()])
+            .expect("the announcement is taken")
+            .expect("the content was withdrawn, so the slot is new");
+        let slot = db
+            .slot_of_content(&content)
+            .expect("the content is live again");
+        assert_eq!(slot.provider_route, [7u8; 32]);
+        assert_eq!(slot.size, 1234);
+        assert!(db.withdrawal_of(&content).is_none());
+    }
+
+    #[test]
+    fn the_shards_of_the_index_withdraw_a_content_together() {
+        // The client hands the withdrawal to every shard in the same order,
+        // exactly like an announcement: two shards that took it hold the same
+        // index, so a client that asks either of them gets the same answer.
+        // Two handlers of two databases: the two operators of the deployment
+        // hold two indexes of their own, and the directory is what makes
+        // them agree.
+        let demo = demo_db();
+        let handler = Arc::new(ShardHandler::new(demo.clone()));
+        let other = Arc::new(ShardHandler::new(demo));
+        let left = DiscoveryClient::new(
+            DiscoveryMode::SplitPir,
+            vec![handler.clone(), other.clone()],
+            [31u8; 32],
+        )
+        .expect("the client is built");
+        let content = demo_db().slots()[1].magnet;
+        assert!(left
+            .retract(&content)
+            .expect("the withdrawal reaches the shards"));
+        assert_eq!(handler.slot_digest(), other.slot_digest());
+        assert!(left.resolve_content(&content).is_err());
+        // A content that the shards do not hold is not a withdrawal.
+        assert!(!left
+            .retract(&[0xEEu8; crate::torrent::CONTENT_ID_LEN])
+            .expect("the shards read the withdrawal"));
     }
 
     #[test]
@@ -3626,10 +4128,7 @@ mod tests {
                 &self,
                 content: &[u8; crate::torrent::CONTENT_ID_LEN],
             ) -> Result<Vec<u8>> {
-                Ok(match self.db.slot_of_content(content) {
-                    Some(slot) => slot.to_bytes().to_vec(),
-                    None => Vec::new(),
-                })
+                Ok(self.db.lookup_answer(content))
             }
             fn supports_content_lookup(&self) -> bool {
                 true

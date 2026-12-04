@@ -42,6 +42,9 @@ enum class FailureTopic {
     /** A publication that the core refused. */
     PUBLISH,
 
+    /** A withdrawal that the core refused. */
+    WITHDRAW,
+
     /** The list of the served contents that could not be read. */
     SERVED,
 }

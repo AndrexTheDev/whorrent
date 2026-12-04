@@ -672,10 +672,14 @@ refuses, and rightly so.
 the magnet link, the content id, the identifier of the plan, the size, the
 number of the chunks and the keywords that were indexed.
 
-**The path has a surface.**  The C ABI exports `bb_publish` and `bb_served`,
-the JNI bridge exports `nativePublish` and `nativeServed`, and the
-WebAssembly binding exports `publish` and `served`, so the same path runs in
-the Android application and in the browser QA console.  The Android client has
+**The path has a surface.**  The C ABI exports `bb_publish`, `bb_served` and
+`bb_withdraw`, the JNI bridge exports `nativePublish`, `nativeServed` and
+`nativeWithdraw`, and the WebAssembly binding exports `publish`, `served` and
+`withdraw`, so the same path runs in the Android application and in the
+browser QA console.  The list of the served contents carries the content id
+in the spelling of a publication, because the id is what a withdrawal names:
+a surface that had to ask another screen for it could take back a
+publication that the user did not mean.  The Android client has
 a screen of its own: a file picker, a title, the words for the blind search, a
 switch for the discoverable secret and the link of the last publication; the
 limits of a publication stand next to the button that publishes.  The payload
@@ -702,13 +706,52 @@ inside one process and it is not reachable from the C ABI, the JNI bridge or
 the WebAssembly build.  Two devices still do not form one overlay — that is
 the deployment of the network, and it stays open.
 
-**What it still needs.**  There is no way to remove a published content from
-the directory: an announcement stays until the directory is rebuilt.  The
-keywords are indexed, but a search hit alone does not download a content that
-the publisher did not mark discoverable — the hit carries no secret of the
-magnet, and the secret is what the holder of a link has.  The whole payload is
-read into the memory of the process before it is published, so a file that does
-not fit into the memory of the device cannot be published.
+**A publisher can take its publication back.**  `Node::withdraw_descriptor`
+is the mirror of `Node::publish_descriptor`: the publisher seals the content id
+to the key of the directory, bound to the withdrawal of that content
+(`withdrawal_aad`), and the directory opens the seal and compares the content
+id inside it with the one the request names.  A withdrawal of a content that
+another publisher announced is refused; a withdrawal of a content that the
+directory does not hold any more answers like a success, because a directory
+that said "there was nothing to withdraw" would be an oracle for who announced
+what.  The directory drops the sealed plan, releases the alias if it was the
+publisher's, and hands the withdrawal to every shard of the index in the order
+it took the announcements in.
+
+The index records a withdrawal as a slot: the shard appends the content id with
+the withdrawal flag (`SLOT_FLAG_RETRACTED`), zeroed descriptor id and size, and
+the keywords that pointed at the live slot leave the directory.  Nothing is
+erased and no position moves — the position of a slot is the PIR index and the
+commitment of a shard covers the slot vector, so a removal would send the two
+shards of a pair apart and invalidate a query that is in flight.  Appending the
+same content id in the same order on every shard keeps the two commitments
+equal, which
+`discovery::tests::the_shards_of_the_index_withdraw_a_content_together` checks.
+
+A client is told the difference between *unknown* and *withdrawn*: the lookup
+of a content id answers with the slot, with nothing, or with the marker of a
+withdrawal (`WITHDRAWN_ANSWER`), and `Engine::add_torrent` reports the
+withdrawal as the reason instead of leaving the transfer waiting for a provider
+that is gone.  A blind search skips a slot that carries the withdrawal flag, so
+a title that was taken back is not offered any more.  `Engine::withdraw` then
+stops serving the chunks of the content, and a withdrawal that the directory
+refuses leaves the content served and indexed — a publisher that is told that
+its content is gone while a client can still download it would act on a lie.
+
+What a withdrawal does not do is in README item 23: a client that already has
+the bytes keeps them, a magnet link is not revoked (only its answer changes),
+and a shard that misses the withdrawal answers with the old slot until it hears
+it again.
+
+**What it still needs.**  The keywords are indexed, but a search hit alone does
+not download a content that the publisher did not mark discoverable — the hit
+carries no secret of the magnet, and the secret is what the holder of a link
+has.  The whole payload is read into the memory of the process before it is
+published, so a file that does not fit into the memory of the device cannot be
+published.  A withdrawal is not propagated by a peer: the shards of an index
+only learn what their directory hands over, so a client that keeps a withdrawn
+content alive by seeding it again is not prevented — that is the swarm of item
+3.1, and it is not something a directory can decide.
 
 **How it is proved.**  `node::tests::an_announced_content_is_found_by_its_content_id_and_by_a_search`
 publishes from a node that is not the engine, checks that the slot landed in
@@ -727,6 +770,12 @@ builds a second engine over the handle of the first one, adds the link there,
 moves both engines and compares the exported bytes of the second engine with
 the published ones (and checks that the publisher's own list of transfers
 stayed empty), and
+`node::tests::a_publisher_withdraws_its_content_and_another_one_cannot` proves
+that a publisher takes its own publication back — the registry, the alias, the
+index answer and the refusal of another publisher — and
+`engine::tests::a_withdrawn_publication_is_not_served_and_not_found` drives the
+same path from the engine: served, found, withdrawn, no longer served, no longer
+found, and a link that names the withdrawal.
 `engine::tests::a_publication_that_the_node_cannot_serve_is_refused` keeps an
 empty publication out, `ffi::tests::a_publication_over_the_c_abi_answers_with_its_link`
 drives the C ABI — publish, list what is served, refuse an empty payload, name

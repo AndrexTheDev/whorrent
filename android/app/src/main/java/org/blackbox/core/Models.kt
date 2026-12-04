@@ -68,6 +68,8 @@ data class Publication(
 data class ServedContent(
     val magnetUri: String,
     val name: String,
+    /** The content id, the hexadecimal spelling of a publication. */
+    val contentId: String,
     val size: Long,
     val chunkCount: Long,
     /**
@@ -294,6 +296,26 @@ object Parsers {
         )
     }
 
+    /**
+     * Parse the answer of `nativeWithdraw`.
+     *
+     * The answer says whether a publication was withdrawn.  `false` is not
+     * a failure: the content was gone already, and the publication is gone
+     * either way - a client that read "there was nothing to withdraw" as an
+     * error would try a withdrawal that cannot succeed.
+     */
+    fun parseWithdrawal(raw: String): NativeResult<Boolean> {
+        val root = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NativeResult.Failure("parse", "the native layer returned invalid JSON")
+        if (!root.optBoolean("ok", false)) {
+            return NativeResult.Failure(
+                root.optString("code", "error"),
+                root.optString("message", "the content could not be withdrawn")
+            )
+        }
+        return NativeResult.Success(root.optBoolean("withdrawn", false))
+    }
+
     /** Parse the answer of `nativeServed`. */
     fun parseServed(raw: String): NativeResult<List<ServedContent>> {
         val root = runCatching { JSONObject(raw) }.getOrNull()
@@ -310,6 +332,9 @@ object Parsers {
             ServedContent(
                 magnetUri = item.optString("magnet_uri"),
                 name = item.optString("name"),
+                // The core spells the content id the way the publication
+                // did, so this id is the one a withdrawal names.
+                contentId = item.optString("content_id"),
                 size = item.optLong("size"),
                 chunkCount = item.optLong("chunk_count"),
                 discoverable = item.optBoolean("discoverable")

@@ -566,8 +566,44 @@ function renderServed(served, reason) {
             `${content.size} bytes - ${content.chunk_count} chunks - ` +
             (content.discoverable ? 'discoverable' : 'only with the magnet link');
         card.appendChild(facts);
+        // The way back.  The content id is the one that the publication
+        // answered with, so this button names the publication on the card.
+        const withdraw = document.createElement('button');
+        withdraw.type = 'button';
+        withdraw.textContent = 'Withdraw this publication';
+        withdraw.addEventListener('click', () => runWithdraw(content.content_id));
+        card.appendChild(withdraw);
         box.appendChild(card);
     }
+}
+
+/**
+ * Take a publication back.
+ *
+ * The answer says whether a publication was withdrawn; `withdrawn: false` is
+ * not a failure - the content was gone already, and the publication is gone
+ * either way.  A withdrawal of this directory is not a revocation, and the
+ * panel says what it does not do.
+ */
+function runWithdraw(contentId) {
+    const payload = parse(state.engine.withdraw(contentId));
+    if (!payload.ok) {
+        setEngineState(describeError(payload), 'error');
+        return;
+    }
+    // The state pill names the answer of the core: `ready` is what a
+    // successful command leaves there, and the sentence of the withdrawal
+    // goes to the panel of the publications, where the user acts.
+    setEngineState('ready', 'ok');
+    const notice = $('publish-notice');
+    if (notice) {
+        notice.textContent = payload.value.withdrawn
+            ? 'The publication was withdrawn from this directory.'
+            : 'The publication was gone already.';
+    }
+    // The content is not served any more and its title left the index.
+    refreshServed();
+    refreshTransfers();
 }
 
 async function refreshServed() {

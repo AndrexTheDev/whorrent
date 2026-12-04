@@ -166,6 +166,9 @@ class BlackBoxRepository(context: Context) {
     /** The reason why the served contents could not be read. */
     val servedFailure: StateFlow<String?> = failures.of(FailureTopic.SERVED)
 
+    /** The reason why the last withdrawal was refused. */
+    val withdrawFailure: StateFlow<String?> = failures.of(FailureTopic.WITHDRAW)
+
     /** Start the native engine with the given settings. */
     suspend fun start(settings: EngineSettings): Boolean = withContext(Dispatchers.IO) {
         // Every run of the engine draws its own seed: a seed that is used
@@ -636,6 +639,51 @@ class BlackBoxRepository(context: Context) {
             // not read it as the list of the served contents now.
             is NativeResult.Failure ->
                 failures.record(FailureTopic.SERVED, parsed.message)
+        }
+    }
+
+    /**
+     * Withdraw a content that this node published.
+     *
+     * The content id is the spelling that the publication answered with.  A
+     * withdrawal of this directory is not a revocation: a client that
+     * already downloaded the bytes keeps them, and the magnet link still
+     * names a content — the index only says that it was withdrawn.
+     *
+     * The answer `false` is not a failure: the content was gone already,
+     * and the publication is gone either way.
+     */
+    suspend fun withdraw(contentId: String): Boolean = withContext(Dispatchers.IO) {
+        val handle = session.running()?.handle ?: run {
+            failures.record(FailureTopic.WITHDRAW, "the core is not running")
+            return@withContext false
+        }
+        val raw = when (val answer = NativeBridge.call("withdraw") {
+            BlackBoxNative.nativeWithdraw(handle, contentId)
+        }) {
+            is NativeBridge.Outcome.Ok -> answer.value
+            is NativeBridge.Outcome.Missing -> {
+                failures.record(FailureTopic.WITHDRAW, answer.message)
+                return@withContext false
+            }
+            is NativeBridge.Outcome.Failed -> {
+                failures.record(FailureTopic.WITHDRAW, answer.message)
+                return@withContext false
+            }
+        }
+        when (val parsed = Parsers.parseWithdrawal(raw)) {
+            is NativeResult.Success -> {
+                failures.forget(FailureTopic.WITHDRAW)
+                // The content is not served any more and its title left the
+                // index: both lists are read again.
+                refreshServed()
+                refresh()
+                parsed.value
+            }
+            is NativeResult.Failure -> {
+                failures.record(FailureTopic.WITHDRAW, parsed.message)
+                false
+            }
         }
     }
 

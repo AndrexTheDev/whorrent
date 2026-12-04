@@ -70,6 +70,15 @@ object BlackBoxNative {
     /** The contents that this node serves, `{ "ok": true, "served": [ ... ] }`. */
     external fun nativeServed(handle: Long): String
 
+    /**
+     * Withdraw a content that this node published.
+     *
+     * `contentId` is the hexadecimal spelling that `nativePublish` answered
+     * with.  A withdrawal of this directory is not a revocation of a magnet
+     * link and does not reach a client that already has the bytes.
+     */
+    external fun nativeWithdraw(handle: Long, contentId: String): String
+
     /** Run the adversarial self test. */
     external fun nativeSelftest(): String
 
