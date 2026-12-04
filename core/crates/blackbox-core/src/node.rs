@@ -707,6 +707,13 @@ thread_local! {
     pub(crate) static WIPED_CHUNKS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
+// Tests may inspect the payload of a seeded content after the wipe that its
+// drop makes, before the allocation is freed (roadmap item 1.5).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIPED_SEED_PAYLOADS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn wipe_chunk(data: &mut [u8]) {
     data.zeroize();
     #[cfg(test)]
@@ -902,7 +909,10 @@ pub fn route_work_digest(
     buffer.extend_from_slice(publisher);
     buffer.extend_from_slice(route_id);
     let digest = crate::crypto::sha3_512(&buffer);
-    buffer.zeroize();
+    // The bytes of the buffer are zeroed in place: `Vec::zeroize` of the
+    // crate clears the vector, and the buffer would be freed without its
+    // bytes ever being overwritten.
+    buffer.as_mut_slice().zeroize();
     digest
 }
 

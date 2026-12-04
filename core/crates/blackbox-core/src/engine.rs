@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::discovery::{
     DiscoveryClient, DiscoveryMode, IndexSlot, OverlayShard, SearchHit, ShardDb, ShardHandler,
@@ -713,6 +713,86 @@ pub struct Diagnostics {
     pub audit: ForensicsReport,
 }
 
+/// The plaintext of a content that this node serves.
+///
+/// The payload of a seeded content is the whole of a content in the clear, and
+/// it lives as long as the content is served: a process dump of a seeding node
+/// holds it, and that cannot be helped while the node seeds.  What *can* be
+/// helped is what happens when the payload is copied or dropped.  The copies
+/// are the ones a serving request makes of it, and the ones a withdrawal, a
+/// cancellation or the end of the process leaves behind; a `Vec<u8>` would walk
+/// out of scope and leave its bytes in a freed allocation, and a drop of the
+/// engine would leave the whole content there.  This type wipes its bytes on
+/// drop and gives them up on a pass (roadmap item 1.5).
+#[derive(Clone)]
+pub struct SeedPayload(Vec<u8>);
+
+impl SeedPayload {
+    /// Take the payload of a content under the guard.
+    pub fn new(data: Vec<u8>) -> Self {
+        SeedPayload(data)
+    }
+
+    /// The bytes, for the reading side of a serve.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The length of the payload.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the payload holds no byte at all.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// A range of the payload, as a copy that keeps its own guard.
+    ///
+    /// The copy that a serving request makes is the one that a crash leaves
+    /// behind, so it is guarded as well and it is not the caller's buffer.
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        SeedPayload(self.0[start..end].to_vec())
+    }
+
+    /// The bytes, taken: the caller becomes responsible for them.
+    ///
+    /// A pass is for the one path that has to hold the payload without a copy
+    /// (the key derived from the whole content), and for nothing else.  The
+    /// guard is disarmed by taking the bytes out, which is the only way the
+    /// type hands out an unguarded buffer.
+    pub fn take(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for SeedPayload {
+    fn drop(&mut self) {
+        // The bytes are zeroed in place, as the wipes of the crate do it:
+        // `Vec::zeroize` of the crate clears the vector, which would free the
+        // bytes without the zeroing ever reaching them.
+        self.0.as_mut_slice().zeroize();
+        // A test may look at the allocation after the wipe and before it is
+        // freed; the recording is the same thread-local hook that the wipes
+        // of `crate::node` use.
+        #[cfg(test)]
+        crate::node::WIPED_SEED_PAYLOADS.with(|observed| {
+            if let Some(buffers) = observed.borrow_mut().as_mut() {
+                buffers.push(self.0.clone());
+            }
+        });
+    }
+}
+
+impl std::fmt::Debug for SeedPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The payload is the cleartext of a content: it is never printed, not
+        // even in a panic message.
+        write!(formatter, "SeedPayload({} bytes)", self.0.len())
+    }
+}
+
 /// Content that this node serves to other peers.
 #[derive(Clone)]
 pub struct ProviderContent {
@@ -721,7 +801,10 @@ pub struct ProviderContent {
     /// Descriptor of the content.
     pub descriptor: TorrentDescriptor,
     /// The plaintext payload (only present on a seeding node).
-    pub data: Vec<u8>,
+    ///
+    /// Guarded: the bytes are wiped when the last copy of the content is
+    /// dropped, and a copy that a serve makes is wiped with it.
+    pub data: SeedPayload,
     /// Whether the content may be downloaded without the magnet link.
     ///
     /// A *discoverable* content hands out its secret together with the
@@ -1803,6 +1886,12 @@ impl Engine {
                 "a content without bytes cannot be published".into(),
             ));
         }
+        // The buffer that the caller handed over is the cleartext of a whole
+        // content.  It is guarded here, so that the path that fails - an
+        // announcement that the directory refuses, a plan that does not fit -
+        // does not leave it in a freed allocation either; the copy that the
+        // store keeps is guarded as well (roadmap item 1.5).
+        let data = Zeroizing::new(data);
         // The chunk of a publication is the block of the blinded store: a
         // chunk of the default size of a transfer would not fit into a block
         // pool page, and the store refuses it by name.  A publication is
@@ -1816,7 +1905,7 @@ impl Engine {
                 crate::discovery::MAX_SLOTS
             )));
         }
-        let descriptor = TorrentDescriptor::from_bytes(name, &data, chunk_size);
+        let descriptor = TorrentDescriptor::from_bytes(name, data.as_slice(), chunk_size);
         descriptor.validate()?;
         // The secret of the content: it travels in the magnet link and in
         // the proof of a chunk request, and it seals the plan.  It is drawn
@@ -1874,7 +1963,7 @@ impl Engine {
             served.insert(ProviderContent {
                 magnet: magnet.clone(),
                 descriptor: descriptor.clone(),
-                data: data.clone(),
+                data: SeedPayload::new(data.to_vec()),
                 discoverable,
             });
         }
@@ -2397,15 +2486,17 @@ impl Engine {
             .ok_or_else(|| {
                 Error::Protocol("the plan of the published content does not fit its bytes".into())
             })?;
-            let data = &content.data[start..end];
+            let data = content.data.slice(start, end);
             // The hash of the chunk is checked before it reaches the store:
             // the store blinds what it is given and does not know the plan.
-            if crate::crypto::sha3_512(data) != chunk.hash || data.len() != chunk.len as usize {
+            if crate::crypto::sha3_512(data.as_slice()) != chunk.hash
+                || data.len() != chunk.len as usize
+            {
                 return Err(Error::Protocol(
                     "the bytes of the served content do not match its plan".into(),
                 ));
             }
-            let entry = self.store.put_chunk(&storage_key, chunk.index, data)?;
+            let entry = self.store.put_chunk(&storage_key, chunk.index, data.as_slice())?;
             self.store.append_chunk_entry(&storage_key, &entry)?;
             chunks.push(entry);
         }
@@ -3645,7 +3736,7 @@ fn build_demo_catalogue(
             content = Some(ProviderContent {
                 magnet,
                 descriptor,
-                data: payload,
+                data: SeedPayload::new(payload),
                 // The demo catalogue is discoverable: a client that finds
                 // the content with a blind search is able to download it.
                 discoverable: true,
@@ -4011,7 +4102,7 @@ impl RequestHandler for SeederHandler {
                     &content.magnet.secret,
                     &content.descriptor.info_hash,
                     content.descriptor.chunk_size,
-                    &content.data,
+                    content.data.as_slice(),
                     *index,
                     proof,
                     extra,
@@ -4279,6 +4370,105 @@ pub fn local_node_info(engine: &Engine) -> NodeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_payload_of_a_seed_is_wiped_when_the_last_copy_is_dropped() {
+        // Roadmap item 1.5.  A seeding node holds the cleartext of a whole
+        // content in its memory, and it holds it as long as it seeds: that is
+        // the residue.  What this proves is the part that is in our hands —
+        // the copies.  A serving request copies a slice of the payload, a
+        // withdrawal drops the content, and the engine itself is dropped when
+        // the process ends; none of them may leave the bytes in a freed
+        // allocation.
+        // The recording is shared by the tests of the thread, and a test that
+        // runs next to this one may have left its own buffers in it: the test
+        // looks at what the wipes of *its* payloads added, from the start of
+        // the list as it was when this test began.
+        crate::node::WIPED_SEED_PAYLOADS.with(|watch| {
+            if watch.borrow().is_none() {
+                *watch.borrow_mut() = Some(Vec::new());
+            }
+        });
+        let seen_before = crate::node::WIPED_SEED_PAYLOADS
+            .with(|watch| watch.borrow().as_ref().map(Vec::len).unwrap_or(0));
+
+        // A copy of a range, dropped: the copy is wiped, and the payload it
+        // came from is not touched.
+        let payload = SeedPayload::new(vec![0x5A; 12]);
+        let copy = payload.slice(2, 6);
+        assert_eq!(copy.as_slice(), &[0x5A; 4]);
+        drop(copy);
+        assert_eq!(
+            payload.as_slice(),
+            &[0x5A; 12],
+            "the drop of a copy wiped the source"
+        );
+
+        // The payload itself, dropped: every byte is gone.
+        drop(payload);
+
+        // The same through the store of the served contents, which is the
+        // path that a withdrawal takes.
+        let mut served = ServedContent::default();
+        let bytes = vec![0x77; 8];
+        let descriptor = TorrentDescriptor::from_bytes("a content", &bytes, 4);
+        let mut secret = [0u8; crate::torrent::SECRET_LEN];
+        secret[0] = 1;
+        let magnet = Magnet::new(descriptor.info_hash, secret, None);
+        let id = descriptor.info_hash;
+        served.insert(ProviderContent {
+            magnet,
+            descriptor,
+            data: SeedPayload::new(bytes),
+            discoverable: true,
+        });
+        assert_eq!(served.len(), 1);
+        let removed = served.remove(&id).expect("the content is in the store");
+        drop(removed);
+        assert!(served.is_empty());
+
+        let wiped = crate::node::WIPED_SEED_PAYLOADS.with(|watch| {
+            watch
+                .borrow()
+                .as_ref()
+                .map(|buffers| buffers[seen_before..].to_vec())
+                .unwrap_or_default()
+        });
+        // The four bytes of the served slice, the twelve of the payload and
+        // the eight of the withdrawn content: each one zeroed, each one the
+        // length it was.
+        assert_eq!(
+            wiped,
+            vec![vec![0u8; 4], vec![0u8; 12], vec![0u8; 8]],
+            "a payload of a seed was not wiped"
+        );
+    }
+
+    #[test]
+    fn a_seeded_payload_is_never_printed() {
+        // The payload is the cleartext of a content.  A descriptor, a magnet or
+        // a store that formatted it would put it into a log line, a panic
+        // message or a report of the console, where nobody would look for it
+        // again (roadmap item 1.5).
+        let payload = SeedPayload::new(vec![0x41; 16]);
+        let printed = format!("{payload:?}");
+        assert_eq!(printed, "SeedPayload(16 bytes)");
+        // The debug of the payload is the only thing this asserts about: the
+        // descriptor and the magnet of a content are not cleartext of the
+        // content itself.
+        assert!(
+            !printed.contains("AAAA"),
+            "the debug of a payload carries its bytes: {printed}"
+        );
+        // And the type gives no way to print the bytes by accident: the only
+        // accessor that hands them out is the reading slice, and a pass hands
+        // them to a caller who writes down what it does with them.
+        let payload = SeedPayload::new(vec![1, 2, 3]);
+        assert_eq!(payload.len(), 3);
+        assert!(!payload.is_empty());
+        assert_eq!(payload.as_slice(), &[1, 2, 3]);
+        assert_eq!(payload.take(), vec![1, 2, 3]);
+    }
 
     /// The reason why a configuration is refused.
     fn refusal(config: EngineConfig) -> String {

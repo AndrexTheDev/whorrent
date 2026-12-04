@@ -38,6 +38,7 @@ dependencies = [
  "hex",
  "jni",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -58,6 +59,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

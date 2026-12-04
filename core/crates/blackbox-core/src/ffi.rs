@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use zeroize::Zeroizing;
+
 use crate::engine::{Engine, EngineConfig};
 use crate::error::{Error, Result};
 
@@ -401,7 +403,11 @@ pub unsafe extern "C" fn bb_publish(
     discoverable: i32,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let payload = slice_from(data, data_len).to_vec();
+    // The copy of the payload that this call makes is guarded: it is wiped
+    // when the publication is done, whether it succeeded or not, and the copy
+    // that the store of the served contents keeps is wiped when the content is
+    // withdrawn or the engine is dropped (roadmap item 1.5).
+    let payload = Zeroizing::new(slice_from(data, data_len).to_vec());
     let name = String::from_utf8_lossy(slice_from(name, name_len)).to_string();
     // The keywords are a JSON array: a caller that sends something else
     // is told so instead of having its words guessed.
@@ -420,7 +426,7 @@ pub unsafe extern "C" fn bb_publish(
     };
     let outcome = crate::guard::guard(|| -> Result<crate::engine::PublishOutcome> {
         let engine = engine_of(handle)?;
-        engine.publish(&name, payload, &keywords, discoverable != 0)
+        engine.publish(&name, payload.to_vec(), &keywords, discoverable != 0)
     });
     match outcome {
         Ok(publication) => {

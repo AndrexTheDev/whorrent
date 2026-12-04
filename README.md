@@ -955,6 +955,8 @@ The transport and the store have their own regressions, they are part of
 | `node::tests::queued_responses_are_wiped_if_the_receiver_is_dropped` | chunks in an accepted but abandoned channel message are wiped when the receiver is dropped |
 | `engine::tests::unexpected_chunks_in_descriptor_responses_are_wiped` | unexpected single and batched chunk answers to a descriptor request are wiped by sender and receiver |
 | `engine::tests::unexpected_chunks_in_shard_responses_are_wiped` | unexpected chunk answers to a shard query are wiped by sender and receiver |
+| `engine::tests::the_payload_of_a_seed_is_wiped_when_the_last_copy_is_dropped` | the cleartext of a seeded content is guarded: the copy a serve takes and the content itself are zeroed before release, on a withdrawal as well, and the source of a copy is not touched |
+| `engine::tests::a_seeded_payload_is_never_printed` | the payload of a seed is never formatted into a log line or a panic message; the only ways out of the guard are the reading slice and an explicit pass |
 | `discovery::tests::the_blind_queries_wipe_their_vectors_answers_and_plaintext` | the scalar vectors (which name the bucket or the slot when combined), the answers of the shards, the reconstructed block and the raw slot are zeroed before release; the returned slot stays intact |
 | `discovery::tests::a_failed_blind_query_wipes_its_vectors` | a shard that fails leaves no query behind: both scalar vectors, and a first answer that already arrived, are wiped |
 | `transport::tests::a_dropped_reassembly_wipes_its_fragments` | the pieces of a fragmented message hold its plaintext: a dropped reassembly buffer zeroes them before release |
@@ -1252,11 +1254,16 @@ These are not footnotes, they are the most important part of this document.
    and every offer names one route - the route of the node that holds the
    content - so the peers of a content are peers of the overlay and never
    the peers of a public swarm.
-11. **The blinded store does not protect running memory.**  Some temporary
+11. **The blinded store does not protect running memory.**  The temporary
    chunk, response, blinding and serialized metadata buffers are wiped after
-   use, but other copies and live data can remain, including copies made by
-   serialization or allocation. A process dump can still contain the
-   cleartext of the current transfer.
+   use, and the payload of a seeded content is now guarded as well: the copy a
+   publication makes is wiped when the publication is done, the copy a serving
+   request takes is wiped with it, and the content itself is wiped when it is
+   withdrawn or when the engine is dropped (roadmap §1.5).  Live data still
+   remains, and nothing here protects it: while a node seeds a content, the
+   cleartext of that content is in its memory, and a process dump of a seeding
+   node holds it.  Copies made by serialization or by the allocator are still
+   possible, and a dump taken before a wipe holds what the wipe removes.
 12. **The directory can be spammed, at a price.**  A route is no longer
    free: a publisher draws a ticket from the directory and grinds its route
    identifier until a digest over the ticket, the publisher and the
@@ -1513,7 +1520,7 @@ project:
 | **1. The promise of the overlay stays true** | the directory hands out a route whose exit it cannot read | a sender no longer learns the receiver, but the directory still reads the machine that serves a content |
 | | the directory authenticates its publishers by something other than work | a route now costs a ticket and a few thousand hashes, which prices a flood but does not identify a publisher; the work is stated in roadmap §1.2 |
 | | the reply path ends at a rendezvous point | the peer that answers reads the identity and the address of the sender today |
-| | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
+| | the cleartext of a seed does not stay in the memory | every copy the client makes is wiped now, but a seeding node still holds the whole content in the clear while it seeds |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
 | | an independent review of the protocol | nobody outside the project has read it |
 | **2. The overlay gets complete** | a swarm of the overlay | the sources of a content are a list of routes, the choice of the pieces is not blind |
