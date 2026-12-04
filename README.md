@@ -1152,10 +1152,12 @@ These are not footnotes, they are the most important part of this document.
    public network learns what was looked for.
 2. **The overlay is a prototype.**  It speaks its own protocol: the
    descriptor of a content, the chunks of that content, the blind queries
-   of the discovery plane and the private routes.  It is not finished: the
-   content distribution is done by a single seeder, there is no swarming
-   and no piece selection, the interoperability with other implementations
-   of the overlay has not been proved, and the deployment needs a
+   of the discovery plane and the private routes.  It is not finished: a
+   content is served by its publisher and by the clients that finished a
+   transfer of it, but there is no piece selection over that list, no
+   incentive to keep seeding and no proof of a swarm, the interoperability
+   with other implementations of the overlay has not been proved, and the
+   deployment needs a
    directory operator and a set of relays that are not part of this
    repository.  The [roadmap](#roadmap) names every one of these gaps and
    the order they are worked on in.
@@ -1224,12 +1226,18 @@ These are not footnotes, they are the most important part of this document.
    (limitation 21).  A shard that is operated outside of the overlay and
    reached over TCP still sees the address of the client: that is the path
    of the command line tool `blackbox-node search`.
-10. **The content distribution of the overlay is not implemented.**
-   There is no swarming, no piece selection and no incentive mechanism
-   there; a single seeder serves the chunks.  A swarm is not only a
-   technical question: a swarm of the public network would give the
-   address of the client to every peer of it, so a swarm of the overlay
-   has to be built first.
+10. **The content distribution of the overlay is a list of sources, not a
+   swarm.**  A client that finishes a transfer offers itself to the
+   directory as a further source, and a client that cannot reach the
+   publisher works through that list (roadmap item 3.1).  What that buys
+   is reachability of the bytes, not a swarm: the pieces of a content are
+   not chosen blindly, a source that answers a round knows the size of the
+   round and the number of the rounds it served, the directory learns which
+   content ids a client asked for and when, and there is no incentive for a
+   client to keep a content of somebody else seeded.  The list is bounded
+   and every offer names one route - the route of the node that holds the
+   content - so the peers of a content are peers of the overlay and never
+   the peers of a public swarm.
 11. **The blinded store does not protect running memory.**  Some temporary
    chunk, response, blinding and serialized metadata buffers are wiped after
    use, but other copies and live data can remain, including copies made by
@@ -1426,13 +1434,20 @@ These are not footnotes, they are the most important part of this document.
     the app and from the QA console, and the whole file is read into the
     memory of the process before it is published — a file that does not fit
     into the memory of the device cannot be published.
-24. **Publishing requires this node to be the seeder.**  A published content
-    is served by the node that published it, out of the memory of that node,
-    over its private route.  There is no swarm: if the publisher goes offline
-    the content is not reachable, and the chunks are handed out by one
-    machine.  The swarm of the overlay is roadmap item 3.1, and a swarm of
-    the public network is not what it would be: the address of every peer of
-    that swarm would be visible to the others.
+24. **A published content outlives its publisher only as far as somebody
+    downloaded it.**  The publisher serves its content out of the memory of
+    its node, over its private route, and a client that finished a transfer
+    of it serves it out of the blinded store of its own disk under the same
+    plan (roadmap item 3.1).  A client that asks the directory where the
+    content can be had is answered with the route of the publisher and the
+    routes of the seeds, and it works through that list when a source stops
+    answering.  What is still missing is the rest of a swarm: the choice of
+    the pieces is not blind, the list holds at most 32 seeds per content,
+    the seeds are whoever happened to download the content and kept it, and
+    nothing keeps them online.  A content that nobody downloaded is
+    reachable from one machine, and it is gone when that machine is.
+    A swarm of the public network is not what this would be: the address of
+    every peer of that swarm would be visible to the others.
 25. **The publisher is a peer of its own content immediately.**  The client
     of the publisher takes the served content into its list of transfers
     without a request, because it holds the bytes and because a node cannot
@@ -1479,7 +1494,7 @@ project:
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
 | | an independent review of the protocol | nobody outside the project has read it |
-| **2. The overlay gets complete** | a swarm of the overlay | a single seeder serves the chunks today |
+| **2. The overlay gets complete** | a swarm of the overlay | the sources of a content are a list of routes, the choice of the pieces is not blind |
 | | an overlay that runs somewhere else | the overlay of the demonstration is simulated |
 | | a magnet link of the public network that is resolved without the index | the link is mapped onto an identifier of the overlay today |
 | | a deployment of the directory, of the shards and of the relays | the client part of the protocol exists, the operators do not |

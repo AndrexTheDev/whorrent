@@ -550,6 +550,13 @@ pub struct PublishOutcome {
     pub chunk_count: u64,
     /// The keywords that the content is indexed by.
     pub keywords: Vec<String>,
+    /// The route of the publisher, which is the first source of the content.
+    ///
+    /// The link of a publication names the route as well; the field is here
+    /// so that a caller who kept only the content id can build a link that
+    /// resolves, and so that a test can name the source of the content
+    /// without parsing the link.
+    pub provider_route: [u8; 32],
 }
 
 /// One content that this node serves.
@@ -703,6 +710,37 @@ pub struct ProviderContent {
     pub discoverable: bool,
 }
 
+/// A content that this node downloaded and can hand out again.
+///
+/// The seed is the peer of item 3.1: a client that finished a transfer holds
+/// every chunk of a content, and the bytes it holds are the bytes that the
+/// publisher published - checked against the plan of the announcement when
+/// they arrived.  Without this every transfer ended at the one seeder, and a
+/// content whose publisher went offline was unreachable for everybody who
+/// did not have it already.
+///
+/// The record is kept apart from the store of the publications: what it adds
+/// is the secret of the magnet, and the store of the blinded data already
+/// has the bytes, keyed by that secret.  A seed is therefore not a second
+/// copy on the disk.
+pub struct Seed {
+    /// The plan of the content, as the publisher announced it.
+    pub descriptor: TorrentDescriptor,
+    /// The secret of the magnet, which is the key of the blinded store.
+    pub secret: [u8; crate::torrent::SECRET_LEN],
+    /// The route of this node that a peer may use to reach the seed.
+    ///
+    /// A seed stands on the same footing as a publisher: a peer reaches it
+    /// over a route of the overlay and learns an entry relay of it, not the
+    /// address of the seed.  `None` is a seed that the directory was never
+    /// told about - an engine without a directory, or a content whose
+    /// publisher announced nothing - and it is served to the holders of the
+    /// link alone.
+    pub route: Option<[u8; 32]>,
+}
+
+
+
 /// Internal state of a torrent.
 struct TorrentEntry {
     status: TorrentStatus,
@@ -723,6 +761,43 @@ struct TorrentEntry {
     /// for a provider that is gone would never show a reason, and it would
     /// hold up every other transfer while it waits.
     failures: u32,
+    /// The further sources of the content, next to the route of the
+    /// provider.
+    ///
+    /// A content is served by the peers that downloaded it as well as by
+    /// its publisher (item 3.1).  The providers are learned from the
+    /// directory once the route of the magnet stops answering, and every
+    /// one of them is a route of the overlay: what a client learns about a
+    /// peer of a content is the entry relay of a route, not an address.
+    alternates: Vec<CompiledRoute>,
+    /// The source that the next round asks.
+    ///
+    /// The rounds rotate over the sources, so the chunks of a content come
+    /// from several peers and no single peer sees the whole transfer.
+    source: usize,
+    /// The routes that did not answer this transfer.
+    ///
+    /// A source that failed is not asked again by this transfer: the client
+    /// cannot tell a peer that is gone from a peer that does not want to
+    /// answer, and asking it again would be the timeout again.  The list
+    /// keeps a later question for the sources from handing the same dead
+    /// route back.
+    dropped: Vec<[u8; 32]>,
+    /// Whether this client offered the content to the directory as a seed.
+    ///
+    /// The offer is made once, when the transfer is complete.  A node that
+    /// downloaded a content is a source of it from then on (item 3.1), and
+    /// an offer that failed is made again in the next round: the bytes are
+    /// here, only the announcement is missing.
+    seeded: bool,
+    /// Whether the further sources of the content were already asked for.
+    ///
+    /// The directory is asked when a source is missing, and not on every
+    /// failed round: the question names the content id, and a client that
+    /// asked it in a loop would let the directory count how long a transfer
+    /// is stuck.  A learn that brings no source is not repeated until the
+    /// transfer fails and is resumed.
+    sources_asked: bool,
 }
 
 /// The engine.
@@ -751,6 +826,13 @@ pub struct Engine {
     /// serving it, and the catalogue does not disappear when it does.  The
     /// store is what the seeder reads, so the two cannot disagree.
     provider: Arc<Mutex<ServedContent>>,
+    /// The contents that this node downloaded and hands out again.
+    ///
+    /// Item 3.1: a client that finished a transfer is a second source of
+    /// the content.  The record names the plan and the secret; the chunks
+    /// are read out of the blinded store, which already holds them under
+    /// the key of that secret.
+    seeds: Mutex<Vec<Seed>>,
     /// Known torrents.
     torrents: Mutex<Vec<TorrentEntry>>,
     /// Cache of search results (content id -> slot).
@@ -1004,7 +1086,17 @@ impl Engine {
                     Vec::with_capacity(shard_nodes.len());
                 for shard_node in &shard_nodes {
                     let handler = Arc::new(ShardHandler::new(db.clone()));
-                    shard_node.set_handler(handler.clone());
+                    // The node of an index shard answers the questions of the
+                    // client that ask where a content can be had and where
+                    // the route of a source is.  The directory of this
+                    // overlay runs the index, so the two roles are one
+                    // deployment: the questions are answered by the
+                    // directory itself (see `DirectoryHandlers`).  The blind
+                    // queries stay with the shard.
+                    shard_node.set_handler(Arc::new(DirectoryHandlers {
+                        directory: directory.clone(),
+                        local: handler.clone(),
+                    }));
                     shard_handlers.push(handler);
                 }
                 // Every shard publishes a private route.  A blind query that
@@ -1038,6 +1130,7 @@ impl Engine {
                         &content.magnet.descriptor_secret,
                         &content.descriptor,
                         &keywords,
+                        Some(provider_route.route_id),
                     )?;
                 }
                 // The directory hands the slot of every announcement that it
@@ -1157,6 +1250,7 @@ impl Engine {
             discovery,
             store,
             provider: Arc::new(Mutex::new(ServedContent::default())),
+            seeds: Mutex::new(Vec::new()),
             torrents: Mutex::new(Vec::new()),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
@@ -1177,13 +1271,24 @@ impl Engine {
                 crate::guard::lock(&*engine.provider).insert(content);
                 provider.set_handler(Arc::new(SeederHandler {
                     content: engine.provider.clone(),
+                    seeds: engine.seeds.clone(),
+                    store: engine.store.clone(),
                 }));
             }
         }
 
-        // The client answers requests as well (it is a normal node).
+        // The client answers requests as well (it is a normal node): the
+        // plan of what it published or downloaded, and the chunks of the
+        // contents it holds as a seed (item 3.1).  The seed is answered by
+        // the handler of the seeder: the plan of a seed is the plan of the
+        // content, and it is the same code that serves a publication.
         client.set_handler(Arc::new(EngineHandler {
             engine: engine.clone(),
+            serve: SeederHandler {
+                content: engine.provider.clone(),
+                seeds: engine.seeds.clone(),
+                store: engine.store.clone(),
+            },
         }));
 
         // The transfer worker requests the missing chunks.  The browser build
@@ -1443,6 +1548,11 @@ impl Engine {
                 chunks: Vec::new(),
                 route: None,
                 failures: 0,
+                alternates: Vec::new(),
+                source: 0,
+                dropped: Vec::new(),
+                seeded: false,
+                sources_asked: false,
             });
         }
         // The provider information is stored inside the magnet of the entry.
@@ -1545,6 +1655,7 @@ impl Engine {
             &crate::torrent::announcement_secret(&descriptor.info_hash),
             &descriptor,
             &announced,
+            Some(route.route_id),
         )?;
         if content_id != descriptor.info_hash {
             return Err(Error::Protocol(
@@ -1574,6 +1685,8 @@ impl Engine {
         // slot that leads nowhere.
         self.node.set_handler(Arc::new(SeederHandler {
             content: self.provider.clone(),
+            seeds: self.seeds.clone(),
+            store: self.store.clone(),
         }));
         Ok(PublishOutcome {
             magnet_uri,
@@ -1582,6 +1695,7 @@ impl Engine {
             size: descriptor.size,
             chunk_count: descriptor.chunk_count(),
             keywords: announced,
+            provider_route: route.route_id,
         })
     }
 
@@ -1678,6 +1792,11 @@ impl Engine {
             // runs again, and a counter that describes a run that is over
             // would fail the transfer right away.
             entry.failures = 0;
+            // The sources are asked again: a seed that offered itself while
+            // the transfer was stuck is what the retry is for, and a peer
+            // that was gone may be back.
+            entry.sources_asked = false;
+            entry.dropped.clear();
             if entry.descriptor.is_some() {
                 entry.status.state = TorrentStateKind::Downloading;
                 return Ok(entry.status.clone());
@@ -1705,6 +1824,15 @@ impl Engine {
         // descriptor was not fetched yet.
         if let Some(storage_key) = torrents[index].storage_key {
             self.store.forget(&storage_key)?;
+        }
+        // The seed of the content goes with the chunks: a node that was
+        // offering a content and cancels it must not be named as a source of
+        // it any more.  A peer that asks finds the other seeds of the
+        // content, which is the truth about it.
+        if let Some(descriptor) = &torrents[index].descriptor {
+            let descriptor_id = crate::torrent::descriptor_id(descriptor);
+            crate::guard::lock(&self.seeds)
+                .retain(|seed| crate::torrent::descriptor_id(&seed.descriptor) != descriptor_id);
         }
         torrents.remove(index);
         Ok(status)
@@ -1741,6 +1869,10 @@ impl Engine {
         let forgotten = torrents.len();
         self.store.wipe()?;
         torrents.clear();
+        // The seeds point into the store that was just emptied: a node that
+        // offered a content and lost its chunks must stop offering it, the
+        // next peer that asked would be answered with a failure of the disk.
+        crate::guard::lock(&self.seeds).clear();
         Ok(forgotten)
     }
 
@@ -1889,9 +2021,25 @@ impl Engine {
         magnet: &Magnet,
         descriptor: &TorrentDescriptor,
     ) -> Result<()> {
-        let (blob, alias) = self
+        self.announcement_of(magnet, descriptor).map(|_| ())
+    }
+
+    /// Check a plan against its announcement and name the source of it.
+    ///
+    /// The answer is the route under which the publisher serves the content.
+    /// A magnet link that came from a blind search carries no route - the
+    /// search result is a link without a provider - so the route of the
+    /// announcement is the one the transfer starts with.  A route of zeroes
+    /// is a publisher that announced before it published a route: the
+    /// client has no source of the link, and the seeds are what it asks for.
+    fn announcement_of(
+        &self,
+        magnet: &Magnet,
+        descriptor: &TorrentDescriptor,
+    ) -> Result<[u8; 32]> {
+        let (blob, alias, provider_route) = self
             .node
-            .fetch_descriptor(magnet.info_hash)
+            .fetch_announcement(magnet.info_hash)
             .map_err(|error| {
                 Error::Protocol(format!(
                     "the content is not announced to the directory: {error}"
@@ -1915,7 +2063,28 @@ impl Engine {
                 "the directory names another public alias than the announced plan".into(),
             ));
         }
-        Ok(())
+        Ok(provider_route)
+    }
+
+    /// The route of the publisher of a content, from the directory.
+    ///
+    /// A magnet link that a blind search returned names no provider: the
+    /// search result is the content id and the secret of the announcement,
+    /// and the route of the provider is part of the announcement.  The
+    /// question is asked once per transfer, before the plan, and a content
+    /// that the directory does not hold has no route.
+    ///
+    /// The route of zeroes of an announcement that was made before the
+    /// publisher published a route is not a source: a client that tried it
+    /// would try a route that nobody published.
+    fn lookup_announcement_route(
+        &self,
+        content: &[u8; crate::torrent::CONTENT_ID_LEN],
+    ) -> Option<[u8; 32]> {
+        match self.node.fetch_announcement(*content) {
+            Ok((_, _, route)) if route != [0u8; 32] => Some(route),
+            _ => None,
+        }
     }
 
     /// Remember a failure that happened outside of a transfer.
@@ -2056,6 +2225,17 @@ impl Engine {
         entry.status.completed = entry.completed.len() as u64;
         entry.status.state = TorrentStateKind::Seeding;
         entry.status.error = None;
+        drop(torrents);
+        // The chunks of the content are in the blinded store now, so this
+        // node is a seed of it: a peer that asks the directory where the
+        // content can be had is named this node next to the publisher (item
+        // 3.1).  The offer is the same one that a downloaded content makes,
+        // so a publisher and a client are named the same way.  A failure is
+        // not a failure of the adoption - the bytes are here, only the
+        // announcement is missing - and the round of the transfer offers
+        // again.  The lock of the transfers is not held while the offer
+        // travels: the offer is a message of the network.
+        let _ = self.offer_seed(&descriptor, &secret);
         Ok(true)
     }
 
@@ -2086,37 +2266,125 @@ impl Engine {
                 entry.magnet.descriptor_id,
             )
         };
-        let route_id = provider_route
-            .ok_or_else(|| Error::InvalidArgument("the magnet carries no provider route".into()))?;
         let descriptor_id = descriptor_id
             .ok_or_else(|| Error::InvalidArgument("the magnet carries no descriptor id".into()))?;
+        // A link without a provider - the link that a blind search returns -
+        // has no route of its own, and the directory is where the routes
+        // are: the announcement carries the route of the publisher, and the
+        // seeds carry theirs.  A link that carries a provider is used as it
+        // is, that is what the holder of the link chose.
+        let route_id = match provider_route {
+            Some(route) => route,
+            None => {
+                let announced = self.lookup_announcement_route(&magnet.info_hash);
+                match announced {
+                    Some(route) => {
+                        let mut torrents = crate::guard::lock(&self.torrents);
+                        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                            entry.magnet.provider_route = Some(route);
+                        }
+                        route
+                    }
+                    None => {
+                        // Nothing to resolve: either the index never held the
+                        // content or the publisher took it back.  The two are
+                        // different answers, and only one of them tells the
+                        // user to wait for a provider.
+                        let error = if self.content_withdrawn(&magnet.info_hash) {
+                            crate::discovery::withdrawn_error(None)
+                        } else {
+                            Error::InvalidArgument(
+                                "the magnet carries no provider route".into(),
+                            )
+                        };
+                        let mut torrents = crate::guard::lock(&self.torrents);
+                        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                            entry.status.state = TorrentStateKind::Failed;
+                            entry.status.error = Some(error.to_string());
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
 
-        let private_route = self.node.fetch_private_route(route_id)?;
-        let compiled = self.node.build_compiled_route(&private_route);
-        let hops = compiled.hops();
-        let response = self.node.request(
-            &hops,
-            RequestPayload::Descriptor { descriptor_id },
-            self.node.config.request_timeout,
-        )?;
-        let (blob, secret) = match response {
-            Message::Response {
-                payload: ResponsePayload::Descriptor { blob, secret },
-                ..
-            } => (blob, secret),
-            Message::Error { message, .. } => {
+        // The plan is asked of the sources of the content, the source of the
+        // link first: a content that the publisher serves and a seed of it
+        // serve the same plan, and a source that stops answering - a
+        // publisher that went offline - must not end the transfer (item
+        // 3.1).  The further sources are asked for before the first plan is
+        // fetched, so that the descriptor and the chunks of the transfer ask
+        // the same list.
+        let mut routes: Vec<[u8; 32]> = vec![route_id];
+        let mut compiled: Vec<CompiledRoute> = Vec::new();
+        for extra in self.node.fetch_seeds(magnet.info_hash).unwrap_or_default() {
+            if !routes.contains(&extra) {
+                routes.push(extra);
+            }
+        }
+
+        let mut answer = None;
+        let mut failure = None;
+        let mut answered = None;
+        for route in &routes {
+            // A route that cannot be fetched is a source that is gone: the
+            // next one is tried instead of failing the transfer on it.
+            let private = match self.node.fetch_private_route(*route) {
+                Ok(private) => private,
+                // The route of a source that is in the list of this client
+                // is kept in the node: a seed that published its route
+                // after the directory handed the list out is reached with
+                // it, and a source that this node *is* answers itself.
+                Err(error) => match self.own_route(*route) {
+                    Some(private) => private,
+                    None => {
+                        failure = Some(error);
+                        continue;
+                    }
+                },
+            };
+            let built = self.node.build_compiled_route(&private);
+            match self.node.request(
+                &built.hops(),
+                RequestPayload::Descriptor { descriptor_id },
+                self.node.config.request_timeout,
+            ) {
+                Ok(Message::Response {
+                    payload: ResponsePayload::Descriptor { blob, secret },
+                    ..
+                }) => {
+                    answer = Some((blob, secret));
+                    answered = Some(*route);
+                    compiled.push(built);
+                    break;
+                }
+                Ok(Message::Error { message, .. }) => {
+                    failure = Some(Error::Protocol(message));
+                }
+                Ok(unexpected) => {
+                    crate::node::discard_response(unexpected);
+                    failure = Some(Error::Protocol("unexpected descriptor response".into()));
+                }
+                Err(error) => {
+                    failure = Some(error);
+                }
+            }
+        }
+        let (blob, secret) = match answer {
+            Some((blob, secret)) => (blob, secret),
+            None => {
+                let error = failure.unwrap_or_else(|| {
+                    Error::NotFound("no source of the content answered".into())
+                });
                 let mut torrents = crate::guard::lock(&self.torrents);
                 if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
                     entry.status.state = TorrentStateKind::Failed;
-                    entry.status.error = Some(message.clone());
+                    entry.status.error = Some(error.to_string());
                 }
-                return Err(Error::Protocol(message));
-            }
-            unexpected => {
-                crate::node::discard_response(unexpected);
-                return Err(Error::Protocol("unexpected descriptor response".into()));
+                return Err(error);
             }
         };
+        let compiled = compiled.pop().expect("the source that answered is kept");
 
         // The descriptor is encrypted with the magnet secret.  A client that
         // discovered the content blindly receives the secret inside the
@@ -2195,11 +2463,119 @@ impl Engine {
             // starts again.
             entry.failures = 0;
             entry.route = Some(compiled);
+            // The link of the transfer names the source that answered: a
+            // retry after a failure starts with a source that exists
+            // instead of the one that was gone.
+            if let Some(answered) = answered {
+                entry.magnet.provider_route = Some(answered);
+            }
+            // The other sources of the content are the alternates of the
+            // transfer: the rounds rotate over them, so the chunks of a
+            // content come from several peers and a source that stops
+            // answering costs one round and not the transfer (item 3.1).
+            // The route that answered is the route of the round, and the
+            // full list is asked again when it stops answering.
+            entry.alternates.clear();
+            entry.source = 0;
+            entry.dropped.clear();
+            entry.sources_asked = false;
+            // The source that answered the plan is asked first, the others
+            // follow: the dead source of a link costs one round of a
+            // rotation and not the transfer.
+            let primary = entry.route.as_ref().map(|route| route.route_id());
+            let mut ordered: Vec<[u8; 32]> = primary.into_iter().collect();
+            for route in routes.iter() {
+                if !ordered.contains(route) {
+                    ordered.push(*route);
+                }
+            }
+            // The routes are fetched before the lock is held for the list:
+            // every one of them is a request of its own, and a node that
+            // asked the directory with the list of its transfers in hand
+            // would hold it for the whole timeout of a source that is gone.
+            let alternates: Vec<CompiledRoute> = {
+                let node = &self.node;
+                ordered
+                    .iter()
+                    .filter_map(|route| {
+                        let private = node.fetch_private_route(*route).ok()?;
+                        Some(node.build_compiled_route(&private))
+                    })
+                    .collect()
+            };
+            let mut torrents = crate::guard::lock(&self.torrents);
+            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                entry.alternates = alternates;
+            }
         }
         self.list_torrents()
             .into_iter()
             .find(|item| item.id == id)
             .ok_or_else(|| Error::NotFound("unknown torrent".into()))
+    }
+
+    /// Offer a content that this client holds to the peers of the overlay.
+    ///
+    /// A client that holds every chunk of a content is a second source of
+    /// it (item 3.1): the peers that ask the directory where the content can
+    /// be had find this client next to the publisher, and they download from
+    /// both.  The offer has three parts and the order matters:
+    ///
+    /// 1. the node publishes a route of its own, because a peer has to be
+    ///    able to ask for a chunk without learning the address of the seed;
+    /// 2. the seed is recorded, so that the handler of this client answers
+    ///    the peer before the offer names it;
+    /// 3. the directory is told the route of the seed, and it answers the
+    ///    clients that look the content up with the seed as well.
+    ///
+    /// The plan does **not** travel with the offer.  The directory keeps the
+    /// plan that the publisher announced, sealed to the secret that belongs
+    /// to the content id; a seed that announced a plan of its own could hand
+    /// out another plan under the name of the content, and the clients that
+    /// check the plan against the announcement would be the only ones to
+    /// notice.  A seed of a content whose publisher did not announce it is
+    /// therefore recorded and served - the holder of a magnet link reaches
+    /// it - but it is not offered to the directory, because the directory
+    /// would have no plan to hand out with it.
+    fn offer_seed(
+        &self,
+        descriptor: &TorrentDescriptor,
+        secret: &[u8; crate::torrent::SECRET_LEN],
+    ) -> Result<()> {
+        let descriptor_id = crate::torrent::descriptor_id(descriptor);
+        // A content that the directory does not hold is not offered: a seed
+        // cannot be the first announcer of a content, because it does not
+        // decide the plan that the content id stands for, and a peer that
+        // never learned a route of this node could not reach it anyway.  The
+        // question is asked before a route is published, so a client that
+        // downloaded a content of a deployment without a directory spends no
+        // route on it.
+        if self.node.fetch_descriptor(descriptor.info_hash).is_err() {
+            return Ok(());
+        }
+        // The route of the seed: the node of this engine publishes one, the
+        // way a publisher does, and a peer reaches the seed over it.  A node
+        // that already has a route is named as a source under it - the route
+        // of a node is what its own publications travel with, and a second
+        // route of the same node would only make the directory hold two.
+        let route = match self.node.private_route() {
+            Some(route) => route,
+            None => self
+                .node
+                .publish_private_route(self.config.privacy.private_hops())?,
+        };
+        // The seed answers before the directory names it.
+        {
+            let mut seeds = crate::guard::lock(&self.seeds);
+            seeds.retain(|seed| crate::torrent::descriptor_id(&seed.descriptor) != descriptor_id);
+            seeds.push(Seed {
+                descriptor: descriptor.clone(),
+                secret: *secret,
+                route: Some(route.route_id),
+            });
+        }
+        self.node.offer_seed(descriptor.info_hash, route.route_id)?;
+        Ok(())
     }
 
     /// Request the next missing chunks of every running transfer.
@@ -2264,10 +2640,24 @@ impl Engine {
                             index += 1;
                         }
                     }
+                    // The round asks one of the sources of the content:
+                    // the peers that hold it rotate, so the chunks of a
+                    // transfer come from several of them and no single peer
+                    // sees the whole transfer.  A content with one source -
+                    // the usual case of a link that was just published -
+                    // asks that one every round.
+                    let route = match item.alternates.len() {
+                        0 => item.route.clone(),
+                        count => item
+                            .alternates
+                            .get(item.source % count)
+                            .cloned()
+                            .or_else(|| item.route.clone()),
+                    };
                     Candidate {
                         id: item.status.id.clone(),
                         missing,
-                        route: item.route.clone(),
+                        route,
                         proofs,
                     }
                 })
@@ -2282,10 +2672,40 @@ impl Engine {
             } = candidate;
             if missing.is_empty() {
                 // Every chunk of the content is stored, the transfer is
-                // finished and the client seeds the content from now on.
-                let mut torrents = crate::guard::lock(&self.torrents);
-                if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-                    entry.status.state = TorrentStateKind::Seeding;
+                // finished and the client seeds the content from now on
+                // (item 3.1).  A seed offers a route of its own, which it
+                // publishes the way a publisher does, and it tells the
+                // directory about its own route and about the sources it
+                // downloaded from.
+                let offer = {
+                    let mut torrents = crate::guard::lock(&self.torrents);
+                    match torrents.iter_mut().find(|item| item.status.id == id) {
+                        Some(entry) if !entry.seeded => {
+                            entry.status.state = TorrentStateKind::Seeding;
+                            match (&entry.descriptor, entry.storage_key) {
+                                (Some(descriptor), Some(_)) => {
+                                    Some((descriptor.clone(), entry.magnet.secret))
+                                }
+                                _ => None,
+                            }
+                        }
+                        Some(entry) => {
+                            entry.status.state = TorrentStateKind::Seeding;
+                            None
+                        }
+                        None => None,
+                    }
+                };
+                if let Some((descriptor, secret)) = offer {
+                    // A failure of the offer is not a failure of the
+                    // transfer: the client holds the bytes, it only cannot
+                    // be named as a source yet.  The next round tries again.
+                    if self.offer_seed(&descriptor, &secret).is_ok() {
+                        let mut torrents = crate::guard::lock(&self.torrents);
+                        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                            entry.seeded = true;
+                        }
+                    }
                 }
                 continue;
             }
@@ -2321,9 +2741,20 @@ impl Engine {
             ) {
                 Ok(response) => response,
                 Err(error) => {
-                    // The provider did not answer.  A few attempts in a row
-                    // mean that it is gone: the transfer is failed with a
-                    // reason the user can see, and it stops holding up the
+                    // The source did not answer.  The other sources of the
+                    // content are tried before the transfer is counted as
+                    // failed: the peers that downloaded a content are the
+                    // reason a content of a publisher that went away can
+                    // still be had (item 3.1).  The directory is asked for
+                    // them once, and only when the source of the link
+                    // stopped answering: a content that works does not cost
+                    // a single message more than before.
+                    if self.drop_failed_source(&id) || self.learn_sources(&id) {
+                        continue;
+                    }
+                    // No source left.  A few attempts in a row mean that the
+                    // content is not reachable: the transfer is failed with
+                    // a reason the user can see, and it stops holding up the
                     // other transfers while it waits for a timeout.
                     self.note_transfer_failure(&id, &error.to_string());
                     continue;
@@ -2366,12 +2797,18 @@ impl Engine {
                 // answer at all, and the transfer would wait for it for
                 // the whole lifetime of the client without ever telling
                 // anybody that it is stuck.
+                if self.drop_failed_source(&id) || self.learn_sources(&id) {
+                    continue;
+                }
                 self.note_transfer_failure(&id, "the provider answered without a chunk");
                 continue;
             }
-            // The provider answered with a chunk: the transfer made
-            // progress and the attempts that failed before are forgotten.
+            // The source answered with a chunk: the transfer made progress
+            // and the attempts that failed before are forgotten.  The next
+            // round asks the next source of the content, so the chunks of a
+            // transfer are spread over the peers that hold it.
             self.note_transfer_progress(&id);
+            self.advance_source(&id);
             for (index, data) in chunks {
                 if let Err(error) = self.store_chunk(&id, index, &data) {
                     let mut torrents = crate::guard::lock(&self.torrents);
@@ -2415,6 +2852,140 @@ impl Engine {
             "the provider did not answer {} times in a row: {reason}",
             entry.failures
         ));
+    }
+
+    /// Drop the source that did not answer from the transfer.
+    ///
+    /// Returns `true` when another source is left, `false` when the transfer
+    /// has none.  A source that does not answer a round is not asked again
+    /// by this transfer: the client cannot tell a peer that is gone from a
+    /// peer that does not want to answer, and a round that asks it again
+    /// would be the timeout again.  The list of the sources is asked from
+    /// the directory again the next time a source is missing.
+    fn drop_failed_source(&self, id: &str) -> bool {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
+            Some(entry) => entry,
+            None => return false,
+        };
+        if entry.alternates.is_empty() {
+            return false;
+        }
+        let position = entry.source % entry.alternates.len();
+        let dropped = entry.alternates.remove(position).route_id();
+        if !entry.dropped.contains(&dropped) {
+            entry.dropped.push(dropped);
+        }
+        if entry.source >= entry.alternates.len() {
+            entry.source = 0;
+        }
+        !entry.alternates.is_empty()
+    }
+
+    /// Move the transfer to its next source after a round that worked.
+    ///
+    /// The round that brought chunks moves on to the next source: the
+    /// chunks of a content are spread over the peers that hold it, so no
+    /// single peer sees the whole transfer (item 3.1).  A content with one
+    /// source keeps asking that one.
+    fn advance_source(&self, id: &str) {
+        let mut torrents = crate::guard::lock(&self.torrents);
+        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+            if !entry.alternates.is_empty() {
+                entry.source = entry.source.wrapping_add(1);
+            }
+        }
+    }
+
+    /// The published route of this node, when the caller names its id.
+    ///
+    /// The route of the node itself answers a list of sources that names the
+    /// node - the client that offered a seed answers the question about its
+    /// own chunk itself, and it does not go through the network for it.
+    fn own_route(&self, route_id: [u8; 32]) -> Option<crate::transport::PrivateRoute> {
+        let route = self.node.private_route()?;
+        if route.route_id != route_id {
+            return None;
+        }
+        Some(route)
+    }
+
+    /// Ask the directory for the further sources of a content.
+    ///
+    /// The sources are the peers that downloaded the content and offered
+    /// themselves.  The directory is asked at most once per transfer: a
+    /// client that asked on every failed round would turn a content with
+    /// one source into a stream of requests that the directory can count.
+    /// The primary route of the link is part of the answer, and it is kept
+    /// as it is: the answer does not replace the source of the magnet.
+    fn learn_sources(&self, id: &str) -> bool {
+        let (content_id, known, asked) = {
+            let torrents = crate::guard::lock(&self.torrents);
+            let entry = match torrents.iter().find(|item| item.status.id == id) {
+                Some(entry) => entry,
+                None => return false,
+            };
+            if entry.descriptor.is_none() {
+                return false;
+            }
+            let known: Vec<[u8; 32]> = entry.alternates.iter().map(|route| route.route_id()).collect();
+            (
+                entry.magnet.info_hash,
+                known,
+                entry.sources_asked,
+            )
+        };
+        if asked {
+            return false;
+        }
+        // The flag is set before the directory is asked: a directory that
+        // does not answer must not turn every round into another request.
+        {
+            let mut torrents = crate::guard::lock(&self.torrents);
+            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                entry.sources_asked = true;
+            }
+        }
+        let routes = match self.node.fetch_seeds(content_id) {
+            Ok(routes) => routes,
+            Err(_) => Vec::new(),
+        };
+        let dropped = {
+            let torrents = crate::guard::lock(&self.torrents);
+            torrents
+                .iter()
+                .find(|item| item.status.id == id)
+                .map(|entry| entry.dropped.clone())
+                .unwrap_or_default()
+        };
+        let mut added = false;
+        for route in routes {
+            if known.contains(&route) || dropped.contains(&route) {
+                continue;
+            }
+            // A route that cannot be fetched is skipped: the directory may
+            // hold a seed of a route that is gone, and one stale seed must
+            // not end the list of the others.
+            let private = match self.node.fetch_private_route(route) {
+                Ok(private) => private,
+                Err(_) => continue,
+            };
+            let compiled = self.node.build_compiled_route(&private);
+            let mut torrents = crate::guard::lock(&self.torrents);
+            if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                if !entry.alternates.iter().any(|held| held.route_id() == route) {
+                    entry.alternates.push(compiled);
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            // Nothing new came back: the question is not asked again until
+            // the transfer is resumed.  A directory that holds no seed of a
+            // content is asked once, not once per round.
+            return false;
+        }
+        added
     }
 
     /// Forget the attempts of a transfer that failed.
@@ -2949,6 +3520,55 @@ impl ServedContent {
 /// the engine knows about the content.
 struct SeederHandler {
     content: Arc<Mutex<ServedContent>>,
+    /// The contents that this node downloaded and hands out again.
+    ///
+    /// A node that published a content is a seeder of it, and a node that
+    /// downloaded a content is a seeder of that one too (item 3.1): the two
+    /// roles are one handler, because a node has one of them at a time and
+    /// the node that publishes is the node that downloads as well.
+    seeds: Arc<Mutex<Vec<Seed>>>,
+    /// The blinded store that holds the chunks of the seeds.
+    store: Arc<BlindedStore>,
+}
+
+impl SeederHandler {
+    /// Whether the node holds a content for a proof, as a seed.
+    ///
+    /// The answer is the handler of that seed: the plan of a seed is the
+    /// plan of the content, and the chunks are read out of the store.
+    fn seed_for(&self, index: u64, proof: &[u8; 32]) -> Option<SeedHandler> {
+        let seeds = crate::guard::lock(&self.seeds);
+        seeds
+            .iter()
+            .find(|seed| {
+                crate::torrent::verify_chunk_proof(
+                    &seed.secret,
+                    &seed.descriptor.info_hash,
+                    index,
+                    proof,
+                )
+            })
+            .map(|seed| SeedHandler {
+                store: self.store.clone(),
+                storage_key: crate::storage::storage_key(&seed.secret),
+                descriptor: seed.descriptor.clone(),
+                secret: seed.secret,
+            })
+    }
+
+    /// Whether the node holds a content for a descriptor id, as a seed.
+    fn seed_for_descriptor(&self, descriptor_id: &[u8; 16]) -> Option<SeedHandler> {
+        let seeds = crate::guard::lock(&self.seeds);
+        seeds
+            .iter()
+            .find(|seed| crate::torrent::descriptor_id(&seed.descriptor) == *descriptor_id)
+            .map(|seed| SeedHandler {
+                store: self.store.clone(),
+                storage_key: crate::storage::storage_key(&seed.secret),
+                descriptor: seed.descriptor.clone(),
+                secret: seed.secret,
+            })
+    }
 }
 
 impl RequestHandler for SeederHandler {
@@ -2958,6 +3578,23 @@ impl RequestHandler for SeederHandler {
         _session_key: &[u8; 32],
         payload: &RequestPayload,
     ) -> Result<ResponsePayload> {
+        // A content that this node downloaded is served first: the store of
+        // the publications is the store of the contents that the node
+        // announced, and a node that announced a content *and* downloaded it
+        // holds it once - as the seed.
+        match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                if let Some(seed) = self.seed_for_descriptor(descriptor_id) {
+                    return seed.handle(_node, _session_key, payload);
+                }
+            }
+            RequestPayload::Chunk { index, proof, .. } => {
+                if let Some(seed) = self.seed_for(index, proof) {
+                    return seed.handle(_node, _session_key, payload);
+                }
+            }
+            _ => {}
+        }
         let served = crate::guard::lock(&*self.content);
         if served.is_empty() {
             return Err(Error::NotFound("this node serves no content".into()));
@@ -3022,6 +3659,13 @@ impl RequestHandler for SeederHandler {
                 proof,
                 extra,
             } => {
+                // A content that this node published *and* holds as a seed
+                // is served out of the blinded store: the payload of a
+                // publication is kept in memory for the seeder, and the
+                // store is the copy that the transfer of the client wrote.
+                if let Some(seed) = self.seed_for(*index, proof) {
+                    return seed.handle(_node, _session_key, payload);
+                }
                 // The route of a content is not a secret: the directory
                 // stores it and the index knows its identifier.  Only a peer
                 // that holds the magnet secret may download the chunks,
@@ -3045,9 +3689,174 @@ impl RequestHandler for SeederHandler {
     }
 }
 
+/// Handler of a node of the index in the overlay of the demonstration.
+///
+/// A client that holds a magnet link asks two questions before it has a
+/// route to anything: where the content can be had, and where the route of
+/// one of its sources is.  Both are answered by the directory, which is the
+/// one place that knows the announcements and the published routes.
+///
+/// In this overlay the directory **runs** the index, so the node of a shard
+/// can answer those questions itself instead of a client having to have a
+/// route to the directory.  A deployment whose shards belong to another
+/// operator asks the directory over a route, like a client asks for a
+/// content id (item 3.2).
+struct DirectoryHandlers {
+    /// The node of the directory of this overlay.
+    directory: Arc<Node>,
+    /// The index of this shard.
+    local: Arc<ShardHandler>,
+}
+
+impl RequestHandler for DirectoryHandlers {
+    fn handle(
+        &self,
+        node: &Node,
+        session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        match payload {
+            // The directory holds the announcements and the offers of the
+            // seeds, so the question is handed to it rather than answered
+            // here: two copies of the list would disagree.
+            RequestPayload::OfferSeed { .. } | RequestPayload::FetchSeeds { .. } => {
+                // The network is not entered: the directory of this overlay
+                // runs the node, so the question is answered by it directly,
+                // the way an announcement is answered.  A deployment with
+                // another operator of the index asks the directory over a
+                // route (item 3.2).
+                self.directory.handle_request(session_key, payload.clone())
+            }
+            other => self.local.handle(node, session_key, other),
+        }
+    }
+}
+
+/// Handler for a content that this client holds as a seed.
+///
+/// A seed is a peer of the content like the publisher: it answers the plan
+/// and the chunks, out of the blinded store and under the same proofs.  The
+/// plan is checked against the announcement of the directory like every
+/// other plan, so a seed cannot serve a plan of its own under the name of
+/// the content.
+struct SeedHandler {
+    /// The blinded store that holds the chunks of the seed.
+    store: Arc<BlindedStore>,
+    /// The blind index of the content: the secret is the key of the store.
+    storage_key: [u8; 32],
+    /// The plan, which is the answer to a request for the descriptor.
+    descriptor: TorrentDescriptor,
+    /// The secret, which is what a chunk proof is checked against.
+    secret: [u8; crate::torrent::SECRET_LEN],
+}
+
+impl RequestHandler for SeedHandler {
+    fn handle(
+        &self,
+        _node: &Node,
+        _session_key: &[u8; 32],
+        payload: &RequestPayload,
+    ) -> Result<ResponsePayload> {
+        match payload {
+            RequestPayload::Descriptor { descriptor_id } => {
+                if crate::torrent::descriptor_id(&self.descriptor) != *descriptor_id {
+                    return Err(Error::NotFound("unknown descriptor".into()));
+                }
+                let blob = crate::torrent::seal_descriptor(&self.secret, &self.descriptor)?;
+                // A seed never hands out the secret of a content: whether
+                // it may travel was the decision of the publisher, and a
+                // peer that gave it away would undo that decision.
+                Ok(ResponsePayload::Descriptor { blob, secret: None })
+            }
+            RequestPayload::Chunk {
+                index,
+                proof,
+                extra,
+            } => {
+                // The proof is bound to the secret and the content id: a
+                // peer that holds the magnet link can ask, a peer that only
+                // knows the route cannot.
+                for request in std::iter::once(ChunkRequest {
+                    index: *index,
+                    proof: *proof,
+                })
+                .chain(extra.iter().cloned())
+                {
+                    if !crate::torrent::verify_chunk_proof(
+                        &self.secret,
+                        &self.descriptor.info_hash,
+                        request.index,
+                        &request.proof,
+                    ) {
+                        return Err(Error::Protocol(
+                            "the request does not prove the knowledge of the secret".into(),
+                        ));
+                    }
+                }
+                let wanted: Vec<u64> = std::iter::once(*index)
+                    .chain(extra.iter().map(|request| request.index))
+                    .collect();
+                // The chunks are read out of the blinded store, one by one:
+                // a seed holds the bytes of the content and not a second
+                // copy of them, and a store that cannot be read answers
+                // with the reason instead of with a wrong chunk.
+                let stored = self.store.load_descriptor(&self.storage_key)?;
+                let mut chunks = Vec::new();
+                let mut bytes = 0usize;
+                for wanted in wanted {
+                    let plan = match self
+                        .descriptor
+                        .chunks
+                        .iter()
+                        .find(|chunk| chunk.index == wanted)
+                    {
+                        Some(plan) => plan,
+                        None => continue,
+                    };
+                    let entry = stored
+                        .chunks
+                        .iter()
+                        .find(|entry| entry.index == wanted)
+                        .ok_or_else(|| Error::NotFound("a chunk is missing in the store".into()))?;
+                    let data = Zeroizing::new(self.store.get_chunk(&self.storage_key, entry)?);
+                    // The bytes are checked against the plan before they are
+                    // handed out: a seed that served a chunk that does not
+                    // match its hash would make the client that asks for it
+                    // fail the transfer of a content that is intact.
+                    if crate::crypto::sha3_512(&data) != plan.hash
+                        || data.len() != plan.len as usize
+                    {
+                        return Err(Error::Crypto(
+                            "the stored chunk does not match the plan of the content".into(),
+                        ));
+                    }
+                    let total = match bytes.checked_add(data.len()) {
+                        Some(total) => total,
+                        None => break,
+                    };
+                    if !chunks.is_empty() && total > crate::node::MAX_BATCH_BYTES {
+                        break;
+                    }
+                    bytes = total;
+                    chunks.push(ChunkData {
+                        index: wanted,
+                        data: data.to_vec(),
+                    });
+                }
+                Ok(ResponsePayload::Chunks { chunks })
+            }
+            other => Err(Error::Unsupported(format!(
+                "a seed of this client does not handle {other:?}"
+            ))),
+        }
+    }
+}
+
 /// Handler of the client node.
 struct EngineHandler {
     engine: Arc<Engine>,
+    /// The chunks of the contents that this client downloaded.
+    serve: SeederHandler,
 }
 
 impl RequestHandler for EngineHandler {
@@ -3059,41 +3868,52 @@ impl RequestHandler for EngineHandler {
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
-                let provider = crate::guard::lock(&*self.engine.provider);
                 // The client answers with the content that its own store
                 // holds, for the identifier that was asked for: a client
                 // that downloaded a content serves it again, and a client
                 // that never held it has nothing to hand out.
+                let provider = crate::guard::lock(&*self.engine.provider);
+                // A publication is answered first: an engine that holds a
+                // content both as a publication and as a seed published it.
                 let content = provider
                     .resolve(Some(descriptor_id), None)
                     .or_else(|| provider.single())
+                    .map(|content| (content.descriptor.clone(), content.magnet.secret, content.discoverable))
+                    // Otherwise the content is one that this client
+                    // downloaded: the plan is the plan of the announcement,
+                    // and the secret never travels.
+                    .or_else(|| {
+                        let seeds = crate::guard::lock(&self.engine.seeds);
+                        let seed = seeds.iter().find(|seed| {
+                            crate::torrent::descriptor_id(&seed.descriptor) == *descriptor_id
+                        })?;
+                        Some((seed.descriptor.clone(), seed.secret, false))
+                    })
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
-                let expected = content
-                    .magnet
-                    .descriptor_id
-                    .ok_or_else(|| Error::NotFound("the magnet has no descriptor id".into()))?;
-                if expected != *descriptor_id {
+                let (descriptor, secret, discoverable) = content;
+                // Descriptor ids are derived from the plan, so the check is
+                // the same for both shapes.
+                if crate::torrent::descriptor_id(&descriptor) != *descriptor_id {
                     return Err(Error::NotFound("unknown descriptor".into()));
                 }
                 // The descriptor is the cleartext of the answer: the
                 // helper wipes its serialized copy and the local copy of
                 // the derived key as soon as the cipher has sealed it.
-                let blob = crate::torrent::seal_descriptor(
-                    &content.magnet.secret,
-                    &content.descriptor,
-                )?;
+                let blob = crate::torrent::seal_descriptor(&secret, &descriptor)?;
                 Ok(ResponsePayload::Descriptor {
                     blob,
                     // A content that is not discoverable never hands out its
                     // secret: only a holder of the magnet link may download
                     // it.
-                    secret: if content.discoverable {
-                        Some(content.magnet.secret)
-                    } else {
-                        None
-                    },
+                    secret: if discoverable { Some(secret) } else { None },
                 })
             }
+            // The chunks of a content that this client downloaded are
+            // served by the same code that serves a publication: a client
+            // that finished a transfer is a second source of the content
+            // (item 3.1), and the seed is looked up by the proof of the
+            // chunk.
+            RequestPayload::Chunk { .. } => self.serve.handle(_node, _session_key, payload),
             other => Err(Error::Unsupported(format!(
                 "the client does not handle {other:?}"
             ))),
@@ -3593,6 +4413,214 @@ mod tests {
     }
 
     #[test]
+    fn a_content_outlives_the_publisher_that_went_offline() {
+        // Item 3.1: the content distribution of the overlay was a single
+        // seeder.  A client that finished a transfer holds every chunk of the
+        // content and offers itself to the directory as a source of it (the
+        // *seed*); a second client that holds only the link finds the seed
+        // when the publisher is gone, and the bytes it ends up with are the
+        // bytes of the first client.
+        //
+        // The test is the honest version of the claim: it does not prove a
+        // swarm.  What it proves is that a content has more than one source,
+        // that a source is found through the directory, and that the chunks
+        // of a content can come from a peer that is not its publisher - not
+        // that a peer cannot tell which chunks it got from whom, which is the
+        // limit that the README names next to the blind choice of the pieces.
+        //
+        // The publisher is the client node of the engine that published, and
+        // this test decides when it leaves: the endpoint of that node is
+        // dead after the first transfer, and a request that names the route
+        // of the announcement is never answered.
+        let publisher = Engine::new(temp_config("swarm-publisher")).unwrap();
+        let chunk_size =
+            crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32) as usize;
+        let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
+            .map(|i| (i % 233) as u8)
+            .collect();
+        let published = publisher
+            .publish(
+                "a recording of a concert",
+                payload.clone(),
+                &["concert".to_string()],
+                false,
+            )
+            .expect("the publisher publishes its content");
+
+        // The link of the content is the link that travels: the content id
+        // and the secret of the magnet.  It names no route - the holder of a
+        // link that came out of a blind search does not have one - and the
+        // route of the announcement is the one the transfer starts with.
+        let secret = Magnet::parse(&published.magnet_uri)
+            .expect("the link of the publication parses")
+            .secret;
+        let mut magnet = Magnet::new(published.content_id, secret, None);
+        // The identifier of the plan travels in the link of a search hit as
+        // well: the blind query answers with the slot of the content, and the
+        // slot names the plan.
+        magnet.descriptor_id = Some(published.descriptor_id);
+        let link = magnet.to_uri();
+
+        let first = Engine::join(temp_config("swarm-first"), publisher.overlay_handle())
+            .expect("the first client joins the overlay");
+        let second = Engine::join(temp_config("swarm-second"), publisher.overlay_handle())
+            .expect("the second client joins the overlay");
+
+        // A client that waits for an answer moves the nodes of the overlay
+        // it joined, and not the node of another client: the packets of the
+        // seed of the first client would never be moved while the second
+        // client waits for them.  The pump of the second client is therefore
+        // given the node of the first client as well, so that the transfer of
+        // the test does not wait for a timeout that is nobody's fault.
+        {
+            let mut polled = publisher.overlay_nodes.clone();
+            polled.push(first.node.clone());
+            polled.push(second.node.clone());
+            let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                for node in &polled {
+                    node.poll_once();
+                }
+            });
+            second.node.set_pump(pump);
+        }
+
+        // Both engines move their nodes: the overlay is single threaded and
+        // the packet of a peer that nobody polls never leaves its queue.
+        //
+        // The first client downloads the content and becomes a seed of it.
+        let status = first
+            .add_torrent(&link)
+            .expect("the link without a provider resolves by the announcement");
+        let id = status.id.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            publisher.tick();
+            first.tick();
+            let finished = first
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .map(|item| item.chunk_count > 0 && item.completed == item.chunk_count)
+                .unwrap_or(false);
+            if finished {
+                break;
+            }
+        }
+        let listed: Vec<_> = first
+            .list_torrents()
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
+        assert_eq!(
+            listed.len(),
+            1,
+            "the content is one transfer of the first client"
+        );
+        assert_eq!(
+            listed[0].completed, listed[0].chunk_count,
+            "the first client does not finish the transfer: {:?} {:?} {} of {}",
+            listed[0].state, listed[0].error, listed[0].completed, listed[0].chunk_count
+        );
+
+        // The first client offered itself: the directory names the route of
+        // its seed next to the one of the publisher, and the route of the
+        // seed is the route of the node of the first client.
+        let (seed_route, seed_count) = {
+            let seeds = crate::guard::lock(&first.seeds);
+            (
+                seeds.first().expect("the finished transfer is a seed").route,
+                seeds.len(),
+            )
+        };
+        assert_eq!(seed_count, 1, "the finished transfer is a seed");
+        let seed_route = seed_route.expect("the seed offered a route");
+        let routes = first
+            .node
+            .fetch_seeds(published.content_id)
+            .expect("the directory answers the question of the sources");
+        assert!(
+            routes.contains(&seed_route),
+            "the directory names the seed: {routes:?}"
+        );
+        assert!(
+            routes.contains(&published.provider_route),
+            "the source of the announcement is part of the answer: {routes:?}"
+        );
+
+        // The publisher leaves the overlay: the endpoint of its node is taken
+        // out of the network, the way a provider that switched its machine
+        // off is gone.  A request that names it is not answered, and the
+        // route of the announcement leads nowhere.
+        let provider = publisher.node.identity.info.addr.clone();
+        publisher.overlay.network.set_endpoint(
+            &provider,
+            crate::net::EndpointState {
+                alive: false,
+                ..crate::net::EndpointState::default()
+            },
+        );
+
+        // The second client holds only the link.  The source of the link is
+        // gone, so the plan and the chunks come from the seed of the first
+        // client.
+        let status = second
+            .add_torrent(&link)
+            .expect("the link resolves while the publisher is gone");
+        let id = status.id.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            publisher.tick();
+            first.tick();
+            second.tick();
+            let finished = second
+                .list_torrents()
+                .into_iter()
+                .find(|item| item.id == id)
+                .map(|item| item.chunk_count > 0 && item.completed == item.chunk_count)
+                .unwrap_or(false);
+            if finished {
+                break;
+            }
+        }
+        let listed: Vec<_> = second
+            .list_torrents()
+            .into_iter()
+            .filter(|item| item.id == id)
+            .collect();
+        assert_eq!(
+            listed.len(),
+            1,
+            "the content is one transfer of the second client"
+        );
+        assert_eq!(
+            listed[0].completed, listed[0].chunk_count,
+            "the content of the publisher that went offline is not reachable: {:?} {:?} {} of {}",
+            listed[0].state,
+            listed[0].error,
+            listed[0].completed,
+            listed[0].chunk_count
+        );
+
+        // The bytes of the second client are the bytes of the publisher.
+        let target =
+            std::env::temp_dir().join(format!("blackbox-swarm-export-{}", std::process::id()));
+        let _ = std::fs::remove_file(&target);
+        let written = second
+            .export(&listed[0].id, &target)
+            .expect("the second client exports the downloaded bytes");
+        assert_eq!(written, payload.len() as u64);
+        let downloaded = std::fs::read(&target).expect("the exported file is readable");
+        assert_eq!(
+            downloaded, payload,
+            "the bytes of the seed are the bytes of the publisher"
+        );
+        let _ = std::fs::remove_file(&target);
+        first.shutdown();
+        second.shutdown();
+        publisher.shutdown();
+    }
+
+    #[test]
     fn a_published_content_is_found_by_a_blind_search() {
         // The keywords of a publication go into the keyword directory of the
         // index, which is what a user who does not have the link has.
@@ -3777,6 +4805,103 @@ mod tests {
             retried.error.is_none(),
             "the reason of the old failure must not stay on the screen"
         );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_failed_source_is_dropped_and_not_asked_again() {
+        // Item 3.1: the transfer works through the sources of its content.
+        // A source that failed is dropped from the rotation of this transfer,
+        // and a later question for the sources of the content does not hand
+        // the same dead route back - otherwise a client with two sources
+        // would spend every other round on the timeout of the one that is
+        // gone.
+        let engine = Engine::new(temp_config("dropped-source")).unwrap();
+        let hits = engine.search("blackbox").unwrap();
+        assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
+        let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
+        // The source of the link is dead: the request fails at once, the way
+        // it does when a source stopped answering.
+        let source = {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .expect("the transfer is in the list");
+            let source = entry
+                .route
+                .as_ref()
+                .map(|route| route.route_id())
+                .expect("the transfer has a source");
+            entry.route = Some(CompiledRoute::default());
+            entry.alternates.clear();
+            entry.source = 0;
+            entry.dropped.clear();
+            entry.sources_asked = false;
+            (source, entry.magnet.info_hash)
+        };
+        let (source, content_id) = source;
+        // The directory names the source as a seed of the content, so a
+        // client that asks for the sources of the content is handed the
+        // route again.  The route exists in the registry of the directory:
+        // it is the route of the provider of the demonstration.
+        {
+            let directory = &engine.overlay_nodes[0];
+            let mut seeds = crate::guard::lock(&directory.directory_seeds);
+            seeds.insert(content_id, vec![source]);
+        }
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .expect("the transfer is in the list");
+            entry.dropped.push(source);
+        }
+        // The question is answered, and the route it names is not taken: the
+        // route that failed this transfer is what the list of the failures
+        // is for.
+        assert!(
+            !engine.learn_sources(&status.id),
+            "a dropped route is not handed back to the transfer"
+        );
+        {
+            let torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter()
+                .find(|item| item.status.id == status.id)
+                .expect("the transfer is in the list");
+            assert!(
+                !entry.alternates.iter().any(|route| route.route_id() == source),
+                "the dropped source is not part of the rotation"
+            );
+        }
+        // A source that did not fail is taken, so the check above is about
+        // the list of the failures and not about the mechanism in general.
+        {
+            let mut torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter_mut()
+                .find(|item| item.status.id == status.id)
+                .expect("the transfer is in the list");
+            entry.dropped.clear();
+            entry.sources_asked = false;
+        }
+        assert!(
+            engine.learn_sources(&status.id),
+            "a source that did not fail is taken into the rotation"
+        );
+        {
+            let torrents = crate::guard::lock(&engine.torrents);
+            let entry = torrents
+                .iter()
+                .find(|item| item.status.id == status.id)
+                .expect("the transfer is in the list");
+            assert!(
+                entry.alternates.iter().any(|route| route.route_id() == source),
+                "the source is part of the rotation now"
+            );
+        }
         engine.shutdown();
     }
 
@@ -4000,6 +5125,8 @@ mod tests {
         engine.overlay_nodes[1].set_handler(Arc::new(SilentChunks {
             inner: SeederHandler {
                 content: engine.provider.clone(),
+                seeds: engine.seeds.clone(),
+                store: engine.store.clone(),
             },
         }));
 
@@ -4783,6 +5910,8 @@ mod tests {
         let engine = Engine::new(temp_config("chunkindex")).unwrap();
         let handler = SeederHandler {
             content: engine.provider.clone(),
+            seeds: engine.seeds.clone(),
+            store: engine.store.clone(),
         };
         let (index, proof) = {
             let provider = crate::guard::lock(&*engine.provider);

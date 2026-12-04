@@ -279,6 +279,16 @@ pub struct CompiledRoute {
 }
 
 impl CompiledRoute {
+    /// The identifier of the route that the receiver published.
+    ///
+    /// A compiled route is the safety route of the sender plus the private
+    /// route of the receiver, and the identifier of the private route is
+    /// what the directory knows the receiver by.  It is what tells two
+    /// sources of one content apart.
+    pub fn route_id(&self) -> [u8; 32] {
+        self.private.route_id
+    }
+
     /// Total number of hops (safety + private, the exit excluded).
     pub fn hop_count(&self) -> usize {
         self.safety.hops.len() + self.private.hops.len()
