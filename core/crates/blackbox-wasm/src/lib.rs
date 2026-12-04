@@ -164,7 +164,10 @@ impl BlackBoxEngine {
         keywords_json: &str,
         discoverable: bool,
     ) -> String {
-        let data = match hex::decode(data_hex.trim()) {
+        // The copy of the payload that this call makes is wiped when the
+        // publication is done, on the failing path as well: the payload is the
+        // cleartext of a content (roadmap item 1.5).
+        let data = match hex::decode(data_hex.trim()).map(zeroize::Zeroizing::new) {
             Ok(data) => data,
             Err(error) => {
                 return serde_json::json!({
@@ -192,7 +195,7 @@ impl BlackBoxEngine {
                 }
             }
         };
-        match self.engine.publish(name, data, &keywords, discoverable) {
+        match self.engine.publish(name, data.to_vec(), &keywords, discoverable) {
             Ok(publication) => ok_json(&publication),
             Err(error) => error_json(&error),
         }

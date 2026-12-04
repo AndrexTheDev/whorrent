@@ -484,7 +484,10 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePublish(
         // The payload travels as hexadecimal text: the bridge is a text
         // surface, and a byte array would need a second copy of the same
         // size on both sides of the boundary.
-        let data = match hex::decode(data_hex.trim()) {
+        // The copy of the payload that this call makes is wiped when the
+        // publication is done, on the path that fails as well: the payload is
+        // the cleartext of a content (roadmap item 1.5).
+        let data = match hex::decode(data_hex.trim()).map(zeroize::Zeroizing::new) {
             Ok(data) => data,
             Err(error) => {
                 return failure(
@@ -516,7 +519,7 @@ pub extern "system" fn Java_org_blackbox_core_BlackBoxNative_nativePublish(
             Some(engine) => engine,
             None => return failure(env, "not_found", "invalid handle"),
         };
-        match engine.publish(&name, data, &keywords, discoverable != 0) {
+        match engine.publish(&name, data.to_vec(), &keywords, discoverable != 0) {
             Ok(publication) => {
                 let payload = serde_json::json!({ "ok": true, "publication": publication });
                 to_java_string(env, &payload.to_string())

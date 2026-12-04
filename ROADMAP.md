@@ -14,7 +14,10 @@ content used to learn the machine that serves it; a route no longer carries
 that address, and item 1.1 below says what is closed and what the directory
 still knows.  The directory used to accept a route from anybody who could
 seal a blob; a route costs a ticket and the work that answers it now, and
-item 1.2 below says what that prices and what it does not.*
+item 1.2 below says what that prices and what it does not.  A seeding node
+holds a whole content in its memory in the clear; every copy of it that the
+client makes is wiped now, and item 1.5 below says what that leaves and what
+it does not.*
 
 Two rules decide the order of every item below.
 
@@ -347,22 +350,48 @@ block buffers; an oversized reconstructed chunk has its discarded tail wiped.
 Export buffers are also wiped after use, but the exported file is intentionally
 cleartext.
 
-**What it needs.**  Identify and protect remaining copies across the wire,
-transport, providers and caller-owned data; release them as soon as their
-ownership permits. Wiping selected buffers cannot protect live data, other
-copies (including allocator or serialization copies), swap, crash dumps
-already taken, or memory outside the process.
+The **payload of a seeded content** is guarded now as well, and that is the
+largest of the remaining copies: a node that seeds holds the whole of a
+content in the clear, and it used to hold it in a plain `Vec<u8>` that walked
+out of scope and left its bytes in a freed allocation.  It is a
+[`SeedPayload`] now.  A publication keeps the copy that the store of the served
+contents holds under the guard, and the buffer that a caller hands to
+`Engine::publish` or to the C ABI and the JNI bridge is guarded for the
+duration of the call, so the path that fails — an announcement that the
+directory refuses, a plan that does not fit — wipes it too.  The copy that a
+serving request makes of a slice is guarded and is not the caller's buffer, and
+a withdrawal, a cancellation and the drop of the engine all wipe the content
+they release.
+
+**What it still needs.**  The rest of the item, unchanged and unclosed: live
+data.  While a node seeds a content, that content is in its memory in the
+clear, and a process dump of a seeding node holds it — no wipe of a copy that
+has already been released changes that, and the guard does not pretend to.
+The same holds for the cleartext of a transfer while it is in flight, for the
+allocator and serialization copies that a `Vec` makes on its own, for swap, and
+for a dump that was taken before the wipe ran.  What is left to do is to move
+the seed out of the memory rather than to wipe it faster: a seeded content that
+is read from the blinded store chunk by chunk, and a transfer that writes each
+chunk before the next arrives, would leave no whole content in the process at
+all.  That is a change of the shape of the store and of the serving path, not a
+wipe, and it is the part of this item that is open.
 
 **How it is proved.**  Focused regressions inspect owned buffers immediately
 after the wipe and before deallocation, including partial serving and compact
 decoding errors, failed delivery and responses abandoned in the channel. The
 descriptor and shard regressions exercise unexpected chunk responses through
 the simulated overlay; storage tests check keystream compatibility and the
-truncated-tail wipe. Metadata serialization and malformed-journal tests
-check format compatibility and error behavior, not the memory contents after
-drop. These tests do not inspect all process memory or establish that a
-transfer leaves no plaintext behind. A broader
-memory-forensics regression remains future work.
+truncated-tail wipe. For the payload of a seed,
+`engine::tests::the_payload_of_a_seed_is_wiped_when_the_last_copy_is_dropped`
+watches the allocation between the wipe and the free for a served slice, the
+payload itself and the payload of a withdrawn content, and
+`engine::tests::a_seeded_payload_is_never_printed` proves that a payload cannot
+reach a log line through a formatting call.  Metadata serialization and
+malformed-journal tests check format compatibility and error behavior, not the
+memory contents after drop.  These tests do not inspect all process memory or
+establish that a transfer leaves no plaintext behind, and the residue above is
+the reason: a memory-forensics regression over the whole process is still the
+work this item needs.
 
 ### 1.6 The discovery plane needs two operators
 
