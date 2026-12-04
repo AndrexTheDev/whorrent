@@ -3642,6 +3642,16 @@ mod tests {
             hits.iter().all(|hit| hit.magnet != withdrawn_hit),
             "a withdrawn content is not a search result: {hits:?}"
         );
+        // A second withdrawal is answered like the first: a directory that
+        // said "there was nothing to withdraw" would be an oracle for who
+        // announced what, and of two publishers that both withdraw, each one
+        // would learn something about the other.  The second answer is asked
+        // before a client joins, because the pump of a joined engine moves
+        // the same nodes and this test is not about the pair of pumps.
+        assert!(engine
+            .withdraw(content_id)
+            .expect("a repeated withdrawal answers the directory"));
+
         // The link says what happened, and it says it plainly: a client that
         // waited for a provider would wait for nobody.  A second engine is a
         // client that never published anything and only holds the link.
@@ -3657,13 +3667,6 @@ mod tests {
             error.to_string().contains("withdrawn"),
             "unexpected error: {error}"
         );
-        // A second withdrawal is answered like the first: a directory that
-        // said "there was nothing to withdraw" would be an oracle for who
-        // announced what, and of two publishers that both withdraw, each one
-        // would learn something about the other.
-        assert!(engine
-            .withdraw(content_id)
-            .expect("a repeated withdrawal answers the directory"));
     }
 
     #[test]

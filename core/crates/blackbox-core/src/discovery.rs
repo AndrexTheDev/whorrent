@@ -3674,7 +3674,7 @@ mod tests {
         let demo = demo_db();
         let handler = Arc::new(ShardHandler::new(demo.clone()));
         let other = Arc::new(ShardHandler::new(demo));
-        let mut left = DiscoveryClient::new(
+        let left = DiscoveryClient::new(
             DiscoveryMode::SplitPir,
             vec![handler.clone(), other.clone()],
             [31u8; 32],
