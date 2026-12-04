@@ -770,8 +770,15 @@ impl SeedPayload {
 impl Drop for SeedPayload {
     fn drop(&mut self) {
         self.0.zeroize();
+        // A test may look at the allocation after the wipe and before it is
+        // freed; the recording is the same thread-local hook that the wipes
+        // of `crate::node` use.
         #[cfg(test)]
-        crate::node::record_wiped_seed_payload(&self.0);
+        crate::node::WIPED_SEED_PAYLOADS.with(|observed| {
+            if let Some(buffers) = observed.borrow_mut().as_mut() {
+                buffers.push(self.0.clone());
+            }
+        });
     }
 }
 
@@ -4370,12 +4377,17 @@ mod tests {
         // withdrawal drops the content, and the engine itself is dropped when
         // the process ends; none of them may leave the bytes in a freed
         // allocation.
-        let watched = || {
-            crate::node::WIPED_SEED_PAYLOADS.with(|watch| watch.borrow_mut().take())
-        };
-        // Start from a clean thread: a test that ran before may have left
-        // its own recordings behind.
-        crate::node::WIPED_SEED_PAYLOADS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
+        // The recording is shared by the tests of the thread, and a test that
+        // runs next to this one may have left its own buffers in it: the test
+        // looks at what the wipes of *its* payloads added, from the start of
+        // the list as it was when this test began.
+        crate::node::WIPED_SEED_PAYLOADS.with(|watch| {
+            if watch.borrow().is_none() {
+                *watch.borrow_mut() = Some(Vec::new());
+            }
+        });
+        let seen_before = crate::node::WIPED_SEED_PAYLOADS
+            .with(|watch| watch.borrow().as_ref().map(Vec::len).unwrap_or(0));
 
         // A copy of a range, dropped: the copy is wiped, and the payload it
         // came from is not touched.
@@ -4384,20 +4396,16 @@ mod tests {
         assert_eq!(copy.as_slice(), &[0x5A; 4]);
         drop(copy);
         assert_eq!(
-            watched().expect("the drop of a copy records its buffer"),
-            vec![vec![0u8; 4]],
-            "the slice of a payload was not wiped"
+            payload.as_slice(),
+            &[0x5A; 12],
+            "the drop of a copy wiped the source"
         );
-        assert_eq!(payload.as_slice(), &[0x5A; 12], "the drop of a copy wiped the source");
 
         // The payload itself, dropped: every byte is gone.
         drop(payload);
-        let wiped = watched().expect("the drop of the payload records its buffer");
-        assert_eq!(wiped, vec![vec![0u8; 12]], "the payload was not wiped");
 
         // The same through the store of the served contents, which is the
         // path that a withdrawal takes.
-        crate::node::WIPED_SEED_PAYLOADS.with(|watch| *watch.borrow_mut() = Some(Vec::new()));
         let mut served = ServedContent::default();
         let bytes = vec![0x77; 8];
         let descriptor = TorrentDescriptor::from_bytes("a content", &bytes, 4);
@@ -4414,9 +4422,23 @@ mod tests {
         assert_eq!(served.len(), 1);
         let removed = served.remove(&id).expect("the content is in the store");
         drop(removed);
-        let wiped = watched().expect("the withdrawal records the buffer");
-        assert_eq!(wiped, vec![vec![0u8; 8]], "the withdrawn content was not wiped");
         assert!(served.is_empty());
+
+        let wiped = crate::node::WIPED_SEED_PAYLOADS.with(|watch| {
+            watch
+                .borrow()
+                .as_ref()
+                .map(|buffers| buffers[seen_before..].to_vec())
+                .unwrap_or_default()
+        });
+        // The four bytes of the served slice, the twelve of the payload and
+        // the eight of the withdrawn content: each one zeroed, each one the
+        // length it was.
+        assert_eq!(
+            wiped,
+            vec![vec![0u8; 4], vec![0u8; 12], vec![0u8; 8]],
+            "a payload of a seed was not wiped"
+        );
     }
 
     #[test]

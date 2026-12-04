@@ -714,25 +714,6 @@ thread_local! {
     pub(crate) static WIPED_SEED_PAYLOADS: std::cell::RefCell<Option<Vec<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Record the bytes that a dropped payload of a seed left behind.
-///
-/// This is called by the drop of [`crate::engine::SeedPayload`], which lives in
-/// another module: it is the seam that lets a regression look at the
-/// allocation after the wipe and before it is freed.
-#[cfg(test)]
-pub(crate) fn record_wiped_seed_payload(data: &[u8]) {
-    WIPED_SEED_PAYLOADS.with(|observed| {
-        if let Some(buffers) = observed.borrow_mut().as_mut() {
-            buffers.push(data.to_vec());
-        }
-    });
-}
-
-/// A hook for the builds that are not tests: nothing is recorded.
-#[cfg(not(test))]
-#[inline]
-pub(crate) fn record_wiped_seed_payload(_data: &[u8]) {}
-
 fn wipe_chunk(data: &mut [u8]) {
     data.zeroize();
     #[cfg(test)]
