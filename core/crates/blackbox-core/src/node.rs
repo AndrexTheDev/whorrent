@@ -906,6 +906,17 @@ pub fn route_work_digest(
     digest
 }
 
+/// The next identifier of a publisher that is grinding for the work of a ticket.
+///
+/// The chain is as unpredictable as the first link of it, and the first link is
+/// drawn from the operating system, so a publisher grinds a chain and reads the
+/// entropy once (roadmap item 1.2).
+pub fn next_route_id(route_id: &[u8; 32]) -> [u8; 32] {
+    let mut next = [0u8; 32];
+    next.copy_from_slice(&crate::crypto::sha3_512(route_id)[..32]);
+    next
+}
+
 /// How many identifiers a publisher may try before it calls the work hopeless.
 ///
 /// The expected number of tries is `2^bits`, and the bound is a factor above it
@@ -1436,7 +1447,7 @@ pub struct Node {
     /// spent when a route is published with it, and it is dropped when it is
     /// too old, so a captured ticket is not a ticket for later and the memory
     /// of the directory does not grow without a bound (roadmap item 1.2).
-    pub directory_challenges: Mutex<HashMap<[u8; 32], IssuedChallenge>>,
+    directory_challenges: Mutex<HashMap<[u8; 32], IssuedChallenge>>,
     /// Directory role: whether it asks for the work of a ticket at all.
     ///
     /// On in every product build.  The switch exists so that a QA scenario can
@@ -2035,9 +2046,7 @@ impl Node {
             // The chain of identifiers is as unpredictable as its first link,
             // and the first link is drawn from the operating system.  One read
             // of entropy serves the whole search.
-            route_id = crate::crypto::sha3_512(&route_id)[..32]
-                .try_into()
-                .expect("a digest is long enough");
+            route_id = next_route_id(&route_id);
         }
         if !done {
             return Err(Error::Protocol(
@@ -4679,9 +4688,7 @@ mod tests {
         );
         let mut route_id = [31u8; 32];
         while route_carries_work(&ticket, &publisher_public, &route_id, ROUTE_WORK_BITS) {
-            route_id = crate::crypto::sha3_512(&route_id)[..32]
-                .try_into()
-                .expect("a digest is long enough");
+            route_id = next_route_id(&route_id);
         }
         let route = route_of(&publisher, route_id);
         let payload = RequestPayload::PublishRoute {
@@ -4754,9 +4761,8 @@ mod tests {
     /// registry, the quota or the ownership of a route should not pay for the
     /// work on every call, and the work itself has its own tests below.
     fn issue_ticket(directory: &Node, publisher: &[u8; 32]) -> [u8; 32] {
-        let challenge = crate::crypto::sha3_512(publisher)[..32]
-            .try_into()
-            .expect("a digest is long enough");
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&crate::crypto::sha3_512(publisher)[..32]);
         let mut ticket = challenge;
         // Two tickets of the same publisher differ, so a test can issue one
         // per route.
@@ -4800,9 +4806,7 @@ mod tests {
             if route_carries_work(&ticket, publisher, &route_id, bits) {
                 return (ticket, route_id);
             }
-            route_id = crate::crypto::sha3_512(&route_id)[..32]
-                .try_into()
-                .expect("a digest is long enough");
+            route_id = next_route_id(&route_id);
         }
     }
 

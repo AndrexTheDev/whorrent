@@ -1083,9 +1083,7 @@ fn ground_route_id(
     let mut hashes = 0u64;
     while !crate::node::route_carries_work(challenge, publisher, &route_id, bits) {
         hashes += 1;
-        route_id = crate::crypto::sha3_512(&route_id)[..32]
-            .try_into()
-            .expect("a digest is long enough");
+        route_id = crate::node::next_route_id(&route_id);
     }
     (route_id, hashes)
 }
