@@ -469,6 +469,15 @@ pub enum ResponsePayload {
         /// The public alias that the publisher claimed for it.
         #[serde(default)]
         alias: Option<[u8; crate::torrent::ALIAS_LEN]>,
+        /// The route under which the publisher serves the content.
+        ///
+        /// The route is the first source of the content: a magnet link that
+        /// came out of a blind search carries no route, and this is the one
+        /// a client reaches a provider with.  A publisher that announced
+        /// before it published a route announced a route of zeroes, and the
+        /// answer repeats it as it is.
+        #[serde(default)]
+        provider_route: [u8; 32],
     },
     /// The routes that serve a content.
     ///
@@ -4655,7 +4664,7 @@ mod tests {
         // published, an offer for a content the directory does not hold, a
         // duplicate and a list that is full.
         let network = SimNetwork::new([86u8; 32]);
-        let (directory, publisher, client) = build_publishing_trio(&network);
+        let (directory_node, publisher, client) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_named(None, "a seeded documentary");
         let keywords = vec!["seeded".to_string()];
         let content_id = publisher
@@ -4688,7 +4697,7 @@ mod tests {
             .offer_seed(content_id, seed_route)
             .expect("a repeated offer is a no-op");
         assert_eq!(
-            crate::guard::lock(&directory.directory_seeds)
+            crate::guard::lock(&directory_node.directory_seeds)
                 .get(&content_id)
                 .map(|routes| routes.len()),
             Some(1),

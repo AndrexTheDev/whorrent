@@ -831,8 +831,9 @@ pub struct Engine {
     /// Item 3.1: a client that finished a transfer is a second source of
     /// the content.  The record names the plan and the secret; the chunks
     /// are read out of the blinded store, which already holds them under
-    /// the key of that secret.
-    seeds: Mutex<Vec<Seed>>,
+    /// the key of that secret.  The list is shared with the handler of the
+    /// node, which answers the peers out of it.
+    seeds: Arc<Mutex<Vec<Seed>>>,
     /// Known torrents.
     torrents: Mutex<Vec<TorrentEntry>>,
     /// Cache of search results (content id -> slot).
@@ -1250,7 +1251,7 @@ impl Engine {
             discovery,
             store,
             provider: Arc::new(Mutex::new(ServedContent::default())),
-            seeds: Mutex::new(Vec::new()),
+            seeds: Arc::new(Mutex::new(Vec::new())),
             torrents: Mutex::new(Vec::new()),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
@@ -3589,7 +3590,7 @@ impl RequestHandler for SeederHandler {
                 }
             }
             RequestPayload::Chunk { index, proof, .. } => {
-                if let Some(seed) = self.seed_for(index, proof) {
+                if let Some(seed) = self.seed_for(*index, proof) {
                     return seed.handle(_node, _session_key, payload);
                 }
             }
@@ -3776,7 +3777,7 @@ impl RequestHandler for SeedHandler {
                 // The proof is bound to the secret and the content id: a
                 // peer that holds the magnet link can ask, a peer that only
                 // knows the route cannot.
-                for request in std::iter::once(ChunkRequest {
+                for request in std::iter::once(crate::node::ChunkRequest {
                     index: *index,
                     proof: *proof,
                 })
@@ -3838,7 +3839,7 @@ impl RequestHandler for SeedHandler {
                         break;
                     }
                     bytes = total;
-                    chunks.push(ChunkData {
+                    chunks.push(crate::node::ChunkData {
                         index: wanted,
                         data: data.to_vec(),
                     });
