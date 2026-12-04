@@ -2683,6 +2683,16 @@ impl Engine {
                             entry.status.state = TorrentStateKind::Seeding;
                             match (&entry.descriptor, entry.storage_key) {
                                 (Some(descriptor), Some(_)) => {
+                                    // The offer is counted as made before it
+                                    // is made.  The requests of the offer
+                                    // move the nodes of the overlay, and one
+                                    // of the nodes that are moved answers the
+                                    // round that this transfer would run
+                                    // next: without the flag the offer that
+                                    // is still on its way would be made
+                                    // again by that reentered round, which
+                                    // is a recursion and not an offer.
+                                    entry.seeded = true;
                                     Some((descriptor.clone(), entry.magnet.secret))
                                 }
                                 _ => None,
@@ -2698,12 +2708,13 @@ impl Engine {
                 if let Some((descriptor, secret)) = offer {
                     // A failure of the offer is not a failure of the
                     // transfer: the client holds the bytes, it only cannot
-                    // be named as a source yet.  The next round tries again.
-                    if self.offer_seed(&descriptor, &secret).is_ok() {
-                        let mut torrents = crate::guard::lock(&self.torrents);
-                        if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-                            entry.seeded = true;
-                        }
+                    // be named as a source yet.  The round that is not a
+                    // round of a new transfer tries again, the flag is
+                    // cleared for the attempt so that the next round does.
+                    let offered = self.offer_seed(&descriptor, &secret);
+                    let mut torrents = crate::guard::lock(&self.torrents);
+                    if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
+                        entry.seeded = offered.is_ok();
                     }
                 }
                 continue;
