@@ -89,9 +89,25 @@ from.
 the sender answers to a point that the receiver keeps to itself, and the
 route ends at the rendezvous and not at the receiver.
 
-**How it is proved.**  A new adversarial scenario that watches the
-directory and the index for the address of the receiver, and the
-`liveness_leak` scenario extended to the rendezvous: the client never
+**What it is now.**  Nothing of the route format changed: the exit of the
+route is still the receiver.  What changed is that the gap is a number
+instead of a sentence.  `sim::scenario_receiver_of_a_route` is the twelfth
+scenario of the self test: it fetches the route of the provider the way a
+client does and reads the two facts that the rendezvous point has to make
+false - the exit of the route is the address of the provider, and the
+packets of the client go to that address.  It appears in the report that the
+console and the application show, next to the scenarios that pass because a
+gap is closed.
+
+The scenario passes *today because the gap is there*, which is the opposite
+of what a green self test usually means.  `sim::tests::the_receiver_of_a_route_was_visible`
+is the snapshot that says so: when the rendezvous point lands, the scenario
+starts to fail and that test is the one that gets rewritten.  A reader of
+the report is told which of the twelve measure a gap that is open - the
+roadmap is that list, and this entry is the first one of it.
+
+**How it is proved.**  The scenario above, and the `liveness_leak` scenario
+extended to the rendezvous once the route ends at one: the client never
 contacts the destination directly.
 
 ### 1.2 The directory accepts a route from everybody
