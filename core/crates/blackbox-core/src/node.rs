@@ -4252,6 +4252,33 @@ mod tests {
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
     }
 
+    /// A small overlay where a sender can fetch a route from a directory: the
+    /// three nodes know each other and the directory knows itself, and a pump
+    /// moves the packets while the request waits.
+    fn build_route_overlay(network: &SimNetwork) -> (Arc<Node>, Arc<Node>, Arc<Node>) {
+        let directory = build_node(network, 61);
+        let publisher = build_node(network, 62);
+        let sender = build_node(network, 63);
+        // The directory is a node that knows itself, so a request addressed to
+        // it is a request over one hop, and the sender can reach it.
+        for node in [&directory, &publisher, &sender] {
+            node.set_directory(directory.identity.info.clone());
+            for other in [&directory, &publisher, &sender] {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+        let handles = vec![directory.clone(), publisher.clone(), sender.clone()];
+        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            for node in &handles {
+                node.poll_once();
+            }
+        });
+        for node in [&directory, &publisher, &sender] {
+            node.set_pump(pump.clone());
+        }
+        (directory, publisher, sender)
+    }
+
     #[test]
     fn a_sender_is_not_handed_the_address_of_the_receiver() {
         // Roadmap item 1.1: the route of a content names the receiver and not
@@ -4259,24 +4286,16 @@ mod tests {
         // the route resolves out of the table that the directory writes, so a
         // sender cannot learn where the machine that holds the content lives,
         // and it cannot write that address into a packet either.
+        //
+        // The route is fetched the way a client fetches it - over the
+        // directory, through `Node::fetch_private_route` - so the test reads
+        // the very route that a client receives.
         let network = SimNetwork::new([8u8; 32]);
-        let directory = build_node(&network, 1);
-        let publisher = build_node(&network, 2);
-        let sender = build_node(&network, 3);
-        let relay = build_node(&network, 4);
-        // The directory knows itself: it is the only node it has to reach, and
-        // that is the hop a sender addresses it over.
-        directory.set_directory(directory.identity.info.clone());
-        sender.set_directory(directory.identity.info.clone());
-        // The sender knows the nodes of the network, the way a client that
-        // refreshed its table does: the address of the receiver is resolved by
-        // the relay, out of a table like this one.
-        for node in [&directory, &publisher, &relay] {
-            sender.add_node(node.identity.info.clone());
-        }
+        let (directory, publisher, sender) = build_route_overlay(&network);
+        let relay = build_node(&network, 64);
+        sender.add_node(relay.identity.info.clone());
 
-        // The publisher publishes a route through a relay, and the sender
-        // fetches it the way a client does.
+        // The publisher publishes a route through a relay.
         let route_id = [21u8; 32];
         let route = PrivateRoute {
             hops: vec![RouteHop::from(&relay.identity.info)],
@@ -4284,14 +4303,15 @@ mod tests {
             route_id,
         };
         let blob = seal_route(&directory, &publisher, &route);
-        let published = directory.handle_request(
-            &[0u8; 32],
-            RequestPayload::PublishRoute {
-                route_id,
-                blob: blob.clone(),
-            },
-        );
-        assert!(published.is_ok(), "the directory takes the route");
+        directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    blob: blob.clone(),
+                },
+            )
+            .expect("the directory takes the route");
 
         let fetched = sender
             .fetch_private_route(route_id)
@@ -4322,20 +4342,16 @@ mod tests {
         // fails if a later build silently drops the address here - the sender
         // would then send a packet nowhere.
         let network = SimNetwork::new([9u8; 32]);
-        let directory = build_node(&network, 1);
-        let publisher = build_node(&network, 2);
-        let sender = build_node(&network, 3);
-        directory.set_directory(directory.identity.info.clone());
-        sender.set_directory(directory.identity.info.clone());
+        let (directory, publisher, sender) = build_route_overlay(&network);
         let route_id = [22u8; 32];
         let route = sample_route(&publisher, route_id);
         let blob = seal_route(&directory, &publisher, &route);
-        assert!(directory
+        directory
             .handle_request(
                 &[0u8; 32],
                 RequestPayload::PublishRoute { route_id, blob },
             )
-            .is_ok());
+            .expect("the directory takes the route");
         let fetched = sender
             .fetch_private_route(route_id)
             .expect("the sender fetches the route");
