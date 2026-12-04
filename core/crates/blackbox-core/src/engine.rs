@@ -5294,13 +5294,18 @@ mod tests {
         engine
             .add_torrent(&hit.magnet_uri)
             .expect("the content is added");
-        // The catalogue of the demonstration is offered by the client of
-        // this engine as well (item 3.1), and the offer is a message of the
-        // overlay like any other: the first round makes it, so the first
-        // round is spent before the count starts.  The count is the one of
-        // the transfer then - the search and the fetch of the descriptor are
-        // messages of their own and are not part of a session of it.
+        // The count is the one of the transfer: the search and the fetch of
+        // the descriptor are messages of their own and are not part of a
+        // session of it.  The first round is a round of its own as well: it
+        // is where the client of this engine offers the catalogue of the
+        // demonstration to the directory (item 3.1), and the offer is not
+        // part of a session of the transfer.
         engine.tick();
+        engine.tick();
+        // A request of a round moves the nodes of the overlay while it waits
+        // for its answer, and the pump of the nodes of this engine does not
+        // ask for a chunk: every frame of the transfer comes from a round
+        // below, and a round of a covered download fills one session.
         let before = engine.node.stats().emitted_frames;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
@@ -5313,7 +5318,7 @@ mod tests {
                 break;
             }
         }
-        let frames = engine.node.stats().emitted_frames - before;
+        let frames = engine.node.stats().emitted_frames.saturating_sub(before);
         engine.shutdown();
         frames
     }
