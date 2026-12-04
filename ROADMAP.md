@@ -9,7 +9,10 @@ to the relays.  The operator of the local network sees the address of the
 client and the first hop, and item 1.9 below is about that gap.  The peer
 that answers a request used to read the identity and the address of the
 client; a request can carry a reply box now, and item 1.10 below is about
-that way home and what it does not cover.*
+that way home and what it does not cover.  A client that downloads a
+content used to learn the machine that serves it; a route no longer carries
+that address, and item 1.1 below says what is closed and what the directory
+still knows.*
 
 Two rules decide the order of every item below.
 
@@ -76,92 +79,59 @@ of them is closed before anything is made more capable.  An item whose
 hole is closed stays in the list with its state written down, so that the
 numbering of the items does not move under the references of the texts.
 
-### 1.1 The receiver of a route is not hidden
+### 1.1 The directory knows which machine serves a content
 
 The private route is sealed to the publisher and to the directory, but the
-directory has to open it to hand it out to a sender, and the exit of the
-route *is* the receiver, with its address and its public key.  The slot of
-the index names the provider as well.  The directory and the index
-therefore know whom they serve, and every sender knows whom it downloads
-from.
+directory has to open it to hand it out to a sender, so the exit of the
+route *is* the receiver, and the directory reads it.  The slot of the index
+names the provider as well.  The directory and the index therefore know
+whom they serve.
 
-**What it needs.**  A rendezvous point instead of the exit of the route:
-the sender answers to a point that the receiver keeps to itself, and the
-route ends at the rendezvous and not at the receiver.
+A sender used to learn that as well: the route it received carried the
+address of the receiver, so every client that downloaded a content knew
+where the machine that holds it lives.  **That half is closed.**  What
+stays is the directory, and that is a real limit: the operator of the
+directory can tell which machine of the overlay serves a content it handed
+out a route for.
 
-**The shape of the fix.**  The route already ends at a relay - that is what
-`safety hops ++ private hops` buy - and the leak is only the *last* hop: the
-sender appends the exit, and the exit carries the address of the machine
-that holds the content.  A fix therefore does not need a new routing scheme:
-the sender has to stop being handed the address, and the relay that ends the
-route has to be the node that sends the last layer on.  Two facts make that
-possible, and both are already true in the code:
+**What is now closed.**  `Node::fetch_private_route` clears the address of
+the exit when a relay stands in front of it, and
+`Node::build_compiled_route_with_safety` clears it again, so a route that a
+caller holds in full - the receiver's own route, one a test built by hand -
+cannot put it back into a path this node sends over.  The route still names
+the receiver: the node id and the public key, because the last layer of the
+path is sealed to it.  The address is what the relay that ends the route
+resolves, and it resolves it out of its own routing table - the table the
+directory writes, not the header the sender writes (item 1.3).  So the
+packet of a sender never names the receiver, and the one packet that does is
+the packet of the last relay.
 
-- a relay never trusts the address of an onion header.  It resolves the next
-  hop in its own routing table, which the directory writes (item 1.3), so a
-  hop that carries a node id and no address is a hop the relay can still
-  deliver to;
-- the routing table of every node holds the receiver, because the directory
-  announced it when the node joined.
+**What is still open.**  The directory, as above: the blob of a route still
+opens into a route whose exit names the machine, and the directory opens it.
+Closing that needs a route whose opened form does not name its last hop,
+which changes `PrivateRoute` and every place that compares the exit.  Two
+smaller residues are named rather than hidden: a route whose first hop
+already is the receiver - a receiver that picked the sender as its only
+relay, or a `private_hops` of zero with no safety hop left - has no relay to
+hand the layer over, and the sender still addresses the receiver there; and
+the relay that ends a route learns the address of the receiver, which the
+directory told it anyway when the receiver joined.  Hiding the receiver from
+the *answering peer* is a different half, and it is item 1.10, which the
+reply box closes.
 
-So the increment is: `CompiledRoute::hops()` carries the node id and the
-public key of the receiver but no address when a relay stands in front of it,
-and the last relay of the route forwards the layer it opened to the address of
-the directory's table.  The packet of the sender then never names the
-receiver; the packet of the last relay does, and that relay is the one node
-that would have learned it anyway.
-
-**What the increment does not do.**  It hides the receiver from the *sender*,
-which is the half that makes every leecher know the address of every seeder.
-It does not hide the receiver from the directory, which still opens the
-route to hand it out; that is the second half and it needs the blob of the
-route to lose its exit, which changes `PrivateRoute` and every place that
-compares the exit.  A route whose first hop already is the receiver - a
-receiver that picked the sender as its only relay, or a `private_hops` of
-zero with no safety hop left - has no relay to hand the layer over, and the
-sender still addresses the receiver directly; the scenario reports that case
-as the residue it is.
-
-**What is now closed.**  The first half, and the half that matters most: a
-sender is no longer handed the address of the machine that holds the
-content.  The route of a content still names the receiver - the node id and
-the public key, because the path has to end at it - and it no longer carries
-the address of the receiver.  `Node::fetch_private_route` clears the address
-of the exit when the route has a relay in front of it, and
-`Node::build_compiled_route_with_safety` clears it as well, so a route that a
-caller holds in full cannot put it back into the path.  The relay that ends
-the route forwards the layer by the node id of its header and takes the
-address from its own routing table, which is the table that the directory
-writes (item 1.3): the packet of the sender never names the receiver, and the
-packet of the last relay does.
-
-`sim::scenario_receiver_of_a_route` is the twelfth scenario of the self test,
-and it now measures the closed half: the route that a sender receives does
-not carry the address of the receiver, no packet of the client goes to that
-address, and the content is served all the same.  It appears in the report
-that the console and the application show.
+**How it is proved.**  `sim::scenario_receiver_of_a_route` is the twelfth
+scenario of the self test, and it measures the closed half: the route that a
+sender receives carries no address of the receiver, no packet of the *client*
+reaches that address, and the content is served all the same - the relay
+forwards, so the request arrives.  It appears in the report that the console
+and the application show.
 `sim::tests::the_sender_is_not_handed_the_address_of_the_receiver` is the
 tripwire in the other direction: a build that puts the address back into the
-route of a sender fails there, with the metrics of the scenario.
-
-**What is still open.**  The directory.  It still opens the route to hand it
-out, so it still learns the machine that serves the content, and the metric
-`the_route_carries_the_address_of_the_receiver` of the scenario is where that
-stays visible: it reports `false` now, which says that the sender is not
-handed the address, while the directory still knows.  Hiding the receiver
-from the *answering peer* is a different half and it is item 1.10, which the
-reply box closes.  A route whose first hop already is the receiver - a
-receiver that picked the sender as its only relay - has no relay to hand the
-layer over, and there the sender still addresses the receiver;
-`node::tests::a_route_without_a_relay_is_addressed_by_the_sender` names that
-residue so that nobody can mistake it for closed.
-
-**How it is proved.**  The scenario above and its tripwire, and the node
-regression
-`node::tests::a_compiled_route_does_not_carry_the_address_of_the_receiver`,
-which builds the path a sender sends over and checks that the receiver is
-still named with its node id and its key, that its address is gone, and that
-the first hop of the path is the relay and not the receiver.
+route of a sender fails there, with the metrics of the scenario.  The node
+regressions
+`node::tests::a_compiled_route_does_not_carry_the_address_of_the_receiver`
+and `node::tests::a_route_without_a_relay_is_addressed_by_the_sender` prove
+the same two facts without a network, so the residue is pinned as well.
 
 ### 1.2 The directory accepts a route from everybody
 
@@ -430,8 +400,9 @@ project.  The *statement* is made: the README and the interface of the
 client name the operator of the local network as an observer that the
 client does not hide.  The peer that answers a request is named next to it:
 a reply box keeps its identity out of the request, but the peer still learns
-where the answer has to wait and when it leaves (item 1.10).  The checker requires both surfaces to name the observers, so the
-statement cannot be dropped silently. The direct `UdpNet::bind` now refuses
+where the answer has to wait and when it leaves (item 1.10).  The checker
+requires both surfaces to name the observers, so the statement cannot be
+dropped silently. The direct `UdpNet::bind` now refuses
 by default; `bind_allowing_direct_ip_exposure` explicitly permits a direct
 socket, whose packets expose the source IP to the next hop. `net::resolve`
 accepts IP literals only; `resolve_allowing_local_dns` explicitly permits
