@@ -4576,9 +4576,29 @@ mod tests {
         assert!(route_carries_work(&challenge, &publisher, &route_id, bits));
         assert!(!route_carries_work(&challenge, &publisher, &route_id, bits + 1));
         // The work is bound to the ticket and to the publisher: the same id
-        // under another ticket, or of another publisher, carries nothing.
-        assert!(!route_carries_work(&[8u8; 32], &publisher, &route_id, bits));
-        assert!(!route_carries_work(&challenge, &[10u8; 32], &route_id, bits));
+        // under another ticket, or of another publisher, almost never carries
+        // the same number of zeros.  It is a digest, not a rule, so the test
+        // asks for a small amount of work and counts: a different ticket or a
+        // different key answers it about one time in eight.
+        let small = 3u32;
+        let mut bound_ticket = 0usize;
+        let mut bound_publisher = 0usize;
+        for index in 0..64u8 {
+            let mut other_ticket = challenge;
+            other_ticket[0] = index;
+            let mut other_publisher = publisher;
+            other_publisher[0] = index;
+            if route_carries_work(&other_ticket, &publisher, &route_id, small) {
+                bound_ticket += 1;
+            }
+            if route_carries_work(&challenge, &other_publisher, &route_id, small) {
+                bound_publisher += 1;
+            }
+        }
+        assert!(
+            bound_ticket < 32 && bound_publisher < 32,
+            "a route id carries the work of any ticket and of any key: {bound_ticket} and {bound_publisher} of 64"
+        );
         // The digest is as long as a digest of the house is.
         assert_eq!(
             route_work_digest(&challenge, &publisher, &route_id).len(),
@@ -4594,6 +4614,7 @@ mod tests {
         // route of another.
         let network = SimNetwork::new([6u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
         let publisher = publisher_key(3);
         let client = publisher_key(4);
         let publisher_public = publisher.public();
@@ -4676,6 +4697,7 @@ mod tests {
         // spent by the attempt, and the registry is not touched.
         let network = SimNetwork::new([7u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
         let publisher = publisher_key(5);
         let publisher_public = publisher.public();
         // The ticket asks for real work, and the identifier is chosen so that
@@ -4719,6 +4741,8 @@ mod tests {
         // and the number of the live ones is bounded.
         let network = SimNetwork::new([8u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+        let now = directory.net.now_ms();
         {
             let mut issued = directory.directory_challenges.lock().unwrap();
             for index in 0..(MAX_ISSUED_CHALLENGES + 16) {
@@ -4730,7 +4754,9 @@ mod tests {
                     IssuedChallenge {
                         publisher: [2u8; 32],
                         bits: ROUTE_WORK_BITS,
-                        issued_at: 0,
+                        // Fresh, so that the bound of the count is what is
+                        // tested and not the bound of the age.
+                        issued_at: now,
                     },
                 );
             }
@@ -4995,6 +5021,7 @@ mod tests {
         // through it, so it must never be picked as a hop.
         let network = SimNetwork::new([7u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
         let client = build_node(&network, 2);
         let provider = build_node(&network, 3);
         client.set_directory(directory.identity.info.clone());
@@ -5039,6 +5066,7 @@ mod tests {
         let network = SimNetwork::new([6u8; 32]);
         let directory = build_node(&network, 1);
         directory.set_directory(directory.identity.info.clone());
+        directory.set_directory(directory.identity.info.clone());
 
         // Many publishers fill the registry.  A single publisher may not do
         // it alone, that is the point of the per publisher limit.
@@ -5076,6 +5104,7 @@ mod tests {
         // out of the registry.
         let network = SimNetwork::new([8u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
         directory.set_directory(directory.identity.info.clone());
 
         let flood = publisher_key(1);

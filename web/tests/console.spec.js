@@ -191,7 +191,7 @@ test.describe('BlackBox core in the browser', () => {
         await expect(scenarios.nth(2)).toContainText('Liveness ping leak');
         await expect(scenarios.nth(3)).toContainText('Padding and frame inspection');
         await expect(scenarios.nth(4)).toContainText('Descriptor substitution by a malicious provider');
-        await expect(scenarios.nth(5)).toContainText('A publisher that floods the directory');
+        await expect(scenarios.nth(5)).toContainText('An authenticated flood of routes');
         await expect(scenarios.nth(6)).toContainText('A peer that knows the route but not the secret');
         await expect(scenarios.nth(7)).toContainText('A peer that asks for a huge reply path');
         await expect(scenarios.nth(8)).toContainText('A relay that is used to reach a host of the network');
