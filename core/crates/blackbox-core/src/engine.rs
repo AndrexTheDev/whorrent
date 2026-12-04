@@ -5319,15 +5319,13 @@ mod tests {
         }
         let stats = engine.node.stats();
         engine.shutdown();
-        // The frames of the round that carried the transfer, as text: a test
-        // that compares the counts of two downloads has to be able to read
-        // what the round contained when it fails.
+        let frames = stats.emitted_frames.saturating_sub(before);
+        // What the round that carried the transfer contained, as text: a
+        // test that compares the counts of two downloads can read it when it
+        // fails on a count that does not land on the grid.
         eprintln!(
-            "frames of {name}: emitted {}, cover {}, sessions {}, received {}",
-            stats.emitted_frames.saturating_sub(before),
-            stats.cover_frames_sent,
-            stats.emitted_frames,
-            stats.packets_received
+            "frames of {name}: emitted {frames}, cover {}",
+            stats.cover_frames_sent
         );
         frames
     }
