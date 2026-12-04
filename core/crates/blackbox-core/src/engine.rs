@@ -863,13 +863,15 @@ pub struct Engine {
     search_cache: Mutex<HashMap<[u8; crate::torrent::CONTENT_ID_LEN], IndexSlot>>,
     /// The nodes of the overlay (used by [`Engine::tick`]).
     overlay_nodes: Vec<Arc<Node>>,
-    /// The offers of a seed that the start made and that did not answer.
+    /// The contents that this node is a seed of and that the directory was
+    /// not told about yet.
     ///
-    /// The build of an engine cannot wait for a request of the network: the
-    /// nodes of the overlay are moved by the caller, and the caller is the
-    /// build that is waiting.  An offer that the build made is repeated by
-    /// the first round of the engine.
-    pending_offers: Mutex<Vec<([u8; crate::torrent::CONTENT_ID_LEN], [u8; 32])>>,
+    /// The build of an engine and the round of a transfer cannot wait for a
+    /// request of the network: the nodes of the overlay are moved by the
+    /// caller, so the request would wait for the caller itself.  An offer is
+    /// queued instead and made at the beginning of the next round
+    /// (`make_pending_offers`).
+    pending_offers: Mutex<Vec<[u8; crate::torrent::CONTENT_ID_LEN]>>,
     /// Stop flag.
     stop: Arc<AtomicBool>,
     /// The last forensic audit of the store.
@@ -1305,10 +1307,8 @@ impl Engine {
                 // start that would have to move the nodes that answer it: it
                 // is remembered, and the first round of the engine makes it
                 // (`Engine::tick`).
-                if let Some(route) = provider.private_route() {
-                    crate::guard::lock(&engine.pending_offers)
-                        .push((content.descriptor.info_hash, route.route_id));
-                }
+                crate::guard::lock(&engine.pending_offers)
+                    .push(content.descriptor.info_hash);
                 // The plan was announced above, before the client of the
                 // discovery plane read the shape of the index.
                 crate::guard::lock(&*engine.provider).insert(content);
@@ -1421,6 +1421,28 @@ impl Engine {
         progressed
     }
 
+    /// Record a seed of this node in the list the handler answers from.
+    ///
+    /// The list is what the node serves a peer out of, and a seed is in it
+    /// before the directory is told about the seed: a peer that asks for a
+    /// route that the directory just handed out is answered by this node.
+    fn record_seed(
+        &self,
+        descriptor: &TorrentDescriptor,
+        secret: &[u8; crate::torrent::SECRET_LEN],
+        route: [u8; 32],
+    ) {
+        let descriptor_id = crate::torrent::descriptor_id(descriptor);
+        let mut seeds = crate::guard::lock(&self.seeds);
+        seeds.retain(|seed| seed.descriptor_id != descriptor_id);
+        seeds.push(Seed {
+            content_id: descriptor.info_hash,
+            descriptor_id,
+            secret: *secret,
+            route: Some(route),
+        });
+    }
+
     /// Offer the seeds that the start of the engine could not offer.
     ///
     /// The build of an engine announces the catalogue of the demonstration,
@@ -1429,16 +1451,58 @@ impl Engine {
     /// offers are remembered and made here, in the first round of the
     /// engine, which is where every other node of the overlay is moved.
     fn make_pending_offers(&self) {
-        let pending: Vec<([u8; crate::torrent::CONTENT_ID_LEN], [u8; 32])> =
+        let pending: Vec<[u8; crate::torrent::CONTENT_ID_LEN]> =
             crate::guard::lock(&self.pending_offers).drain(..).collect();
-        let mut again = Vec::new();
-        for (content_id, route) in pending {
-            if self.node.offer_seed(content_id, route).is_err() {
-                again.push((content_id, route));
-            }
-        }
-        if !again.is_empty() {
-            crate::guard::lock(&self.pending_offers).extend(again);
+        for content_id in pending {
+            // The plan and the secret are the ones of the transfer: a seed
+            // is a content that this node holds, and the transfer is where
+            // the client keeps what it checked.
+            let held = {
+                let torrents = crate::guard::lock(&self.torrents);
+                let from_transfer = torrents
+                    .iter()
+                    .find(|item| item.magnet.info_hash == content_id)
+                    .and_then(|item| {
+                        item.descriptor.clone().map(|descriptor| (descriptor, item.magnet.secret))
+                    });
+                from_transfer.or_else(|| {
+                    // A content that this node published is a seed of it as
+                    // well, and a publication is not a transfer of the
+                    // client: the plan and the secret are the ones of the
+                    // served content.
+                    let served = crate::guard::lock(&*self.provider);
+                    served.get(&content_id).map(|content| {
+                        (content.descriptor.clone(), content.magnet.secret)
+                    })
+                })
+            };
+            let (descriptor, secret) = match held {
+                Some(held) => held,
+                None => continue,
+            };
+            // The route of the seed: the node of this engine publishes one,
+            // the way a publisher does, and a peer reaches the seed over it.
+            // A node that already has a route is named as a source under it -
+            // the route of a node is what its own publications travel with,
+            // and a second route of the same node would only make the
+            // directory hold two.
+            let route = match self.node.private_route() {
+                Some(route) => route,
+                None => match self
+                    .node
+                    .publish_private_route(self.config.privacy.private_hops())
+                {
+                    Ok(route) => route,
+                    Err(_) => continue,
+                },
+            };
+            // The seed answers before the directory names it.
+            self.record_seed(&descriptor, &secret, route.route_id);
+            // An offer that the directory refuses is not queued again: a
+            // content that the directory does not hold is not offered by its
+            // seed, and the next round of the transfer asks again if the
+            // content becomes one.
+            let _ = self.node.offer_seed(content_id, route.route_id);
         }
     }
 
@@ -2604,54 +2668,15 @@ impl Engine {
     /// therefore recorded and served - the holder of a magnet link reaches
     /// it - but it is not offered to the directory, because the directory
     /// would have no plan to hand out with it.
-    fn offer_seed(
-        &self,
-        descriptor: &TorrentDescriptor,
-        secret: &[u8; crate::torrent::SECRET_LEN],
-    ) -> Result<()> {
-        let descriptor_id = crate::torrent::descriptor_id(descriptor);
-        // A content that the directory does not hold is not offered: a seed
-        // cannot be the first announcer of a content, because it does not
-        // decide the plan that the content id stands for, and a peer that
-        // never learned a route of this node could not reach it anyway.  The
-        // question is asked before a route is published, so a client that
-        // downloaded a content of a deployment without a directory spends no
-        // route on it.
-        if self.node.fetch_descriptor(descriptor.info_hash).is_err() {
-            return Ok(());
-        }
-        // The route of the seed: the node of this engine publishes one, the
-        // way a publisher does, and a peer reaches the seed over it.  A node
-        // that already has a route is named as a source under it - the route
-        // of a node is what its own publications travel with, and a second
-        // route of the same node would only make the directory hold two.
-        let route = match self.node.private_route() {
-            Some(route) => route,
-            None => self
-                .node
-                .publish_private_route(self.config.privacy.private_hops())?,
-        };
-        // The seed answers before the directory names it.
-        {
-            let mut seeds = crate::guard::lock(&self.seeds);
-            seeds.retain(|seed| seed.descriptor_id != descriptor_id);
-            seeds.push(Seed {
-                content_id: descriptor.info_hash,
-                descriptor_id,
-                secret: *secret,
-                route: Some(route.route_id),
-            });
-        }
-        // The offer is asked with a timeout of its own and not with the
-        // timeout of a request of a round.  The requests of the offer move
-        // the nodes of the overlay, and one of the nodes that are moved can
-        // answer the round of the transfer that is being counted: the offer
-        // then waits while the round that waits for it runs.  A short bound
-        // turns that into an offer that is repeated by the next round
-        // instead of a round that is held for the whole timeout.
-        self.node
-            .offer_seed_with_timeout(descriptor.info_hash, route.route_id, OFFER_TIMEOUT)
-            .map_err(|error| Error::Protocol(format!("the seed is not named yet: {error}")))?;
+    ///
+    /// Nothing of this is done here: the content is queued, and the
+    /// beginning of the next round does the three parts
+    /// (`make_pending_offers`).  A request of the overlay is answered by the
+    /// nodes that this engine moves, so a round that waited for its own
+    /// offer would wait for itself - in the browser that is the same thread,
+    /// and the lock of the transfers would be taken twice.
+    fn queue_seed(&self, content_id: [u8; crate::torrent::CONTENT_ID_LEN]) -> Result<()> {
+        crate::guard::lock(&self.pending_offers).push(content_id);
         Ok(())
     }
 
@@ -2761,17 +2786,14 @@ impl Engine {
                             entry.status.state = TorrentStateKind::Seeding;
                             match (&entry.descriptor, entry.storage_key) {
                                 (Some(descriptor), Some(_)) => {
+                                    let content_id = descriptor.info_hash;
                                     // The offer is counted as made before it
-                                    // is made.  The requests of the offer
-                                    // move the nodes of the overlay, and one
-                                    // of the nodes that are moved answers the
-                                    // round that this transfer would run
-                                    // next: without the flag the offer that
-                                    // is still on its way would be made
-                                    // again by that reentered round, which
-                                    // is a recursion and not an offer.
+                                    // is made: the round that runs while the
+                                    // offer is queued (a request of this
+                                    // round moves the nodes of the overlay)
+                                    // must not queue the same content again.
                                     entry.seeded = true;
-                                    Some((descriptor.clone(), entry.magnet.secret))
+                                    Some(content_id)
                                 }
                                 _ => None,
                             }
@@ -2783,17 +2805,12 @@ impl Engine {
                         None => None,
                     }
                 };
-                if let Some((descriptor, secret)) = offer {
+                if let Some(content_id) = offer {
                     // A failure of the offer is not a failure of the
                     // transfer: the client holds the bytes, it only cannot
-                    // be named as a source yet.  The round that is not a
-                    // round of a new transfer tries again, the flag is
-                    // cleared for the attempt so that the next round does.
-                    let offered = self.offer_seed(&descriptor, &secret);
-                    let mut torrents = crate::guard::lock(&self.torrents);
-                    if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-                        entry.seeded = offered.is_ok();
-                    }
+                    // be named as a source yet.  The offer is queued, and the
+                    // beginning of the next round makes it.
+                    let _ = self.queue_seed(content_id);
                 }
                 continue;
             }
@@ -4659,6 +4676,13 @@ mod tests {
             listed[0].state, listed[0].error, listed[0].completed, listed[0].chunk_count
         );
 
+        // The offer of a seed is queued by the round that finished the
+        // transfer, and the beginning of the next round makes it.
+        for _ in 0..8 {
+            publisher.tick();
+            first.tick();
+        }
+
         // The first client offered itself: the directory names the route of
         // its seed next to the one of the publisher, and the route of the
         // seed is the route of the node of the first client.
@@ -4669,10 +4693,6 @@ mod tests {
                 seeds.len(),
             )
         };
-        // The publisher offers its own content as well (the first round of
-        // the engine does it), so the list of the seeds of this node is not
-        // the list of the directory: the client of the first transfer is the
-        // seed that this test is about.
         assert_eq!(seed_count, 1, "the finished transfer is a seed");
         let seed_route = seed_route
             .flatten()
