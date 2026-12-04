@@ -858,7 +858,7 @@ pub struct Engine {
     /// node, which answers the peers out of it.
     seeds: Arc<Mutex<Vec<Seed>>>,
     /// Known torrents.
-    torrents: Mutex<Vec<TorrentEntry>>,
+    torrents: Arc<Mutex<Vec<TorrentEntry>>>,
     /// Cache of search results (content id -> slot).
     search_cache: Mutex<HashMap<[u8; crate::torrent::CONTENT_ID_LEN], IndexSlot>>,
     /// The nodes of the overlay (used by [`Engine::tick`]).
@@ -1282,7 +1282,7 @@ impl Engine {
             store,
             provider: Arc::new(Mutex::new(ServedContent::default())),
             seeds: Arc::new(Mutex::new(Vec::new())),
-            torrents: Mutex::new(Vec::new()),
+            torrents: Arc::new(Mutex::new(Vec::new())),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
             pending_offers: Mutex::new(Vec::new()),
@@ -1298,7 +1298,17 @@ impl Engine {
         // client.
         if let Some((provider, catalogue)) = built {
             if let Some(content) = catalogue {
-                let catalogue_id = content.descriptor.info_hash;
+                // The catalogue of the demonstration is an engine content
+                // like every other one: the node that holds it is a source of
+                // it, and it is offered to the directory as a seed (item
+                // 3.1).  The offer is not made here, because this body is the
+                // start that would have to move the nodes that answer it: it
+                // is remembered, and the first round of the engine makes it
+                // (`Engine::tick`).
+                if let Some(route) = provider.private_route() {
+                    crate::guard::lock(&engine.pending_offers)
+                        .push((content.descriptor.info_hash, route.route_id));
+                }
                 // The plan was announced above, before the client of the
                 // discovery plane read the shape of the index.
                 crate::guard::lock(&*engine.provider).insert(content);
@@ -1326,16 +1336,6 @@ impl Engine {
             },
         }));
 
-
-        // The catalogue of the demonstration is an engine content like
-        // every other one: the node that holds it is a source of it, and it
-        // is offered to the directory as a seed (item 3.1).  The offer is
-        // not made here, because this body is the start that would have to
-        // move the nodes that answer it: it is remembered, and the first
-        // round of the engine makes it (`Engine::tick`).
-        if let Some(route) = client.private_route() {
-            crate::guard::lock(&engine.pending_offers).push((catalogue_id, route.route_id));
-        }
 
         // The transfer worker requests the missing chunks.  The browser build
         // has no threads, there the caller drives the transfers with
