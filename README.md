@@ -1493,7 +1493,7 @@ project:
 
 | | What is next | Why it is next |
 |---|---|---|
-| **1. The promise of the overlay stays true** | the receiver of a route is hidden behind a rendezvous point | the directory, the index and every sender know the receiver today |
+| **1. The promise of the overlay stays true** | the directory hands out a route whose exit it cannot read | a sender no longer learns the receiver, but the directory still reads the machine that serves a content |
 | | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
 | | the reply path ends at a rendezvous point | the peer that answers reads the identity and the address of the sender today |
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
