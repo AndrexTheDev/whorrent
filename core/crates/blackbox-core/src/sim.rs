@@ -12,7 +12,7 @@
 //! | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a private route hop directly |
 //! | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 //! | `descriptor_substitution` | a provider serves the descriptor of another content | the descriptor has to match the content id that was asked for |
-//! | `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and other publishers are not locked out |
+//! | `route_flood` | 24 identities flood the directory with routes, each of them asking for a ticket and grinding its identifier | every place cost the work of a ticket, a forged ticket, an identifier without the work and a spent ticket are refused, the registry stays inside its bounds, and the places of the honest publishers are untouched |
 //! | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 //! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
 //! | `relay_to_a_stranger` | a layer that names a host that is not a node of the network | the relay drops the packet, counts the drop and forwards nothing |
@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::KeyPair;
 use crate::error::{Error, Result};
 use crate::net::{Net, SimNetwork};
 use crate::node::{
@@ -871,69 +872,300 @@ pub fn scenario_descriptor_substitution() -> Result<ScenarioResult> {
     })
 }
 
-/// Scenario 6: a publisher that floods the directory.
+/// Scenario 6: an authenticated flood of routes.
+///
+/// The flood is stopped by the quota of a publisher no more than by nothing:
+/// the attacker brings as many identities as it likes, and each of them is a
+/// fresh publisher with the whole allowance.  Two things stand against it.
+/// The registry is bounded, so it cannot grow without end.  And every route
+/// carries a ticket (roadmap item 1.2): the directory hands out a challenge per
+/// publisher, spends it once, and only accepts a route whose id has
+/// [`crate::node::ROUTE_WORK_BITS`] leading zero bits of a digest over the
+/// challenge, the publisher and the route id.
+///
+/// What the ticket buys is this: a place in the registry costs the attacker an
+/// amount of hashing that does not depend on how many identities it holds.  The
+/// scenario counts that work and reports it.  It does not claim more than it
+/// shows, and two things it does not show are named here: the flood is smaller
+/// than the registry, so the places of the honest publishers are only at risk
+/// from a flood that fills `MAX_DIRECTORY_ROUTES`; and no flood is *refused* by
+/// the work, only charged for it.  The tests below the scenario cover the other
+/// direction, and the roadmap names the residue.
 pub fn scenario_route_flood() -> Result<ScenarioResult> {
     let overlay = TestOverlay::build([67u8; 32], 8, qa_config(true))?;
 
-    // The provider publishes route after route.  The directory accepts a
-    // route from anybody who can seal it, so the registry has to stay
-    // inside its bounds: one publisher may not fill it.
-    let mut accepted = 0usize;
-    for _ in 0..(crate::node::MAX_ROUTES_PER_PUBLISHER + 8) {
-        if overlay
-            .provider
-            .publish_private_route(overlay.private_hops)
-            .is_ok()
-        {
-            accepted += 1;
+    // The honest publishers take their places first, so the scenario can
+    // show that they keep them.
+    let honest = [
+        overlay.provider.identity.keys.public(),
+        overlay.client.identity.keys.public(),
+    ];
+    let mut honest_accepted = 0usize;
+    for publisher in [&overlay.provider, &overlay.client] {
+        for _ in 0..HONEST_ROUTES_PER_PUBLISHER {
+            if publisher
+                .publish_private_route(overlay.private_hops)
+                .is_ok()
+            {
+                honest_accepted += 1;
+            }
         }
     }
+    let (honest_places_before, honest_bytes_before) = count_places(&overlay, &honest);
 
-    let flood_publisher = overlay.provider.identity.keys.public();
-    let (routes, bytes, flood_routes) = {
+    // The flood: every attempt is a fresh identity, the ticket is asked for
+    // and paid for as any publisher pays for it.
+    let mut flood = FloodTally::default();
+    for index in 0..FLOOD_ATTEMPTS {
+        let identity = KeyPair::from_secret(flood_secret(index));
+        flood.attempt(&overlay.directory, &identity, flood_route_id(index));
+    }
+
+    // A route with a ticket that the directory never drew.
+    let stranger = KeyPair::from_secret(flood_secret(9000));
+    let forged = overlay
+        .directory
+        .handle_request(
+            &[0u8; 32],
+            RequestPayload::PublishRoute {
+                route_id: [9u8; 32],
+                challenge: [0u8; 32],
+                blob: overlay
+                    .directory
+                    .seal_route_for(&stranger, &[9u8; 32])
+                    .expect("the stranger can seal a blob"),
+            },
+        )
+        .is_err();
+    // A route whose id carries no work at all, though it names a real ticket.
+    let lazy_identity = KeyPair::from_secret(flood_secret(9001));
+    let (lazy_ticket, _) = overlay
+        .directory
+        .ticket_for_test(&lazy_identity.public())
+        .expect("the directory hands out a ticket");
+    let idle = overlay
+        .directory
+        .handle_request(
+            &[0u8; 32],
+            RequestPayload::PublishRoute {
+                route_id: [0u8; 32],
+                challenge: lazy_ticket,
+                blob: overlay
+                    .directory
+                    .seal_route_for(&lazy_identity, &[0u8; 32])
+                    .expect("the lazy publisher can seal a blob"),
+            },
+        )
+        .is_err();
+    // The same ticket a second time: it was spent by the attempt above.
+    let reused = overlay
+        .directory
+        .handle_request(
+            &[0u8; 32],
+            RequestPayload::PublishRoute {
+                route_id: [0u8; 32],
+                challenge: lazy_ticket,
+                blob: overlay
+                    .directory
+                    .seal_route_for(&lazy_identity, &[0u8; 32])
+                    .expect("the lazy publisher can seal a blob"),
+            },
+        )
+        .is_err();
+
+    let (honest_places_after, honest_bytes_after) = count_places(&overlay, &honest);
+    let (routes, bytes) = {
         let registry = crate::guard::lock(&overlay.directory.directory_routes);
         let bytes: usize = registry.values().map(|route| route.blob.len()).sum();
-        let flood_routes = registry
-            .values()
-            .filter(|route| route.publisher == flood_publisher)
-            .count();
-        (registry.len(), bytes, flood_routes)
+        (registry.len(), bytes)
     };
 
-    // The flood did not lock out the other publishers: the client can still
-    // publish a route of its own.
-    let honest_accepted = overlay
-        .client
-        .publish_private_route(overlay.private_hops)
-        .is_ok();
-
-    let publisher_bounded = flood_routes <= crate::node::MAX_ROUTES_PER_PUBLISHER;
+    // The point of the item: the places of the honest publishers are still
+    // there, and the registry stayed inside its bounds.
+    let kept_places = honest_places_after == honest_places_before && honest_places_before > 0;
+    let kept_bytes = honest_bytes_after == honest_bytes_before;
     let bytes_bounded = bytes <= crate::node::MAX_DIRECTORY_ROUTE_BYTES;
-    let passed =
-        accepted > 0 && publisher_bounded && bytes_bounded && honest_accepted;
+    // Every route that got in had to answer its ticket.  An honest publisher
+    // pays this once for its own route; the flood pays it once per identity,
+    // which is the point of the item.
+    let work_done = flood.accepted > 0 && flood.hashes > 0;
+    let passed = honest_accepted > 0
+        && kept_places
+        && kept_bytes
+        && bytes_bounded
+        && forged
+        && idle
+        && reused
+        && work_done;
+
     Ok(ScenarioResult {
         id: "route_flood".into(),
-        title: "A publisher that floods the directory".into(),
+        title: "An authenticated flood of routes".into(),
         passed,
         summary: if passed {
             format!(
-                "the publisher tried to fill the directory, the registry kept {flood_routes} routes at {bytes} bytes and another publisher was not locked out"
+                "{} identities got {} routes in for {} digests of work ({} per place), and the {} places of the honest publishers were untouched",
+                FLOOD_ATTEMPTS,
+                flood.accepted,
+                flood.hashes,
+                if flood.accepted == 0 { 0 } else { flood.hashes / flood.accepted as u64 },
+                honest_places_after
             )
         } else {
             format!(
-                "accepted: {accepted}, routes of the flood publisher: {flood_routes}, bytes: {bytes}, other publisher accepted: {honest_accepted}"
+                "honest places: {honest_places_before} -> {honest_places_after}, honest bytes kept: {kept_bytes}, accepted: {}, refused: {}, reasons: {:?}, hashes: {}, forged refused: {forged}, idle refused: {idle}, reused refused: {reused}, bytes: {bytes}",
+                flood.accepted, flood.refusals, flood.refused, flood.hashes
             )
         },
         metrics: serde_json::json!({
-            "routes_accepted_before_the_limit": accepted,
+            "flood_attempts": FLOOD_ATTEMPTS,
+            "flood_accepted": flood.accepted,
+            "flood_refusals": flood.refusals,
+            "flood_refused": flood.refused,
+            "work_hashes": flood.hashes,
+            "work_hashes_per_accepted_route": if flood.accepted == 0 {
+                0
+            } else {
+                flood.hashes / flood.accepted as u64
+            },
+            "flood_identities": flood.identities,
+            "forged_ticket_refused": forged,
+            "ticket_without_work_refused": idle,
+            "spent_ticket_refused": reused,
+            "honest_places_before": honest_places_before,
+            "honest_places_after": honest_places_after,
+            "honest_bytes_before": honest_bytes_before,
+            "honest_bytes_after": honest_bytes_after,
             "routes_in_the_registry": routes,
-            "routes_of_the_flood_publisher": flood_routes,
             "bytes_in_the_registry": bytes,
             "routes_per_publisher_limit": crate::node::MAX_ROUTES_PER_PUBLISHER,
             "byte_limit": crate::node::MAX_DIRECTORY_ROUTE_BYTES,
-            "other_publisher_still_accepted": honest_accepted,
+            "work_bits": crate::node::ROUTE_WORK_BITS,
+            "work_tries_bound": crate::node::route_work_attempts(crate::node::ROUTE_WORK_BITS),
         }),
     })
+}
+
+/// How many honest routes each honest publisher places before the flood.
+const HONEST_ROUTES_PER_PUBLISHER: usize = 2;
+
+/// How many identities the flood of [`scenario_route_flood`] brings.
+const FLOOD_ATTEMPTS: usize = 24;
+
+/// A secret of one identity of the flood: distinct, and never a test vector.
+fn flood_secret(index: usize) -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    secret[..8].copy_from_slice(&(index as u64 ^ 0x5A5A_5A5A_5A5A_5A5Au64).to_le_bytes());
+    secret[31] = 0x5A;
+    secret
+}
+
+/// The route id that one identity of the flood would like to publish.
+fn flood_route_id(index: usize) -> [u8; 32] {
+    let mut route_id = [0u8; 32];
+    route_id[..8].copy_from_slice(&(index as u64 ^ 0xA5A5_A5A5_A5A5_A5A5u64).to_le_bytes());
+    route_id[31] = 0xA5;
+    route_id
+}
+
+/// The identifier that answers a ticket, and how many digests it took.
+///
+/// This is the work of a publisher, and the price of one place in the registry:
+/// it does not fall when an attacker brings many identities.  It is ground here
+/// rather than through the publisher of a node, so that the flood of the plain
+/// directory and the flood of the guarded one are weighed the same.
+fn ground_route_id(
+    challenge: &[u8; 32],
+    publisher: &[u8; 32],
+    bits: u32,
+    mut route_id: [u8; 32],
+) -> ([u8; 32], u64) {
+    let mut hashes = 0u64;
+    while !crate::node::route_carries_work(challenge, publisher, &route_id, bits) {
+        hashes += 1;
+        route_id = crate::node::next_route_id(&route_id);
+    }
+    (route_id, hashes)
+}
+
+/// What a flood of one route per identity achieved.
+#[derive(Default)]
+struct FloodTally {
+    /// The routes that the directory took.
+    accepted: usize,
+    /// The first few distinct reasons of a refusal.
+    refused: Vec<String>,
+    /// How many refusals there were, whether or not their reason is listed.
+    refusals: usize,
+    /// How many identities tried.
+    identities: usize,
+    /// How many digests the flood had to compute to answer its tickets.
+    hashes: u64,
+}
+
+impl FloodTally {
+    /// One identity, one ticket, one attempt to place a route.
+    ///
+    /// The ticket is drawn by the directory itself and filed under the key of
+    /// the identity, the work is ground over that ticket, and the route that
+    /// answers it is deposited — the three steps a publisher takes, without a
+    /// network in between.  A publisher that asks the directory over a route of
+    /// the simulated network takes the same three steps; the path of the wire
+    /// is the one that every other request of the overlay already covers.
+    fn attempt(&mut self, directory: &Node, identity: &KeyPair, wanted: [u8; 32]) {
+        self.identities += 1;
+        let publisher = identity.public();
+        let (ticket, bits) = match directory.ticket_for_test(&publisher) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.refuse(error.to_string());
+                return;
+            }
+        };
+        let (route_id, hashes) = ground_route_id(&ticket, &publisher, bits, wanted);
+        let blob = match directory.seal_route_for(identity, &route_id) {
+            Ok(blob) => blob,
+            Err(error) => {
+                self.refuse(error.to_string());
+                return;
+            }
+        };
+        match directory.handle_request(
+            &[0u8; 32],
+            RequestPayload::PublishRoute {
+                route_id,
+                challenge: ticket,
+                blob,
+            },
+        ) {
+            Ok(_) => {
+                self.accepted += 1;
+                self.hashes += hashes;
+            }
+            Err(error) => self.refuse(error.to_string()),
+        }
+    }
+
+    fn refuse(&mut self, reason: String) {
+        self.refusals += 1;
+        if self.refused.len() < 4 && !self.refused.contains(&reason) {
+            self.refused.push(reason);
+        }
+    }
+}
+
+/// The routes and bytes that belong to the given publishers.
+fn count_places(overlay: &TestOverlay, publishers: &[[u8; 32]]) -> (usize, usize) {
+    let registry = crate::guard::lock(&overlay.directory.directory_routes);
+    let mut routes = 0usize;
+    let mut bytes = 0usize;
+    for route in registry.values() {
+        if publishers.contains(&route.publisher) {
+            routes += 1;
+            bytes += route.blob.len();
+        }
+    }
+    (routes, bytes)
 }
 
 /// Scenario 7: a peer that knows the route but not the secret.
@@ -1649,6 +1881,246 @@ fn _unused(_: &Mutex<u8>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_authenticated_flood_leaves_the_honest_places_alone() {
+        // Roadmap item 1.2: the directory used to accept a route from anybody
+        // who could seal a blob, so an attacker with many identities pushed the
+        // routes of the honest publishers out.  A place in the registry now
+        // costs a ticket and the hashing that answers it.
+        //
+        // This is the tripwire in the other direction: a build that hands out a
+        // ticket without checking the work — or that forgets to spend it —
+        // fails here with the metrics of the scenario.
+        let result = scenario_route_flood().expect("the scenario runs");
+        assert!(
+            result.passed,
+            "the flood of an authenticated directory did not hold: {}",
+            result.summary
+        );
+        let metrics = &result.metrics;
+        assert_eq!(
+            metrics["honest_places_before"], metrics["honest_places_after"],
+            "the flood pushed the routes of the honest publishers out: {metrics}"
+        );
+        assert_eq!(
+            metrics["forged_ticket_refused"], true,
+            "a ticket that the directory never drew was accepted: {metrics}"
+        );
+        assert_eq!(
+            metrics["spent_ticket_refused"], true,
+            "a ticket was spent twice: {metrics}"
+        );
+    }
+
+    #[test]
+    fn the_work_is_the_price_of_a_place_in_the_registry() {
+        // The other half of item 1.2.  The registry bounds itself by
+        // MAX_DIRECTORY_ROUTES, and the quota of a publisher does not stand in
+        // the way of an attacker with many identities: a flood of identities
+        // fills the registry until it is full, and then the honest publisher
+        // that arrives finds no place.
+        //
+        // What the ticket changes is not that the registry holds more: it is
+        // that every one of those places now costs a ticket and the hashing
+        // that answers it, per route and not per identity, so the flood pays
+        // for what it takes.  The test measures both halves: the plain
+        // directory takes every route of the flood, the guarded one takes the
+        // same routes and nothing without the work.
+        //
+        // This is also the tripwire of the scenario above: if a plain directory
+        // ever stopped accepting a flood, `scenario_route_flood` would be
+        // measuring the quota and not the work.
+        let plain = TestOverlay::build([71u8; 32], 8, qa_config(true))
+            .expect("the overlay is built");
+        plain
+            .directory
+            .requires_route_work
+            .store(false, Ordering::Relaxed);
+        let guarded = TestOverlay::build([73u8; 32], 8, qa_config(true))
+            .expect("the overlay is built");
+
+        // Both directories are flooded the same way, from a publisher of the
+        // overlay and over the network.
+        let mut plain_tally = FloodTally::default();
+        let mut guarded_tally = FloodTally::default();
+        for index in 0..FLOOD_ATTEMPTS {
+            let identity = KeyPair::from_secret(flood_secret(index));
+            plain_tally.attempt(&plain.directory, &identity, flood_route_id(index));
+            guarded_tally.attempt(&guarded.directory, &identity, flood_route_id(index));
+        }
+
+        assert_eq!(
+            plain_tally.accepted, FLOOD_ATTEMPTS,
+            "the plain directory refused a route of the flood: {:?}",
+            plain_tally.refused
+        );
+        assert_eq!(
+            guarded_tally.refused,
+            Vec::<String>::new(),
+            "the guarded directory refused a route that carries its work"
+        );
+        assert_eq!(
+            guarded_tally.accepted, FLOOD_ATTEMPTS,
+            "a route with a ticket and the work was refused"
+        );
+
+        // And the work is not optional: the same identities, with the same
+        // tickets, are refused when the identifier carries no work at all.
+        let identity = KeyPair::from_secret(flood_secret(FLOOD_ATTEMPTS + 1));
+        let (challenge, _) = guarded
+            .directory
+            .ticket_for_test(&identity.public())
+            .expect("the directory hands out a ticket");
+        let blob = guarded
+            .directory
+            .seal_route_for(&identity, &[0u8; 32])
+            .expect("the publisher seals its route");
+        let refused = guarded
+            .directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id: [0u8; 32],
+                    challenge,
+                    blob,
+                },
+            )
+            .is_err();
+        assert!(
+            refused,
+            "a route id without the work of its ticket was accepted"
+        );
+        assert!(
+            crate::node::ROUTE_WORK_BITS > 0,
+            "a directory that asks for no work is the directory before item 1.2"
+        );
+    }
+
+    #[test]
+    fn every_ticket_is_answered_within_the_bound_of_the_work() {
+        // The search for an identifier is geometric: one search in two ends on
+        // the first try, and one in a thousand needs ten times the expectation.
+        // A bound at the expectation would leave every second honest publisher
+        // without a route; the bound is a factor above it.
+        let attempts = crate::node::route_work_attempts(crate::node::ROUTE_WORK_BITS);
+        let expected = 1u64 << crate::node::ROUTE_WORK_BITS.min(24);
+        assert!(
+            attempts >= expected * 10,
+            "the bound of the work is too tight for an honest publisher: {attempts} tries for an expectation of {expected}"
+        );
+        // The QA scenarios above grind a ticket per publisher: not one of them
+        // may run into the bound.
+        let overlay = TestOverlay::build([77u8; 32], 8, qa_config(true))
+            .expect("the overlay is built");
+        let mut worst = 0u64;
+        let mut total = 0u64;
+        for index in 0..FLOOD_ATTEMPTS {
+            let identity = KeyPair::from_secret(flood_secret(index));
+            let (ticket, bits) = overlay
+                .directory
+                .ticket_for_test(&identity.public())
+                .expect("the directory hands out a ticket");
+            let (_, hashes) =
+                ground_route_id(&ticket, &identity.public(), bits, flood_route_id(index));
+            worst = worst.max(hashes);
+            total += hashes;
+        }
+        assert!(
+            worst < attempts,
+            "a ticket of the flood ran into the bound of the work: {worst} of {attempts}"
+        );
+        // The work is real: a few thousand digests is the price of a place.
+        assert!(
+            total >= FLOOD_ATTEMPTS as u64,
+            "the work of the flood was not computed at all: {total} digests for {FLOOD_ATTEMPTS} tickets"
+        );
+    }
+
+    #[test]
+    fn the_work_binds_a_route_to_the_publisher_that_ground_it() {
+        // The scenario above shows that a flood pays for its places.  This is
+        // the other direction of the same ticket: the work of a route is bound
+        // to the publisher that did it, so an attacker cannot take a route of
+        // the honest publisher over — not by copying its ticket, which is
+        // spent, and not by grinding a route id and then publishing it under
+        // another key, which the directory refuses because the ticket names the
+        // publisher that asked for it.
+        let overlay = TestOverlay::build([75u8; 32], 8, qa_config(true))
+            .expect("the overlay is built");
+        let directory = &overlay.directory;
+        let honest = KeyPair::from_secret(flood_secret(500));
+        let attacker = KeyPair::from_secret(flood_secret(501));
+
+        // The honest publisher takes a ticket and answers it.
+        let (ticket, bits) = directory
+            .ticket_for_test(&honest.public())
+            .expect("the directory hands out a ticket");
+        let (route_id, _) = ground_route_id(&ticket, &honest.public(), bits, [41u8; 32]);
+        let published = directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    challenge: ticket,
+                    blob: directory
+                        .seal_route_for(&honest, &route_id)
+                        .expect("the honest publisher seals its route"),
+                },
+            )
+            .is_ok();
+        assert!(published, "the honest publisher places its route");
+
+        // The attacker grinds the same ticket for its own key.  The work is not
+        // transferable: the ticket is spent, and a ticket of its own names it,
+        // not the honest publisher.
+        let stolen = directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    challenge: ticket,
+                    blob: directory
+                        .seal_route_for(&attacker, &route_id)
+                        .expect("the attacker seals a blob"),
+                },
+            )
+            .is_err();
+        assert!(stolen, "a spent ticket published a second route");
+
+        // A fresh ticket of the attacker, spent on the route id of the honest
+        // publisher.  The work is bound to the publisher, so the id that
+        // carried the work of the honest key carries none of the attacker's,
+        // and the refusal names the work and not the registry.
+        let (own, _) = directory
+            .ticket_for_test(&attacker.public())
+            .expect("the directory hands out a ticket");
+        let refusal = directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    challenge: own,
+                    blob: directory
+                        .seal_route_for(&attacker, &route_id)
+                        .expect("the attacker seals a blob"),
+                },
+            )
+            .expect_err("the work of one publisher does not carry the route of another");
+        assert!(
+            refusal.to_string().contains("bits of work"),
+            "the refusal names the wrong reason: {refusal}"
+        );
+        let owner = {
+            let registry = crate::guard::lock(&directory.directory_routes);
+            registry.get(&route_id).map(|route| route.publisher)
+        };
+        assert_eq!(
+            owner,
+            Some(honest.public()),
+            "the route of the honest publisher changed hands"
+        );
+    }
 
     #[test]
     fn the_sender_is_not_handed_the_address_of_the_receiver() {

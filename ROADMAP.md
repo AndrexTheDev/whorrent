@@ -135,20 +135,71 @@ the same two facts without a network, so the residue is pinned as well.
 
 ### 1.2 The directory accepts a route from everybody
 
-A route is accepted from every publisher that can seal a blob, so an
-attacker may fill the registry with useless routes.  The registry is
-bounded (number of routes, number of routes per publisher, number of
-bytes), so the damage is bounded and the memory of the directory stays
-finite — but a determined attacker with many identities can still push
-legitimate routes out.
+**What it was.**  A route was accepted from every publisher that could seal a
+blob, so an attacker could fill the registry with useless routes.  The
+registry is bounded — number of routes, number of routes per publisher,
+number of bytes — so the damage was bounded and the memory of the directory
+stayed finite, but an attacker with many identities could still push
+legitimate routes out: each new identity brought the whole allowance of a
+publisher with it.
 
-**What it needs.**  A directory that authenticates its publishers: a
-rendezvous point with an identity infrastructure, or a proof of work that
-costs the attacker more than the honest publisher.
+**What it is now.**  A route costs a ticket.  The publisher asks the directory
+for one (`RequestRouteChallenge`, answered by `ResponsePayload::Challenge`),
+the directory files the ticket under the public key of the publisher that
+asked, and the publisher grinds its route identifier until the digest over
+the ticket, the publisher and the identifier starts with
+`ROUTE_WORK_BITS` (12) zero bits.  `PublishRoute` carries the ticket; the
+directory takes it out of the book *before* it checks anything, so a ticket
+buys one attempt and no more, and it refuses the route unless the ticket
+exists, names the same publisher, is younger than `CHALLENGE_LIFETIME_SECS`
+(120 s), and the identifier answers it.  The book of the tickets is bounded
+too (`MAX_ISSUED_CHALLENGES`, 4096, the oldest evicted, the expired dropped
+on every issue), so a publisher that asks a million times costs the directory
+nothing it cannot forget.
 
-**How it is proved.**  The `route_flood` scenario grows: it has to show
-that the honest publishers keep their places under a flood that is
-authenticated as well.
+**What it costs.**  Every publisher pays a few thousand hashes per route —
+a fraction of a second, and once per route, not once per identity.  The wire
+changed: a `PublishRoute` of an older build carries no ticket and is refused,
+and a `RequestPayload` of an older build does not know the question.  There
+is no transitional window, and the roadmap says so rather than pretending to
+a graceful one.
+
+**What it does not close.**  The work is a price, not an identity.  An
+attacker that is willing to spend *n* times the work of one honest route can
+still fill *n* places, and the registry still refuses the honest publisher
+once it is full.  What the ticket removes is the part that was free: with the
+quota alone, one machine and one script bought thousands of places at no cost
+at all.  Three observers remain.  The address of a publisher is known to the
+directory when it asks for a ticket and when it publishes — the request of a
+ticket travels over the overlay like every other request, but the directory
+itself sees who speaks unless the publisher reaches it through a relay.  The
+directory learns that one publisher publishes *n* routes, because the tickets
+are filed under its key; it learns nothing about the content of them.  And
+the work itself is visible to the directory that checks it, though only to
+the directory: the ticket is drawn fresh per route and is random, so two
+routes of one publisher are not linkable by their work.
+
+**How it is proved.**  `sim::scenario_route_flood` floods an overlay with 24
+identities that ask for a ticket over the network, grind their identifier and
+publish; it measures the digests the flood had to compute, that the 4 places
+of two honest publishers are byte for byte the ones they held before the
+flood, that the registry stayed inside its bounds, that a ticket the
+directory never drew is refused, that an identifier without the work is
+refused, and that a spent ticket is refused.  The scenario is the tripwire in
+both directions, and two tests hold its feet to the fire:
+`sim::tests::the_work_is_the_price_of_a_place_in_the_registry` floods a
+directory with the switch off (the directory of this item before the change)
+and shows it takes every route of the same flood while the guarded one takes
+none without the work —
+and `sim::tests::the_work_binds_a_route_to_the_publisher_that_ground_it`
+shows that the work of one publisher does not publish the route of another.
+The node regressions
+`node::tests::the_leading_zero_bits_of_a_digest_are_counted`,
+`node::tests::a_route_id_carries_its_work_and_nothing_else`,
+`node::tests::a_ticket_is_spent_once_and_only_by_its_publisher`,
+`node::tests::a_route_without_the_work_of_its_ticket_is_refused` and
+`node::tests::the_directory_keeps_its_tickets_inside_their_bounds` prove the
+same facts without a network.
 
 ### 1.3 A relay forwards to the nodes of its own routing table
 

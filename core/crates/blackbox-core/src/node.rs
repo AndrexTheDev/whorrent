@@ -53,6 +53,43 @@ pub const RESPONSE_HEADER_LEN: usize = 9;
 pub const MAX_ROUTE_BLOB: usize = 64 * 1024;
 /// Largest number of routes that the directory keeps.
 pub const MAX_DIRECTORY_ROUTES: usize = 4096;
+/// Distinct challenges that a directory remembers at once.
+///
+/// A challenge is the work ticket of a publisher: it is handed out once, it
+/// is stamped into the identifier of the route that uses it, and it is spent
+/// with that route.  The directory cannot remember every ticket it ever
+/// issued, so it keeps the most recent ones and drops the oldest.  A ticket
+/// that fell out of the memory is not a valid ticket - a publisher asks for
+/// a fresh one - so the bound costs a publisher one request, and it bounds
+/// what a client can make the directory remember.
+pub const MAX_ISSUED_CHALLENGES: usize = 4096;
+/// Seconds for which a challenge of a directory is valid, at least.
+///
+/// A ticket has to survive the round trip of the request that uses it: a
+/// publisher asks, works, and publishes.  A ticket that is older than this
+/// is refused even if it is still remembered, so a captured ticket is not a
+/// ticket for tomorrow.
+pub const CHALLENGE_LIFETIME_SECS: u64 = 120;
+/// How many times the expected number of tries a publisher may spend on the
+/// work of one ticket.
+///
+/// The search for an identifier that carries `bits` zeros is geometric: half of
+/// the searches find it on the first try, and one in a thousand needs ten times
+/// the expectation.  A bound at the expectation would fail every second honest
+/// publisher, so the bound is this much above it, and a publisher that runs into
+/// the bound asks for another ticket rather than grinding forever.
+pub const ROUTE_WORK_TRIES_FACTOR: u64 = 32;
+/// Work that a publisher has to do for one new route, as a number of leading
+/// zero bits of the hash of the identifier.
+///
+/// The work is per *route*, not per identity: an attacker that holds a
+/// thousand identities pays a thousand times, and an honest publisher that
+/// publishes one route pays once.  Twelve bits is a few thousand hashes - a
+/// fraction of a second on a phone - and the memory of the directory is
+/// bounded at a few thousand routes, so a flood of the whole registry costs
+/// the attacker a few million hashes and its own time.
+pub const ROUTE_WORK_BITS: u32 = 12;
+
 /// Largest descriptor blob that the directory accepts.
 ///
 /// A descriptor is the chunk plan of a content.  A plan of a large content
@@ -165,6 +202,26 @@ pub struct ReplyBox {
     /// A relay drops a box at this point, so a box that was used once is
     /// not a permanent address of a client.
     pub expires_in: u32,
+}
+
+/// A work ticket that a directory handed out and that is still unspent.
+#[derive(Clone, Debug)]
+struct IssuedChallenge {
+    /// The public key of the publisher that asked for the ticket.
+    ///
+    /// The ticket is bound to it, so the work of one publisher is not the work
+    /// of another one, and a ticket that is captured off the wire is useless
+    /// to anybody but its owner.
+    publisher: [u8; 32],
+    /// Number of leading zero bits that this ticket asks for.
+    ///
+    /// The ticket carries its own difficulty, so a directory that changes
+    /// [`ROUTE_WORK_BITS`] does not invalidate the tickets it handed out a
+    /// moment ago: each one is answered by the rule that was in force when it
+    /// was drawn.
+    bits: u32,
+    /// When the ticket was issued, in milliseconds of the clock.
+    issued_at: u64,
 }
 
 /// A route blob that a publisher deposited in the directory.
@@ -290,10 +347,29 @@ pub enum RequestPayload {
         /// Ephemeral public key of the requester.
         ephemeral_pub: [u8; 32],
     },
+    /// Ask the directory for the ticket that a new route costs.
+    ///
+    /// The answer is a [`ResponsePayload::Challenge`]: a random challenge, the
+    /// number of leading zero bits that the hash of a route id has to carry
+    /// for it, and the moment it stops being valid.  The ticket is filed under
+    /// the publisher that asked for it, so the work of one key cannot publish
+    /// the route of another (roadmap item 1.2).
+    RequestRouteChallenge {
+        /// The public key of the publisher that will spend the ticket.
+        publisher: [u8; 32],
+    },
     /// Publish a private route in the directory.
     PublishRoute {
         /// Route identifier.
         route_id: [u8; 32],
+        /// The ticket that the identifier answers.
+        ///
+        /// A route without a ticket of this directory is refused before the
+        /// registry is read, so the identifier cannot be chosen freely: it has
+        /// to carry the work that the ticket asks for (roadmap item 1.2).  A
+        /// build before the item sends no ticket, and a directory refuses it.
+        #[serde(default)]
+        challenge: [u8; 32],
         /// Route blob, sealed to the directory.
         blob: Vec<u8>,
     },
@@ -457,6 +533,21 @@ pub enum RequestPayload {
 /// Response payloads exchanged inside the tunnel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ResponsePayload {
+    /// A work ticket: the challenge that a route id has to answer.
+    ///
+    /// The ticket is random, it is bound to the public key of the publisher
+    /// that asked for it, and it is accepted once.  The directory remembers it
+    /// until it is spent, or until it is too old to spend.
+    Challenge {
+        /// The challenge, as the directory drew it.
+        challenge: [u8; 32],
+        /// Number of leading zero bits that the hash of a route id has to
+        /// carry for this ticket.
+        bits: u32,
+        /// When the ticket stops being valid, in milliseconds of the clock of
+        /// the directory.
+        valid_until_ms: u64,
+    },
     /// The requested private route.
     Route {
         /// Sealed route blob.
@@ -776,6 +867,82 @@ fn withdrawal_aad(content_id: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Vec<u8> 
     let mut aad = b"withdraw-descriptor-v1".to_vec();
     aad.extend_from_slice(content_id);
     aad
+}
+
+/// Count the leading zero bits of a digest.
+///
+/// This is the measure of the work of a route id: the publisher chooses the
+/// identifier, so it can choose one whose hash starts with enough zeros, and
+/// the directory counts them in one pass (roadmap item 1.2).
+pub fn leading_zero_bits(digest: &[u8]) -> u32 {
+    let mut bits = 0u32;
+    for byte in digest {
+        if *byte == 0 {
+            bits += 8;
+            continue;
+        }
+        bits += byte.leading_zeros();
+        break;
+    }
+    bits
+}
+
+/// The digest that a route id has to stamp.
+///
+/// The ticket is bound to the publisher and to the identifier, so the work of
+/// one ticket cannot be reused for another identifier, and the ticket of one
+/// publisher cannot be spent by another one.
+pub fn route_work_digest(
+    challenge: &[u8; 32],
+    publisher: &[u8; 32],
+    route_id: &[u8; 32],
+) -> [u8; 64] {
+    let mut buffer = Vec::with_capacity(96);
+    buffer.extend_from_slice(challenge);
+    buffer.extend_from_slice(publisher);
+    buffer.extend_from_slice(route_id);
+    let digest = crate::crypto::sha3_512(&buffer);
+    buffer.zeroize();
+    digest
+}
+
+/// The next identifier of a publisher that is grinding for the work of a ticket.
+///
+/// The chain is as unpredictable as the first link of it, and the first link is
+/// drawn from the operating system, so a publisher grinds a chain and reads the
+/// entropy once (roadmap item 1.2).
+pub fn next_route_id(route_id: &[u8; 32]) -> [u8; 32] {
+    let mut next = [0u8; 32];
+    next.copy_from_slice(&crate::crypto::sha3_512(route_id)[..32]);
+    next
+}
+
+/// How many identifiers a publisher may try before it calls the work hopeless.
+///
+/// The expected number of tries is `2^bits`, and the bound is a factor above it
+/// (see [`ROUTE_WORK_TRIES_FACTOR`]).  The exponent is capped so that a
+/// directory cannot make a publisher loop for a shift that overflows.
+pub fn route_work_attempts(bits: u32) -> u64 {
+    let exponent = bits.min(24);
+    (1u64 << exponent).saturating_mul(ROUTE_WORK_TRIES_FACTOR)
+}
+
+/// Whether a route id carries the work of its ticket.
+pub fn route_carries_work(
+    challenge: &[u8; 32],
+    publisher: &[u8; 32],
+    route_id: &[u8; 32],
+    bits: u32,
+) -> bool {
+    if bits == 0 {
+        return true;
+    }
+    // A digest is 512 bits, so a request for more is a request that no id can
+    // answer: it is refused instead of overflowed.
+    if bits > 512 {
+        return false;
+    }
+    leading_zero_bits(&route_work_digest(challenge, publisher, route_id)) >= bits
 }
 
 /// Wipe the route hops that were built from a reply path.
@@ -1272,6 +1439,23 @@ pub struct Node {
     sessions: Mutex<HashMap<u64, Zeroizing<[u8; 32]>>>,
     /// Directory role: published route blobs.
     pub directory_routes: Mutex<HashMap<[u8; 32], PublishedRoute>>,
+    /// Directory role: the work tickets that it handed out and that are
+    /// still unspent.
+    ///
+    /// A ticket is filed under its own challenge and carries the publisher
+    /// that asked for it and the moment it stops being valid.  A ticket is
+    /// spent when a route is published with it, and it is dropped when it is
+    /// too old, so a captured ticket is not a ticket for later and the memory
+    /// of the directory does not grow without a bound (roadmap item 1.2).
+    directory_challenges: Mutex<HashMap<[u8; 32], IssuedChallenge>>,
+    /// Directory role: whether it asks for the work of a ticket at all.
+    ///
+    /// On in every product build.  The switch exists so that a QA scenario can
+    /// put the two directories next to each other and show what the work
+    /// buys: with the switch off, a flood of identities fills the registry;
+    /// with it on, every place in the registry costs a ticket and the hashing
+    /// that answers it (roadmap item 1.2).
+    pub requires_route_work: AtomicBool,
     /// Descriptors that were announced to the directory, by content id.
     ///
     /// The directory holds them sealed: it can hand a descriptor out, it
@@ -1358,6 +1542,8 @@ impl Node {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             directory_routes: Mutex::new(HashMap::new()),
+            directory_challenges: Mutex::new(HashMap::new()),
+            requires_route_work: AtomicBool::new(true),
             directory_descriptors: Mutex::new(HashMap::new()),
             directory_aliases: Mutex::new(HashMap::new()),
             directory_seeds: Mutex::new(HashMap::new()),
@@ -1733,7 +1919,104 @@ impl Node {
         aead.open(&body[32..], b"letter")
     }
 
+    /// Ask the directory for the ticket that a new route costs.
+    ///
+    /// The directory hands out a challenge and the number of zero bits that
+    /// the hash of a route id has to carry for it (roadmap item 1.2).  A node
+    /// asks before it publishes, and it asks again when a ticket is refused -
+    /// the ticket of a directory is good for one route and for a couple of
+    /// minutes.
+    fn request_route_challenge(&self, directory: &NodeInfo) -> Result<([u8; 32], u32)> {
+        let hops = self.hops_to_node(directory);
+        let answer = self.request(
+            &hops,
+            RequestPayload::RequestRouteChallenge {
+                publisher: self.identity.keys.public(),
+            },
+            self.config.request_timeout,
+        )?;
+        match answer {
+            Message::Response {
+                payload: ResponsePayload::Challenge { challenge, bits, .. },
+                ..
+            } => Ok((challenge, bits)),
+            Message::Error { message, .. } => {
+                Err(Error::Protocol(format!("directory error: {message}")))
+            }
+            unexpected => {
+                discard_response(unexpected);
+                Err(Error::Protocol(
+                    "unexpected answer to the request of a ticket".into(),
+                ))
+            }
+        }
+    }
+
+    /// Ask this directory for a ticket, and answer with it for a test.
+    ///
+    /// The ticket is drawn by the directory's own code — it is filed in the
+    /// book of the directory and it names the publisher that asked for it — so
+    /// a test or a QA scenario that publishes with it walks the path of a real
+    /// publisher, without a network in between (roadmap item 1.2).  The
+    /// number of zero bits that the ticket asks for comes with the challenge,
+    /// so a scenario can grind it the way a publisher grinds it.
+    pub(crate) fn ticket_for_test(&self, publisher: &[u8; 32]) -> Result<([u8; 32], u32)> {
+        match self.handle_request(
+            &[0u8; 32],
+            RequestPayload::RequestRouteChallenge {
+                publisher: *publisher,
+            },
+        )? {
+            ResponsePayload::Challenge {
+                challenge, bits, ..
+            } => Ok((challenge, bits)),
+            _ => Err(Error::Protocol(
+                "the directory did not hand out a ticket".into(),
+            )),
+        }
+    }
+
+    /// Seal a route of `route_id` for a publisher that is not this node.
+    ///
+    /// A route blob opens only with the shared secret of the publisher and the
+    /// directory, so a scenario that plays the publisher can seal one without
+    /// being a node of the network.  Visible from the rest of the crate for the
+    /// QA scenarios (roadmap item 1.2).
+    pub(crate) fn seal_route_for(
+        &self,
+        publisher: &KeyPair,
+        route_id: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        let exit = RouteHop {
+            node_id: NodeId::from_public_key(&publisher.public()),
+            public_key: publisher.public(),
+            addr: NodeAddr::new("127.0.0.1", 1),
+        };
+        let route = PrivateRoute {
+            hops: Vec::new(),
+            exit,
+            route_id: *route_id,
+        };
+        let mut shared = publisher.diffie_hellman(&self.identity.keys.public())?;
+        let mut key = derive_key(&shared, b"blackbox-directory-v1");
+        wipe_key_material(&mut shared);
+        let aead = Aead::new(key);
+        wipe_key_material(&mut key);
+        let plaintext = Zeroizing::new(serde_json::to_vec(&route)?);
+        let sealed = aead.seal(&plaintext, b"route")?;
+        let mut blob = Vec::with_capacity(32 + sealed.len());
+        blob.extend_from_slice(&publisher.public());
+        blob.extend_from_slice(&sealed);
+        Ok(blob)
+    }
+
     /// Publish a private route for this node in the directory.
+    ///
+    /// The route carries the work of a ticket of the directory (roadmap item
+    /// 1.2): the identifier is chosen so that its hash, bound to the ticket
+    /// and to this publisher, starts with enough zero bits.  The work is what
+    /// makes a flood of useless routes cost something, and it is per route so
+    /// that an honest publisher pays it once.
     pub fn publish_private_route(&self, hops: usize) -> Result<PrivateRoute> {
         let directory = self
             .directory()
@@ -1745,8 +2028,31 @@ impl Node {
             None => Vec::new(),
         };
         let selected = self.random_hops(hops, &excluded);
+        let (challenge, bits) = self.request_route_challenge(&directory)?;
+        let publisher = self.identity.keys.public();
         let mut route_id = [0u8; 32];
         fill_random(&mut route_id)?;
+        // The work is the choice of an identifier, and it is bounded: a
+        // directory that asks for more work than a route can carry is refused
+        // instead of grinding forever.  The expected number of tries is
+        // 2^bits, and the bound is generous next to it.
+        let attempts = route_work_attempts(bits);
+        let mut done = false;
+        for _ in 0..attempts {
+            if route_carries_work(&challenge, &publisher, &route_id, bits) {
+                done = true;
+                break;
+            }
+            // The chain of identifiers is as unpredictable as its first link,
+            // and the first link is drawn from the operating system.  One read
+            // of entropy serves the whole search.
+            route_id = next_route_id(&route_id);
+        }
+        if !done {
+            return Err(Error::Protocol(
+                "the directory asked for more work than a route id may carry".into(),
+            ));
+        }
         let exit = RouteHop {
             node_id: self.identity.node_id,
             public_key: self.identity.keys.public(),
@@ -1774,6 +2080,7 @@ impl Node {
 
         let request = RequestPayload::PublishRoute {
             route_id,
+            challenge,
             blob: blob.clone(),
         };
         let hops = self.hops_to_node(&directory);
@@ -3380,7 +3687,61 @@ impl Node {
 
     fn handle_request_inner(&self, session_key: &[u8; 32], payload: &RequestPayload) -> Result<ResponsePayload> {
         match payload {
-            RequestPayload::PublishRoute { route_id, blob } => {
+            RequestPayload::RequestRouteChallenge { publisher } => {
+                if self.directory().is_none() {
+                    return Err(Error::InvalidArgument("this node is not a directory".into()));
+                }
+                // The ticket is random and it names no publisher on the wire:
+                // it is filed *under* the publisher that asked, so the work of
+                // one ticket belongs to one key.
+                let mut challenge = [0u8; 32];
+                fill_random(&mut challenge)?;
+                let bits = if self.requires_route_work.load(Ordering::Relaxed) {
+                    ROUTE_WORK_BITS
+                } else {
+                    0
+                };
+                let now = self.net.now_ms();
+                let lifetime = CHALLENGE_LIFETIME_SECS.saturating_mul(1000);
+                let mut issued = crate::guard::lock(&self.directory_challenges);
+                // Tickets that are too old to spend are dropped on the way to
+                // the new one: the memory of the directory is bounded by the
+                // number of the tickets and by their lifetime.
+                issued.retain(|_, ticket| now.saturating_sub(ticket.issued_at) < lifetime);
+                // The oldest ticket makes room for the new one, until there is
+                // room for it.  A directory serves the publishers that arrive;
+                // it does not remember every ticket it ever drew.
+                while issued.len() >= MAX_ISSUED_CHALLENGES {
+                    let oldest = issued
+                        .iter()
+                        .min_by_key(|(_, ticket)| ticket.issued_at)
+                        .map(|(challenge, _)| *challenge);
+                    match oldest {
+                        Some(oldest) => {
+                            issued.remove(&oldest);
+                        }
+                        None => break,
+                    }
+                }
+                issued.insert(
+                    challenge,
+                    IssuedChallenge {
+                        publisher: *publisher,
+                        bits,
+                        issued_at: now,
+                    },
+                );
+                Ok(ResponsePayload::Challenge {
+                    challenge,
+                    bits,
+                    valid_until_ms: now.saturating_add(lifetime),
+                })
+            }
+            RequestPayload::PublishRoute {
+                route_id,
+                challenge,
+                blob,
+            } => {
                 if self.directory().is_none() {
                     return Err(Error::InvalidArgument("this node is not a directory".into()));
                 }
@@ -3404,6 +3765,41 @@ impl Node {
                 // The route is only checked, not read: the opened copy is
                 // wiped on drop.
                 let _checked = Zeroizing::new(aead.open(&blob[32..], b"route")?);
+                // The route carries work that the publisher did for *this*
+                // ticket, and the ticket is spent by the route that uses it
+                // (roadmap item 1.2).  The check is made before the registry
+                // is even read: a route that answers no ticket never reaches
+                // the table.
+                {
+                    let now = self.net.now_ms();
+                    let lifetime = CHALLENGE_LIFETIME_SECS.saturating_mul(1000);
+                    let mut issued = crate::guard::lock(&self.directory_challenges);
+                    let ticket = match issued.remove(challenge) {
+                        Some(ticket) => ticket,
+                        None => {
+                            return Err(Error::Protocol(
+                                "the route carries no ticket of this directory".into(),
+                            ))
+                        }
+                    };
+                    // The ticket is spent whatever the answer: it was taken out
+                    // of the book above, so a second route with the same ticket
+                    // finds nothing.
+                    if ticket.publisher != publisher {
+                        return Err(Error::InvalidArgument(
+                            "the ticket was issued to another publisher".into(),
+                        ));
+                    }
+                    if now.saturating_sub(ticket.issued_at) >= lifetime {
+                        return Err(Error::Protocol("the ticket has expired".into()));
+                    }
+                    if !route_carries_work(challenge, &publisher, route_id, ticket.bits) {
+                        return Err(Error::Protocol(format!(
+                            "the route id does not carry {} bits of work",
+                            ticket.bits
+                        )));
+                    }
+                }
                 let mut routes = crate::guard::lock(&self.directory_routes);
                 // A route belongs to the publisher that sealed it.  Another
                 // publisher cannot take a route over: otherwise anybody who
@@ -4153,6 +4549,293 @@ mod tests {
         KeyPair::from_secret([seed.max(1); 32])
     }
 
+    #[test]
+    fn the_leading_zero_bits_of_a_digest_are_counted() {
+        assert_eq!(leading_zero_bits(&[]), 0);
+        assert_eq!(leading_zero_bits(&[0xFF]), 0);
+        assert_eq!(leading_zero_bits(&[0x80]), 0);
+        assert_eq!(leading_zero_bits(&[0x7F]), 1);
+        assert_eq!(leading_zero_bits(&[0x00, 0xFF]), 8);
+        assert_eq!(leading_zero_bits(&[0x00, 0x0F]), 12);
+        assert_eq!(leading_zero_bits(&[0x00, 0x01]), 15);
+        assert_eq!(leading_zero_bits(&[0; 64]), 512);
+    }
+
+    #[test]
+    fn a_route_id_carries_its_work_and_nothing_else() {
+        let challenge = [7u8; 32];
+        let publisher = [9u8; 32];
+        // No work is asked for, so every id answers.
+        assert!(route_carries_work(&challenge, &publisher, &[0u8; 32], 0));
+        assert!(route_carries_work(&challenge, &publisher, &[3u8; 32], 0));
+        // A digest is 512 bits long: more is a request that no id answers.
+        assert!(!route_carries_work(&challenge, &publisher, &[0u8; 32], 513));
+        // The same ticket asks the same work of the same publisher.
+        let route_id = [5u8; 32];
+        let bits = leading_zero_bits(&route_work_digest(&challenge, &publisher, &route_id));
+        assert!(route_carries_work(&challenge, &publisher, &route_id, bits));
+        assert!(!route_carries_work(&challenge, &publisher, &route_id, bits + 1));
+        // The work is bound to the ticket and to the publisher: the same id
+        // under another ticket, or of another publisher, almost never carries
+        // the same number of zeros.  It is a digest, not a rule, so the test
+        // asks for a small amount of work and counts: a different ticket or a
+        // different key answers it about one time in eight.
+        let small = 3u32;
+        let mut bound_ticket = 0usize;
+        let mut bound_publisher = 0usize;
+        for index in 0..64u8 {
+            let mut other_ticket = challenge;
+            other_ticket[0] = index;
+            let mut other_publisher = publisher;
+            other_publisher[0] = index;
+            if route_carries_work(&other_ticket, &publisher, &route_id, small) {
+                bound_ticket += 1;
+            }
+            if route_carries_work(&challenge, &other_publisher, &route_id, small) {
+                bound_publisher += 1;
+            }
+        }
+        assert!(
+            bound_ticket < 32 && bound_publisher < 32,
+            "a route id carries the work of any ticket and of any key: {bound_ticket} and {bound_publisher} of 64"
+        );
+        // The digest is as long as a digest of the house is.
+        assert_eq!(
+            route_work_digest(&challenge, &publisher, &route_id).len(),
+            crate::crypto::HASH512_LEN
+        );
+    }
+
+    #[test]
+    fn a_ticket_is_spent_once_and_only_by_its_publisher() {
+        // Roadmap item 1.2.  The directory hands out a ticket, the publisher
+        // answers it, and the ticket is gone: a captured ticket is not a ticket
+        // for a second route, and the ticket of one key does not publish the
+        // route of another.
+        let network = SimNetwork::new([6u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+        let publisher = publisher_key(3);
+        let client = publisher_key(4);
+        let publisher_public = publisher.public();
+
+        // A route that answers the ticket of another publisher.
+        let ticket = issue_ticket(&directory, &publisher_public);
+        let foreign = route_of(&client, [21u8; 32]);
+        let payload = RequestPayload::PublishRoute {
+            route_id: [21u8; 32],
+            challenge: ticket,
+            blob: seal_route_with_keys(&directory, &client, &foreign),
+        };
+        let error = directory
+            .handle_request(&[0u8; 32], payload)
+            .expect_err("the ticket of a publisher does not publish another route");
+        assert!(
+            error.to_string().contains("another publisher"),
+            "the refusal names the wrong reason: {error}"
+        );
+
+        // A ticket that the directory never drew.
+        let stranger = route_of(&publisher, [22u8; 32]);
+        let payload = RequestPayload::PublishRoute {
+            route_id: [22u8; 32],
+            challenge: [0u8; 32],
+            blob: seal_route_with_keys(&directory, &publisher, &stranger),
+        };
+        let error = directory
+            .handle_request(&[0u8; 32], payload)
+            .expect_err("a ticket that was never drawn publishes nothing");
+        assert!(
+            error.to_string().contains("no ticket"),
+            "the refusal names the wrong reason: {error}"
+        );
+
+        // A ticket that is spent by the route it was drawn for.
+        let (ticket, route_id) = issue_ticket_with_work(
+            &directory,
+            &publisher_public,
+            [23u8; 32],
+            ROUTE_WORK_BITS,
+        );
+        let route = route_of(&publisher, route_id);
+        let blob = seal_route_with_keys(&directory, &publisher, &route);
+        directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    challenge: ticket,
+                    blob: blob.clone(),
+                },
+            )
+            .expect("the route carries the work of its ticket");
+        // The same ticket again, with the same route.
+        let error = directory
+            .handle_request(
+                &[0u8; 32],
+                RequestPayload::PublishRoute {
+                    route_id,
+                    challenge: ticket,
+                    blob,
+                },
+            )
+            .expect_err("a ticket is spent once");
+        assert!(
+            error.to_string().contains("no ticket"),
+            "the refusal names the wrong reason: {error}"
+        );
+        assert_eq!(
+            directory.directory_routes.lock().unwrap().len(),
+            1,
+            "the route that carried the work is in the registry"
+        );
+    }
+
+    #[test]
+    fn a_route_without_the_work_of_its_ticket_is_refused() {
+        // A real ticket, and an identifier that answers nothing: the ticket is
+        // spent by the attempt, and the registry is not touched.
+        let network = SimNetwork::new([7u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+        let publisher = publisher_key(5);
+        let publisher_public = publisher.public();
+        // The ticket asks for real work, and the identifier is chosen so that
+        // it does not answer that work.
+        let (ticket, _) = issue_ticket_with_work(
+            &directory,
+            &publisher_public,
+            [31u8; 32],
+            ROUTE_WORK_BITS,
+        );
+        let mut route_id = [31u8; 32];
+        while route_carries_work(&ticket, &publisher_public, &route_id, ROUTE_WORK_BITS) {
+            route_id = next_route_id(&route_id);
+        }
+        let route = route_of(&publisher, route_id);
+        let payload = RequestPayload::PublishRoute {
+            route_id,
+            challenge: ticket,
+            blob: seal_route_with_keys(&directory, &publisher, &route),
+        };
+        let error = directory
+            .handle_request(&[0u8; 32], payload)
+            .expect_err("an identifier without the work is refused");
+        assert!(
+            error.to_string().contains("bits of work"),
+            "the refusal names the wrong reason: {error}"
+        );
+        assert!(
+            directory.directory_routes.lock().unwrap().is_empty(),
+            "the refused route reached the registry"
+        );
+        assert!(
+            directory.directory_challenges.lock().unwrap().is_empty(),
+            "the spent ticket is still in the book of the directory"
+        );
+    }
+
+    #[test]
+    fn the_directory_keeps_its_tickets_inside_their_bounds() {
+        // A directory does not remember every ticket it ever drew: old ones go,
+        // and the number of the live ones is bounded.
+        let network = SimNetwork::new([8u8; 32]);
+        let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
+        let now = directory.net.now_ms();
+        {
+            let mut issued = directory.directory_challenges.lock().unwrap();
+            for index in 0..(MAX_ISSUED_CHALLENGES + 16) {
+                let mut challenge = [0u8; 32];
+                challenge[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                challenge[31] = 1;
+                issued.insert(
+                    challenge,
+                    IssuedChallenge {
+                        publisher: [2u8; 32],
+                        bits: ROUTE_WORK_BITS,
+                        // Fresh, so that the bound of the count is what is
+                        // tested and not the bound of the age.
+                        issued_at: now,
+                    },
+                );
+            }
+        }
+        let publisher = publisher_key(6);
+        let (ticket, _) = directory
+            .ticket_for_test(&publisher.public())
+            .expect("the directory hands out a ticket");
+        {
+            let issued = directory.directory_challenges.lock().unwrap();
+            assert!(
+                issued.len() <= MAX_ISSUED_CHALLENGES,
+                "the book of the tickets grew to {}",
+                issued.len()
+            );
+            assert!(
+                issued.contains_key(&ticket),
+                "the ticket that was just drawn was not filed"
+            );
+        }
+    }
+
+    /// A ticket that a directory hands out to a publisher, for a test.
+    ///
+    /// It is filed in the directory the way the directory files its own, and
+    /// it is returned so that the test can publish a route that answers it
+    /// (roadmap item 1.2).  It asks for **no** work: a test that is about the
+    /// registry, the quota or the ownership of a route should not pay for the
+    /// work on every call, and the work itself has its own tests below.
+    fn issue_ticket(directory: &Node, publisher: &[u8; 32]) -> [u8; 32] {
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&crate::crypto::sha3_512(publisher)[..32]);
+        let mut ticket = challenge;
+        // Two tickets of the same publisher differ, so a test can issue one
+        // per route.
+        let stored = crate::guard::lock(&directory.directory_challenges);
+        let count = stored.len() as u8;
+        drop(stored);
+        ticket[0] = ticket[0].wrapping_add(count);
+        crate::guard::lock(&directory.directory_challenges).insert(
+            ticket,
+            IssuedChallenge {
+                publisher: *publisher,
+                bits: 0,
+                issued_at: directory.net.now_ms(),
+            },
+        );
+        ticket
+    }
+
+    /// A ticket that asks for real work, and the route id that answers it.
+    ///
+    /// The id is ground the way a publisher grinds it (roadmap item 1.2), so a
+    /// test that wants to show the cost of the work pays the cost itself.
+    fn issue_ticket_with_work(
+        directory: &Node,
+        publisher: &[u8; 32],
+        seed: [u8; 32],
+        bits: u32,
+    ) -> ([u8; 32], [u8; 32]) {
+        let mut ticket = seed;
+        ticket[0] ^= 0xA5;
+        crate::guard::lock(&directory.directory_challenges).insert(
+            ticket,
+            IssuedChallenge {
+                publisher: *publisher,
+                bits,
+                issued_at: directory.net.now_ms(),
+            },
+        );
+        let mut route_id = seed;
+        loop {
+            if route_carries_work(&ticket, publisher, &route_id, bits) {
+                return (ticket, route_id);
+            }
+            route_id = next_route_id(&route_id);
+        }
+    }
+
     fn route_of(publisher: &KeyPair, route_id: [u8; 32]) -> PrivateRoute {
         PrivateRoute {
             hops: Vec::new(),
@@ -4213,9 +4896,12 @@ mod tests {
         let route_id = [9u8; 32];
         let route = sample_route(&publisher, route_id);
         let blob = seal_route(&directory, &publisher, &route);
-        // The publisher deposits its route.
+        // The publisher deposits its route, with the ticket the directory
+        // handed it out.
+        let challenge = issue_ticket(&directory, &publisher.identity.keys.public());
         let payload = RequestPayload::PublishRoute {
             route_id,
+            challenge,
             blob: blob.clone(),
         };
         directory
@@ -4223,10 +4909,12 @@ mod tests {
             .expect("the publisher may publish its route");
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
 
-        // An impostor that knows the route id cannot take the route over.
+        // An impostor that knows the route id cannot take the route over.  It
+        // has no ticket of its own, and the ticket of the publisher is spent.
         let stolen = sample_route(&impostor, route_id);
         let payload = RequestPayload::PublishRoute {
             route_id,
+            challenge: issue_ticket(&directory, &impostor.identity.keys.public()),
             blob: seal_route(&directory, &impostor, &stolen),
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_err());
@@ -4246,6 +4934,7 @@ mod tests {
         let fresh = [11u8; 32];
         let payload = RequestPayload::PublishRoute {
             route_id: fresh,
+            challenge: issue_ticket(&directory, &publisher.identity.keys.public()),
             blob: vec![0u8; 64],
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_err());
@@ -4332,6 +5021,7 @@ mod tests {
         // through it, so it must never be picked as a hop.
         let network = SimNetwork::new([7u8; 32]);
         let directory = build_node(&network, 1);
+        directory.set_directory(directory.identity.info.clone());
         let client = build_node(&network, 2);
         let provider = build_node(&network, 3);
         client.set_directory(directory.identity.info.clone());
@@ -4376,6 +5066,7 @@ mod tests {
         let network = SimNetwork::new([6u8; 32]);
         let directory = build_node(&network, 1);
         directory.set_directory(directory.identity.info.clone());
+        directory.set_directory(directory.identity.info.clone());
 
         // Many publishers fill the registry.  A single publisher may not do
         // it alone, that is the point of the per publisher limit.
@@ -4391,6 +5082,7 @@ mod tests {
                 let route = route_of(&publisher, route_id);
                 let payload = RequestPayload::PublishRoute {
                     route_id,
+                    challenge: issue_ticket(&directory, &publisher.public()),
                     blob: seal_route_with_keys(&directory, &publisher, &route),
                 };
                 if directory.handle_request(&[0u8; 32], payload).is_ok() {
@@ -4413,6 +5105,7 @@ mod tests {
         let network = SimNetwork::new([8u8; 32]);
         let directory = build_node(&network, 1);
         directory.set_directory(directory.identity.info.clone());
+        directory.set_directory(directory.identity.info.clone());
 
         let flood = publisher_key(1);
         let mut stored = 0usize;
@@ -4423,6 +5116,7 @@ mod tests {
             let route = route_of(&flood, route_id);
             let payload = RequestPayload::PublishRoute {
                 route_id,
+                challenge: issue_ticket(&directory, &flood.public()),
                 blob: seal_route_with_keys(&directory, &flood, &route),
             };
             if directory.handle_request(&[0u8; 32], payload).is_ok() {
@@ -4441,6 +5135,7 @@ mod tests {
         let route = route_of(&honest, route_id);
         let payload = RequestPayload::PublishRoute {
             route_id,
+            challenge: issue_ticket(&directory, &honest.public()),
             blob: seal_route_with_keys(&directory, &honest, &route),
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_ok());
@@ -4485,7 +5180,12 @@ mod tests {
             let route_id = [publisher_index; 32];
             let blob = large_route_blob(&directory, &publisher, route_id, hops);
             let size = blob.len();
-            let payload = RequestPayload::PublishRoute { route_id, blob };
+            let challenge = issue_ticket(&directory, &publisher.public());
+            let payload = RequestPayload::PublishRoute {
+                route_id,
+                challenge,
+                blob,
+            };
             if directory.handle_request(&[0u8; 32], payload).is_ok() {
                 accepted += 1;
                 bytes += size;
@@ -4535,6 +5235,7 @@ mod tests {
             let route = route_of(&publisher.identity.keys, route_id);
             let payload = RequestPayload::PublishRoute {
                 route_id,
+                challenge: issue_ticket(&directory, &publisher.identity.keys.public()),
                 blob: seal_route_with_keys(&directory, &publisher.identity.keys, &route),
             };
             directory.handle_request(&[0u8; 32], payload).unwrap();
