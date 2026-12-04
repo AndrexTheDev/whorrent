@@ -90,7 +90,13 @@ class SettingsInputTest {
         assertTrue("the reading has to be invalid: $reading", reading is SettingsInput.Reading.Invalid)
         val reason = (reading as SettingsInput.Reading.Invalid).reason
         assertTrue("the reason has to name the session: $reason", reason.contains("session"))
-        assertTrue("the reason has to name the level: $reason", reason.contains("two"))
+        // The reason names the level that the core accepts, and it is the
+        // number of the reader and not a word that a translation would
+        // change: the test reads the same constant.
+        assertTrue(
+            "the reason has to name the level: $reason",
+            reason.contains(SettingsInput.MINIMUM_COVER_FRAMES.toString())
+        )
     }
 
     @Test
