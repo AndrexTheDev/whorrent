@@ -288,10 +288,11 @@ process with the answers.
   when an attacker brings many identities.  The registry limits the number of
   routes, the number of routes of a single publisher and the number of bytes
   it keeps, and the book of the tickets is bounded as well.  What the price
-  does **not** buy: an attacker that is willing to pay *n* times the work of
-  one honest route still holds *n* places, and a full registry still refuses
-  the honest publisher that arrives after it.  Roadmap §1.2 names the
-  observers and the residues.
+  does **not** buy: it is paid per route id and not per identity, so an
+  attacker that answers one ticket and keeps depositing the dud routes of many
+  identities pays the work once and still fills the table, and a registry that
+  is full still refuses the honest publisher that arrives after it.  Roadmap
+  §1.2 names the observers and the residues.
 * The **chunks are only served to a holder of the magnet secret**.  The
   route of a content is not a secret — the directory stores it and the
   index knows its identifier — so every chunk request carries a proof
@@ -1263,11 +1264,12 @@ These are not footnotes, they are the most important part of this document.
    (roadmap §1.2).  A few thousand hashes per route is nothing to an honest
    publisher and it is the same few thousand hashes for each identity of an
    attacker, so the flood of one script over thousands of addresses is no
-   longer free.  It is not closed either: an attacker that is willing to pay
-   *n* times the work of one honest route still holds *n* places, the
-   registry is still bounded by the number of routes, of routes per publisher
-   and of bytes, and a directory that is full still refuses the honest
-   publisher that arrives after it.  A directory that authenticates its
+   longer free.  It is not closed either: the price is per route id, so an
+   attacker that answers one ticket and keeps depositing the dud routes of
+   many identities pays the work once and still fills the table, the registry
+   is still bounded by the number of routes, of routes per publisher and of
+   bytes, and a directory that is full still refuses the honest publisher that
+   arrives after it.  A directory that authenticates its
    publishers by identity (a rendezvous point with an identity
    infrastructure) would not have this problem; that is not implemented, and
    the work is what stands in its place.

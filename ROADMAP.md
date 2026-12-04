@@ -12,7 +12,9 @@ client; a request can carry a reply box now, and item 1.10 below is about
 that way home and what it does not cover.  A client that downloads a
 content used to learn the machine that serves it; a route no longer carries
 that address, and item 1.1 below says what is closed and what the directory
-still knows.*
+still knows.  The directory used to accept a route from anybody who could
+seal a blob; a route costs a ticket and the work that answers it now, and
+item 1.2 below says what that prices and what it does not.*
 
 Two rules decide the order of every item below.
 
@@ -162,37 +164,60 @@ a fraction of a second, and once per route, not once per identity.  The wire
 changed: a `PublishRoute` of an older build carries no ticket and is refused,
 and a `RequestPayload` of an older build does not know the question.  There
 is no transitional window, and the roadmap says so rather than pretending to
-a graceful one.
+a graceful one.  The switch `Node::requires_route_work` is on in every product
+path; it exists so that a QA scenario can put the directory of this item
+before the change next to the guarded one, and a build that turned it off
+would be that older directory.
 
-**What it does not close.**  The work is a price, not an identity.  An
-attacker that is willing to spend *n* times the work of one honest route can
-still fill *n* places, and the registry still refuses the honest publisher
-once it is full.  What the ticket removes is the part that was free: with the
+**What it does not close.**  The work is a price, not an identity, and it
+prices a place rather than an identity: a ticket is free to draw, so an
+attacker that grinds *one* identifier and deposits *n* blobs — the dud routes
+of different identities, kept from earlier attempts — spends *n* times nothing
+on the work and fills *n* places, up to `MAX_DIRECTORY_ROUTES`.  What the work
+costs is the identifier: a route id has to answer its ticket and its publisher,
+so the attacker can neither grind once and publish under many keys nor take a
+route over.  The other cost is the deposit itself, which still needs a request
+per route from an address the directory sees.  Against a table that is full,
+the registry still refuses the honest publisher that arrives after it.  What the ticket removes is the part that was free: with the
 quota alone, one machine and one script bought thousands of places at no cost
 at all.  Three observers remain.  The address of a publisher is known to the
 directory when it asks for a ticket and when it publishes — the request of a
 ticket travels over the overlay like every other request, but the directory
 itself sees who speaks unless the publisher reaches it through a relay.  The
 directory learns that one publisher publishes *n* routes, because the tickets
-are filed under its key; it learns nothing about the content of them.  And
+are filed under its key; it learns nothing about the content of them, and the
+alias of a content is what links a route to a name when the publisher claims
+one.  And
 the work itself is visible to the directory that checks it, though only to
 the directory: the ticket is drawn fresh per route and is random, so two
 routes of one publisher are not linkable by their work.
 
 **How it is proved.**  `sim::scenario_route_flood` floods an overlay with 24
-identities that ask for a ticket over the network, grind their identifier and
-publish; it measures the digests the flood had to compute, that the 4 places
-of two honest publishers are byte for byte the ones they held before the
-flood, that the registry stayed inside its bounds, that a ticket the
+identities.  Each of them draws its ticket from the directory through the
+request the directory itself answers, files it under its own key, grinds an
+identifier, and deposits the route; the ticket is drawn without a network in
+between, because the wire is the one every other request already covers — so
+the scenario proves the ticket, the work and the registry, and not the routing
+of a request.  It measures the digests the flood had to compute, that the 4
+places of two honest publishers are untouched (same count, same bytes) after
+the flood, that the registry stayed inside its bounds, that a ticket the
 directory never drew is refused, that an identifier without the work is
-refused, and that a spent ticket is refused.  The scenario is the tripwire in
-both directions, and two tests hold its feet to the fire:
+refused, and that a spent ticket is refused.  What it does **not** show: the
+flood is smaller than the registry, so the honest places were never pressed by
+a full table — the bound is what keeps that case, and
+`node::tests::the_registry_of_the_directory_is_bounded` is its witness.
+
+Three tests hold the scenario's feet to the fire.
 `sim::tests::the_work_is_the_price_of_a_place_in_the_registry` floods a
-directory with the switch off (the directory of this item before the change)
-and shows it takes every route of the same flood while the guarded one takes
-none without the work —
-and `sim::tests::the_work_binds_a_route_to_the_publisher_that_ground_it`
-shows that the work of one publisher does not publish the route of another.
+directory with the switch off — the directory of this item before the change —
+and shows it takes every route of the same flood while the guarded one refuses
+the identifier that carries no work, so the scenario is measuring the work and
+not the quota.
+`sim::tests::every_ticket_is_answered_within_the_bound_of_the_work` shows that
+no ticket of the flood runs into the bound of the grind, which is the honest
+publisher's side of the same price.
+And `sim::tests::the_work_binds_a_route_to_the_publisher_that_ground_it` shows
+that the work of one publisher does not publish the route of another.
 The node regressions
 `node::tests::the_leading_zero_bits_of_a_digest_are_counted`,
 `node::tests::a_route_id_carries_its_work_and_nothing_else`,
