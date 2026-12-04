@@ -17,7 +17,7 @@
 //! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
 //! | `relay_to_a_stranger` | a layer that names a host that is not a node of the network | the relay drops the packet, counts the drop and forwards nothing |
 //! | `reply_path_to_a_stranger` | a reply path whose first hop is a host that is not a node of the network | the request is refused and counted, and no packet reaches the host of the attacker |
-//! | `receiver_of_a_route` | the directory and the index hand out the route of a content | the peer that answers is the address that the route names, so every sender learns who serves the content |
+//! | `receiver_of_a_route` | a sender fetches the route of a content and asks for a chunk over it | the route names the receiver and not its address, no packet of the sender reaches the receiver, and the content is still served |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1495,25 +1495,30 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
     Ok(frames as usize)
 }
 
-/// Scenario 12: the receiver of a route is not hidden (roadmap item 1.1).
+/// Scenario 12: the route of a content ends at a relay (roadmap item 1.1).
 ///
-/// The private route is sealed to the publisher and to the directory, but the
-/// directory has to open it to hand it out to a sender, and the exit of the
-/// route *is* the receiver, with its address.  A rendezvous point is what
-/// removes that gap: the route would end at a point that the receiver keeps,
-/// and the exit of the route would no longer be the machine that holds the
-/// content.
+/// The private route is sealed to the publisher and to the directory, and the
+/// directory opens it to hand it out to a sender.  The exit of the route *is*
+/// the receiver: the sender is handed the node id and the key of the machine
+/// that holds the content, and it used to be handed its address as well, which
+/// meant that every sender knew where every seeder lives.
 ///
-/// The scenario measures the gap instead of arguing about it.  It adds the
-/// link of the content to a client, and reads two things: the address that
-/// the client has to send a chunk request to, which is the address of the
-/// provider, and the packets that the client sent to that address.  The
-/// scenario passes when **both** are true - the client learns the address of
-/// the receiver, and it has to use it.  A build that hides the receiver
-/// behind a rendezvous point makes the first half false, and this scenario
-/// is where the change is noticed.  The snapshot of the day the item was
-/// written is a separate test (`sim::tests::the_receiver_of_a_route_was_visible`),
-/// because the fact itself stays true until the item is done.
+/// The scenario measures both halves of that.  It fetches the route the way a
+/// client fetches it, and reads: whether the route carries the address of the
+/// receiver, and how many packets of the client go to that address.  It then
+/// asks for a chunk over the route and checks that the content is served - the
+/// relay in front of the receiver resolves the address out of the table that
+/// the directory writes, so the request arrives all the same.
+///
+/// The scenario passes when the sender is **not** handed the address, no packet
+/// of the client reaches it, and the content is served.  What it does not
+/// measure is the second half of the item: the directory still opens the route
+/// and still knows the machine that serves the content, and the metric
+/// `the_route_carries_the_address_of_the_receiver` is where that stays
+/// visible.
+///
+/// The snapshot of the closed half is `sim::tests::the_sender_is_not_handed_the_address_of_the_receiver`,
+/// which fails when a build puts the address back into the route of a sender.
 pub fn scenario_receiver_of_a_route() -> Result<ScenarioResult> {
     let overlay = TestOverlay::build([109u8; 32], 8, qa_config(false))?;
     let receiver = overlay.provider.identity.info.addr.clone();
@@ -1522,7 +1527,10 @@ pub fn scenario_receiver_of_a_route() -> Result<ScenarioResult> {
     // the route of the provider is fetched the way a client fetches it.
     let private = overlay.fetch_provider_route(&overlay.client)?;
     let exit = private.exit.addr.clone();
-    let exit_is_the_receiver = exit == receiver;
+    // Roadmap item 1.1: the route that a sender receives names the receiver
+    // and not the address of it.  The address is what the relay in front of the
+    // receiver resolves, out of the table that the directory writes.
+    let exit_is_the_receiver = !exit.host.is_empty() && exit == receiver;
 
     // The client asks for a chunk over the route it was handed, and the
     // network is watched for the address of the receiver.
@@ -1551,23 +1559,34 @@ pub fn scenario_receiver_of_a_route() -> Result<ScenarioResult> {
             node.poll_once();
         }
     }
+    // Only the packets of the *client* count.  The relay in front of the
+    // receiver sends the last layer to it, and that is the one packet the item
+    // allows: the receiver still shares its address with the relay that the
+    // directory named for it, and with nobody else.
+    let client_addr = overlay.client.identity.info.addr.clone();
     let to_the_receiver = overlay
         .network
         .log()
         .iter()
-        .filter(|record| record.to == receiver)
+        .filter(|record| record.from == client_addr && record.to == receiver)
         .count();
 
-    let passed = exit_is_the_receiver && to_the_receiver > 0 && served;
+    // The scenario passes when the sender is *not* handed the address of the
+    // receiver and its packets do not reach it, and the content is served all
+    // the same.  The old half - the exit of the route is the receiver - stays
+    // in the metrics, because the directory still opens the route and still
+    // learns the machine that serves the content: that is the second half of
+    // the item and it is not closed here.
+    let passed = !exit_is_the_receiver && to_the_receiver == 0 && served;
     Ok(ScenarioResult {
         id: "receiver_of_a_route".into(),
-        title: "The directory hands the sender the address of the receiver".into(),
+        title: "The route stops at a relay and not at the receiver".into(),
         passed,
         summary: if passed {
             format!(
-                "the route of the content ends at the receiver itself ({receiver}) and the \
-                 packets of the client go to it ({to_the_receiver} of them): every sender, and \
-                 the directory on the way, learns who serves the content"
+                "the route that a sender receives names the receiver and not its address \
+                 ({receiver} is not in it), no packet of the client goes to the receiver \
+                 ({to_the_receiver} of them), and the content is served: {served}"
             )
         } else {
             format!(
@@ -1576,8 +1595,8 @@ pub fn scenario_receiver_of_a_route() -> Result<ScenarioResult> {
             )
         },
         metrics: serde_json::json!({
-            "the_exit_of_the_route_is_the_receiver": exit_is_the_receiver,
-            "packets_to_the_receiver": to_the_receiver,
+            "the_route_carries_the_address_of_the_receiver": exit_is_the_receiver,
+            "packets_of_the_client_to_the_receiver": to_the_receiver,
             "the_content_was_served": served,
         }),
     })
@@ -1632,30 +1651,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_receiver_of_a_route_was_visible() {
-        // Roadmap item 1.1: the gap is real today, and the scenario that
-        // measures it passes because the gap is there.  A runner that reads
-        // only a green self test would take a passing scenario for a closed
-        // gap; this test names the fact instead.
+    fn the_sender_is_not_handed_the_address_of_the_receiver() {
+        // Roadmap item 1.1, the half that is closed: a sender used to receive
+        // the address of the machine that holds the content with the route of
+        // it, and it had to address that machine.  The route now names the
+        // receiver and not the address of it, the last relay of the route
+        // resolves the address out of the table that the directory writes, and
+        // no packet of the sender addresses the receiver.
         //
-        // When the item is done, the scenario starts to fail and this test is
-        // the one that has to be rewritten: the receiver of the route is no
-        // longer the exit of the route, and the scenario becomes the check
-        // that the rendezvous point holds.
+        // The test is the tripwire for the other direction: a build that puts
+        // the address back into the route of a sender fails here with the
+        // metrics of the scenario, and that is the sign that the item moved
+        // backwards.
         let result = scenario_receiver_of_a_route().expect("the scenario runs");
         assert!(
             result.passed,
-            "the receiver of a route is still the exit of it, the scenario says: {}",
+            "the sender of a route still learns where the receiver lives: {}",
             result.summary
         );
         let metrics = &result.metrics;
         assert_eq!(
-            metrics["the_exit_of_the_route_is_the_receiver"], true,
-            "the directory hands out a route that ends at the receiver: {metrics}"
+            metrics["the_route_carries_the_address_of_the_receiver"], false,
+            "the route that a sender receives carries the address of the receiver: {metrics}"
         );
-        assert!(
-            metrics["packets_to_the_receiver"].as_u64().unwrap_or(0) > 0,
-            "the packets of a sender go to the machine of the receiver: {metrics}"
+        assert_eq!(
+            metrics["packets_of_the_client_to_the_receiver"]
+                .as_u64()
+                .unwrap_or(1),
+            0,
+            "the packets of a sender reach the machine of the receiver: {metrics}"
+        );
+        assert_eq!(
+            metrics["the_content_was_served"], true,
+            "the content is still served over the route: {metrics}"
         );
     }
 

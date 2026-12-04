@@ -2149,6 +2149,20 @@ impl Node {
                 "the published private route points at the requester".into(),
             ));
         }
+        // Roadmap item 1.1: a sender is handed the receiver of a route and it
+        // does not need the *address* of the receiver.  The layer that ends the
+        // path is addressed to the last relay of the route, and that relay
+        // resolves the next hop - the receiver - out of its own routing table,
+        // the table that the directory writes.  The address is therefore not
+        // part of what a sender receives.
+        //
+        // A route whose first hop already is the receiver keeps the address:
+        // without a relay the sender has to address the receiver itself, and
+        // that residue is reported by the self test instead of being hidden.
+        let mut route = route;
+        if !route.hops.is_empty() {
+            route.exit.addr = NodeAddr::new("", 0);
+        }
         Ok(PrivateRoute { route_id, ..route })
     }
 
@@ -2238,6 +2252,21 @@ impl Node {
             .collect();
         let mut private = private_route.clone();
         private.hops = private_hops;
+        // The sender is handed the node id and the public key of the receiver
+        // and it does not need the *address* of the receiver (roadmap item
+        // 1.1).  The last layer of the path is addressed to the last relay of
+        // the route, and that relay resolves the next hop - the receiver - out
+        // of its own routing table, which the directory writes.  A hop whose
+        // header carries no address is a hop that no relay may take an address
+        // from, and that is the point: the packet of the sender never names
+        // the machine that holds the content.
+        //
+        // A route whose first hop already is the receiver has no relay in
+        // front of it: the sender has to address the receiver itself, and the
+        // self test reports that residue instead of hiding it.
+        if !private.hops.is_empty() || !safety_hops.is_empty() {
+            private.exit.addr = NodeAddr::new("", 0);
+        }
         CompiledRoute {
             route_id: private_route.route_id,
             safety: SafetyRoute {
@@ -2852,6 +2881,11 @@ impl Node {
                     .map(|info| info.addr.clone())
             };
             let table_addr = match known {
+                // The address comes from the table and never from the header.
+                // A hop of a route that a sender built may carry no address at
+                // all - that is how the receiver of a route stays out of the
+                // packet of the sender (roadmap item 1.1) - and the table is
+                // where the address of every node of the network lives.
                 Some(addr) => addr,
                 None => {
                     // The next hop is not a node of the network.  The packet
@@ -4216,6 +4250,79 @@ mod tests {
         };
         assert!(directory.handle_request(&[0u8; 32], payload).is_err());
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_compiled_route_does_not_carry_the_address_of_the_receiver() {
+        // Roadmap item 1.1: the path that a sender sends over names the
+        // receiver - the node id and the key, because the last layer is sealed
+        // to it - and it carries no address for it.  The relay that ends the
+        // route resolves the receiver in its own routing table, which is the
+        // table that the directory writes, and not in the header that the
+        // sender writes.
+        //
+        // The test is pure: it builds the path and reads the hops, so it says
+        // the same thing in every run.
+        let network = SimNetwork::new([8u8; 32]);
+        let sender = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        let relay = build_node(&network, 3);
+        for info in [&publisher, &relay] {
+            sender.add_node(info.identity.info.clone());
+        }
+        let route = PrivateRoute {
+            hops: vec![RouteHop::from(&relay.identity.info)],
+            exit: RouteHop::from(&publisher.identity.info),
+            route_id: [21u8; 32],
+        };
+        let compiled = sender.build_compiled_route(&route);
+        let hops = compiled.hops();
+        let last = hops.last().expect("the path ends somewhere");
+        // The receiver is still the last hop, and it is named by its id and
+        // its key: that is what the last layer is sealed to.
+        assert_eq!(last.node_id, publisher.identity.node_id);
+        assert_eq!(last.public_key, publisher.identity.keys.public());
+        // Its address is not in the path, and no hop of the path carries it.
+        assert!(
+            last.addr.host.is_empty(),
+            "the path a sender builds carries the address of the receiver: {}",
+            last.addr
+        );
+        assert!(
+            !hops
+                .iter()
+                .any(|hop| hop.addr == publisher.identity.info.addr),
+            "a hop of the path names the machine that holds the content"
+        );
+        // The first hop is still the relay that ends the route, so the packet
+        // of the sender is addressed to a relay and never to the receiver.
+        assert_eq!(hops[0].node_id, relay.identity.node_id);
+        assert_ne!(hops[0].addr, publisher.identity.info.addr);
+    }
+
+    #[test]
+    fn a_route_without_a_relay_is_addressed_by_the_sender() {
+        // The residue of item 1.1, named instead of hidden: a route whose only
+        // hop already is the receiver cannot be handed to a relay, so the
+        // sender has to address the receiver itself.  The test says so, and it
+        // fails if a later build silently drops the address here - the sender
+        // would then send a packet nowhere.
+        let network = SimNetwork::new([9u8; 32]);
+        let sender = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        sender.add_node(publisher.identity.info.clone());
+        let route = PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop::from(&publisher.identity.info),
+            route_id: [22u8; 32],
+        };
+        let hops = sender.build_compiled_route(&route).hops();
+        let last = hops.last().expect("the path ends at the receiver");
+        assert_eq!(last.node_id, publisher.identity.node_id);
+        assert_eq!(
+            last.addr, publisher.identity.info.addr,
+            "a route without a relay keeps the address of the receiver"
+        );
     }
 
     #[test]
