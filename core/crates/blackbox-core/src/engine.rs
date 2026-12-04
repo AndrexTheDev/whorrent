@@ -5350,7 +5350,8 @@ mod tests {
         assert_eq!(
             covered % level as u64,
             0,
-            "the frames of the download land on the grid of the session"
+            "the frames of the download land on the grid of the session: \
+             covered {covered}, bare {bare}"
         );
         // Without the setting the grid is not there - that is the leak.
         assert_ne!(
