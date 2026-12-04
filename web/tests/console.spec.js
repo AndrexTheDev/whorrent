@@ -180,8 +180,10 @@ test.describe('BlackBox core in the browser', () => {
         await page.locator('#audit-button').click();
 
         const scenarios = page.locator('#audit-results .scenario');
-        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(11);
-        for (let index = 0; index < 11; index += 1) {
+        // The self test of the core is the list, the console shows what the
+        // core reports: the count is not a number of the page.
+        await expect(scenarios, `console: ${pageFailures.join(' | ')}`).toHaveCount(12);
+        for (let index = 0; index < 12; index += 1) {
             await expect(scenarios.nth(index)).toContainText('PASS');
         }
         await expect(scenarios.nth(0)).toContainText('Sybil and eclipse resistance');
@@ -195,6 +197,12 @@ test.describe('BlackBox core in the browser', () => {
         await expect(scenarios.nth(8)).toContainText('A relay that is used to reach a host of the network');
         await expect(scenarios.nth(9)).toContainText('A peer that names a host of the attacker in the reply path');
         await expect(scenarios.nth(10)).toContainText('The count of the packets of a transfer');
+        // Roadmap 1.1: the gap is measured, so it appears in the self test of
+        // the console instead of only in the roadmap.  The scenario passes
+        // while the receiver of a route is the exit of it.
+        await expect(scenarios.nth(11)).toContainText(
+            'The directory hands the sender the address of the receiver'
+        );
     });
 
     test('the privacy level can be changed at runtime', async ({ page }) => {
