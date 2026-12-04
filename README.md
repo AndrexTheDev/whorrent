@@ -279,11 +279,19 @@ process with the answers.
   the temporary file, so a half written file of cleartext does not stay
   on the disk.  A process that is killed while it writes leaves the
   temporary file behind — it is not scavenged at startup.
-* The **directory is bounded**.  Anybody who can seal a blob may deposit a
-  route, so the registry limits the number of routes, the number of routes
-  of a single publisher and the number of bytes it keeps.  Without these
-  limits one publisher could fill the directory and lock every other
-  publisher out of it.
+* The **directory asks for work and is bounded**.  A route costs a ticket:
+  the publisher draws a challenge that the directory files under its public
+  key, grinds its route identifier until a digest over the challenge, the
+  publisher and the identifier starts with twelve zero bits, and spends the
+  ticket with the route.  The ticket is random per route and it is spent once,
+  so a place in the registry costs an amount of hashing that does not fall
+  when an attacker brings many identities.  The registry limits the number of
+  routes, the number of routes of a single publisher and the number of bytes
+  it keeps, and the book of the tickets is bounded as well.  What the price
+  does **not** buy: an attacker that is willing to pay *n* times the work of
+  one honest route still holds *n* places, and a full registry still refuses
+  the honest publisher that arrives after it.  Roadmap §1.2 names the
+  observers and the residues.
 * The **chunks are only served to a holder of the magnet secret**.  The
   route of a content is not a secret — the directory stores it and the
   index knows its identifier — so every chunk request carries a proof
@@ -894,7 +902,7 @@ simulator (no sockets are opened, the network is fully reproducible):
 | `liveness_leak` | a malicious node watches for direct packets | the client never contacts a relay of the private route or the destination directly |
 | `padding_frames` | traffic of very different sizes | every tunnel frame has exactly the same length |
 | `descriptor_substitution` | the provider serves the descriptor of another content | the descriptor has to match the content id that was asked for, a forged descriptor and a descriptor with changed chunk lengths are rejected as well |
-| `route_flood` | a publisher floods the directory with routes | the registry stays inside its bounds and the other publishers are not locked out |
+| `route_flood` | 24 identities flood the directory with routes, each of them asking for a ticket and grinding its identifier | every place cost the work of a ticket, a forged ticket, an identifier without the work and a spent ticket are refused, the registry stays inside its bounds, and the places of the honest publishers are byte for byte the ones they held before the flood |
 | `chunk_access` | a peer knows the route of a content but not its secret | the chunks are only served to a peer that proves the knowledge of the secret |
 | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped, the node builds no onion for it and stays responsive |
 | `relay_to_a_stranger` | a layer names a host that is not a node of the network | the relay drops the packet, counts the drop, forwards nothing and keeps serving the overlay |
@@ -1248,14 +1256,21 @@ These are not footnotes, they are the most important part of this document.
    use, but other copies and live data can remain, including copies made by
    serialization or allocation. A process dump can still contain the
    cleartext of the current transfer.
-12. **The directory can be spammed.**  A route is accepted from every
-   publisher that can seal it, so an attacker may fill the registry with
-   useless routes.  The registry is bounded (number of routes, number of
-   routes per publisher, number of bytes), so the damage is bounded and the
-   memory of the directory stays finite — but a determined attacker with
-   many identities can still push legitimate routes out.  A directory that
-   authenticates its publishers (a rendezvous point with an identity
-   infrastructure) would not have this problem; that is not implemented.
+12. **The directory can be spammed, at a price.**  A route is no longer
+   free: a publisher draws a ticket from the directory and grinds its route
+   identifier until a digest over the ticket, the publisher and the
+   identifier starts with twelve zero bits, and a ticket is spent once
+   (roadmap §1.2).  A few thousand hashes per route is nothing to an honest
+   publisher and it is the same few thousand hashes for each identity of an
+   attacker, so the flood of one script over thousands of addresses is no
+   longer free.  It is not closed either: an attacker that is willing to pay
+   *n* times the work of one honest route still holds *n* places, the
+   registry is still bounded by the number of routes, of routes per publisher
+   and of bytes, and a directory that is full still refuses the honest
+   publisher that arrives after it.  A directory that authenticates its
+   publishers by identity (a rendezvous point with an identity
+   infrastructure) would not have this problem; that is not implemented, and
+   the work is what stands in its place.
 13. **A discoverable content is public to everybody who can reach the
    provider.**  A provider may hand out the secret of a content together
    with the descriptor, so that a client which found the content with a
@@ -1494,7 +1509,7 @@ project:
 | | What is next | Why it is next |
 |---|---|---|
 | **1. The promise of the overlay stays true** | the directory hands out a route whose exit it cannot read | a sender no longer learns the receiver, but the directory still reads the machine that serves a content |
-| | the directory authenticates its publishers | a route is accepted from everybody, so the registry can be flooded |
+| | the directory authenticates its publishers by something other than work | a route now costs a ticket and a few thousand hashes, which prices a flood but does not identify a publisher; the work is stated in roadmap §1.2 |
 | | the reply path ends at a rendezvous point | the peer that answers reads the identity and the address of the sender today |
 | | the cleartext of a chunk does not stay in the memory | a process dump holds the cleartext of the current transfer today |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
