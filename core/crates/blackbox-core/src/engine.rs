@@ -2227,16 +2227,14 @@ impl Engine {
         entry.status.state = TorrentStateKind::Seeding;
         entry.status.error = None;
         drop(torrents);
-        // The chunks of the content are in the blinded store now, so this
-        // node is a seed of it: a peer that asks the directory where the
-        // content can be had is named this node next to the publisher (item
-        // 3.1).  The offer is the same one that a downloaded content makes,
-        // so a publisher and a client are named the same way.  A failure is
-        // not a failure of the adoption - the bytes are here, only the
-        // announcement is missing - and the round of the transfer offers
-        // again.  The lock of the transfers is not held while the offer
-        // travels: the offer is a message of the network.
-        let _ = self.offer_seed(&descriptor, &secret);
+        // The chunks of the content are in the blinded store now, and the
+        // node of a publisher answers the chunk questions out of that store
+        // already.  The offer to the directory is not made here: it is a
+        // message of the network, and the adoption runs inside the path that
+        // resolves a transfer, whose answer is made from a read of the list
+        // of the transfers.  The first round of the transfer offers instead
+        // (see `pump_transfers`), which is the same path a downloaded
+        // content takes, so a publisher and a client are named the same way.
         Ok(true)
     }
 
@@ -4430,15 +4428,18 @@ mod tests {
         // limit that the README names next to the blind choice of the pieces.
         //
         // The publisher is the client node of the engine that published, and
-        // this test decides when it leaves: the endpoint of that node is
-        // dead after the first transfer, and a request that names the route
-        // of the announcement is never answered.
+        // this test decides when it leaves: the endpoint of that node is dead
+        // after the first transfer, and a request that names the route of the
+        // announcement is never answered.
         let publisher = Engine::new(temp_config("swarm-publisher")).unwrap();
+        // One chunk: the second client has to reach the seed, and a content
+        // of one chunk is finished in the round that asks it.  A larger
+        // content would rotate over the sources and spend the timeout of the
+        // dead publisher on a round of its own, which is the behaviour of
+        // item 3.1 and not the subject of this test.
         let chunk_size =
             crate::torrent::DEFAULT_CHUNK_SIZE.min(crate::storage::POOL_BLOCK_SIZE as u32) as usize;
-        let payload: Vec<u8> = (0..chunk_size + chunk_size / 2)
-            .map(|i| (i % 233) as u8)
-            .collect();
+        let payload: Vec<u8> = (0..chunk_size).map(|i| (i % 233) as u8).collect();
         let published = publisher
             .publish(
                 "a recording of a concert",
@@ -4447,6 +4448,7 @@ mod tests {
                 false,
             )
             .expect("the publisher publishes its content");
+        assert_eq!(published.chunk_count, 1, "the content is one chunk");
 
         // The link of the content is the link that travels: the content id
         // and the secret of the magnet.  It names no route - the holder of a
@@ -4467,12 +4469,12 @@ mod tests {
         let second = Engine::join(temp_config("swarm-second"), publisher.overlay_handle())
             .expect("the second client joins the overlay");
 
-        // A client that waits for an answer moves the nodes of the overlay
-        // it joined, and not the node of another client: the packets of the
-        // seed of the first client would never be moved while the second
-        // client waits for them.  The pump of the second client is therefore
-        // given the node of the first client as well, so that the transfer of
-        // the test does not wait for a timeout that is nobody's fault.
+        // A client that waits for an answer moves the nodes of the overlay it
+        // joined, and not the node of another client: the packets of the seed
+        // of the first client would never be moved while the second client
+        // waits for them.  The pump of the second client is therefore given
+        // the node of the first client as well, so that the transfer of the
+        // test does not wait for a timeout that is nobody's fault.
         {
             let mut polled = publisher.overlay_nodes.clone();
             polled.push(first.node.clone());
@@ -4485,13 +4487,13 @@ mod tests {
             second.node.set_pump(pump);
         }
 
+        // The first client downloads the content and becomes a seed of it.
         // Both engines move their nodes: the overlay is single threaded and
         // the packet of a peer that nobody polls never leaves its queue.
-        //
-        // The first client downloads the content and becomes a seed of it.
-        let status = first
-            .add_torrent(&link)
-            .expect("the link without a provider resolves by the announcement");
+        let status = match first.add_torrent(&link) {
+            Ok(status) => status,
+            Err(error) => panic!("the link does not resolve for the first client: {error}"),
+        };
         let id = status.id.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
@@ -4529,19 +4531,21 @@ mod tests {
         let (seed_route, seed_count) = {
             let seeds = crate::guard::lock(&first.seeds);
             (
-                seeds.first().expect("the finished transfer is a seed").route,
+                seeds.first().map(|seed| seed.route),
                 seeds.len(),
             )
         };
         assert_eq!(seed_count, 1, "the finished transfer is a seed");
-        let seed_route = seed_route.expect("the seed offered a route");
-        let routes = first
-            .node
-            .fetch_seeds(published.content_id)
-            .expect("the directory answers the question of the sources");
+        let seed_route = seed_route
+            .flatten()
+            .expect("the seed offered a route of its own");
+        let routes = match first.node.fetch_seeds(published.content_id) {
+            Ok(routes) => routes,
+            Err(error) => panic!("the directory does not name the sources: {error}"),
+        };
         assert!(
             routes.contains(&seed_route),
-            "the directory names the seed: {routes:?}"
+            "the directory names the seed {seed_route:?}: {routes:?}"
         );
         assert!(
             routes.contains(&published.provider_route),
@@ -4550,8 +4554,7 @@ mod tests {
 
         // The publisher leaves the overlay: the endpoint of its node is taken
         // out of the network, the way a provider that switched its machine
-        // off is gone.  A request that names it is not answered, and the
-        // route of the announcement leads nowhere.
+        // off is gone.  A request that names it is not answered.
         let provider = publisher.node.identity.info.addr.clone();
         publisher.overlay.network.set_endpoint(
             &provider,
@@ -4562,11 +4565,12 @@ mod tests {
         );
 
         // The second client holds only the link.  The source of the link is
-        // gone, so the plan and the chunks come from the seed of the first
+        // gone, so the plan and the chunk come from the seed of the first
         // client.
-        let status = second
-            .add_torrent(&link)
-            .expect("the link resolves while the publisher is gone");
+        let status = match second.add_torrent(&link) {
+            Ok(status) => status,
+            Err(error) => panic!("the link does not resolve while the publisher is gone: {error}"),
+        };
         let id = status.id.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
@@ -4606,9 +4610,10 @@ mod tests {
         let target =
             std::env::temp_dir().join(format!("blackbox-swarm-export-{}", std::process::id()));
         let _ = std::fs::remove_file(&target);
-        let written = second
-            .export(&listed[0].id, &target)
-            .expect("the second client exports the downloaded bytes");
+        let written = match second.export(&listed[0].id, &target) {
+            Ok(written) => written,
+            Err(error) => panic!("the second client does not export its bytes: {error}"),
+        };
         assert_eq!(written, payload.len() as u64);
         let downloaded = std::fs::read(&target).expect("the exported file is readable");
         assert_eq!(

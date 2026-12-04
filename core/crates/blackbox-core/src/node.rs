@@ -4743,7 +4743,7 @@ mod tests {
         // and the seeds follow in the order they offered themselves, once
         // each.
         let network = SimNetwork::new([87u8; 32]);
-        let (directory, publisher, client) = build_publishing_trio(&network);
+        let (_directory, publisher, client) = build_publishing_trio(&network);
         let (descriptor, secret) = a_descriptor_named(None, "a listed documentary");
         let keywords = vec!["listed".to_string()];
         let provider_route = publisher
