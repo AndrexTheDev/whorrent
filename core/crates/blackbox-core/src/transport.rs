@@ -272,6 +272,15 @@ pub struct PrivateRoute {
 /// A safety route and a private route combined.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompiledRoute {
+    /// The identifier of the private route that the sender compiled.
+    ///
+    /// A compiled route is the safety route of the sender plus the private
+    /// route of the receiver, and the identifier of the private route is
+    /// what the directory knows the receiver by.  It is kept here because
+    /// the receiver may have cleared its own route since - a peer reaches
+    /// the route it compiled, and the identity of the source is what tells
+    /// two sources of one content apart.
+    pub route_id: [u8; 32],
     /// Sender side of the route.
     pub safety: SafetyRoute,
     /// Receiver side of the route.
@@ -279,14 +288,12 @@ pub struct CompiledRoute {
 }
 
 impl CompiledRoute {
-    /// The identifier of the route that the receiver published.
+    /// The identifier of the private route that was compiled.
     ///
-    /// A compiled route is the safety route of the sender plus the private
-    /// route of the receiver, and the identifier of the private route is
-    /// what the directory knows the receiver by.  It is what tells two
-    /// sources of one content apart.
+    /// The route of a source is what the directory knows it by; the field
+    /// keeps it even when the receiver has published another route since.
     pub fn route_id(&self) -> [u8; 32] {
-        self.private.route_id
+        self.route_id
     }
 
     /// Total number of hops (safety + private, the exit excluded).

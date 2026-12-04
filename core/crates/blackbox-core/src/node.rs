@@ -2040,6 +2040,24 @@ impl Node {
         content_id: [u8; crate::torrent::CONTENT_ID_LEN],
         route_id: [u8; 32],
     ) -> Result<()> {
+        self.offer_seed_with_timeout(content_id, route_id, self.config.request_timeout)
+    }
+
+    /// Offer this node as a source with a timeout of the caller's own.
+    ///
+    /// A request that the engine makes as part of its start waits for an
+    /// answer that only the start itself can give: the nodes of the overlay
+    /// are moved by the caller, so a start that waits for the default
+    /// timeout of a request waits for it in full before it can move
+    /// anything.  The engine therefore asks with a short timeout during the
+    /// start, and the directory is asked again by the first round of the
+    /// transfer if the answer did not arrive.
+    pub fn offer_seed_with_timeout(
+        &self,
+        content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+        route_id: [u8; 32],
+        timeout: Duration,
+    ) -> Result<()> {
         let directory = self
             .directory()
             .ok_or_else(|| Error::InvalidArgument("no directory configured".into()))?;
@@ -2048,7 +2066,7 @@ impl Node {
             route_id,
         };
         let hops = self.hops_to_node(&directory);
-        match self.request(&hops, request, self.config.request_timeout)? {
+        match self.request(&hops, request, timeout)? {
             Message::Response {
                 payload: ResponsePayload::Ok,
                 ..
@@ -2233,6 +2251,7 @@ impl Node {
         let mut private = private_route.clone();
         private.hops = private_hops;
         CompiledRoute {
+            route_id: private_route.route_id,
             safety: SafetyRoute {
                 hops: safety_hops,
             },

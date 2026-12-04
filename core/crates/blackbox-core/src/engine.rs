@@ -308,6 +308,14 @@ pub const RECOMMENDED_COVER_FRAMES: usize =
     crate::node::MAX_CHUNK_BATCH + crate::node::CHUNK_ROUND_MARGIN;
 /// Largest number of index shards a configuration may ask for.
 pub const MAX_INDEX_SHARDS: usize = 32;
+/// The time that the offer of a seed waits for the directory during a start.
+///
+/// The nodes of the overlay are moved by the caller: in the build of an
+/// engine and in the browser the caller is the one that is waiting for the
+/// answer, so a request of the start cannot use the timeout of a request of
+/// an ordinary round.  An offer that is not answered in this time is
+/// repeated by the first round of the transfer.
+pub const OFFER_TIMEOUT: Duration = Duration::from_millis(500);
 /// The number of attempts that fail in a row before a transfer is failed.
 ///
 /// Every attempt waits for the timeout of the request, so three of them
@@ -724,8 +732,23 @@ pub struct ProviderContent {
 /// has the bytes, keyed by that secret.  A seed is therefore not a second
 /// copy on the disk.
 pub struct Seed {
-    /// The plan of the content, as the publisher announced it.
-    pub descriptor: TorrentDescriptor,
+    /// The content id of the plan: the identifier of the content.
+    ///
+    /// The plan itself is not kept here.  A seed answers the plan out of the
+    /// list of the transfers of the client - the client is the one that
+    /// checked it - and the chunks out of the blinded store (item 3.1).  The
+    /// record is what the directory was told about: a content and a route.
+    pub content_id: [u8; crate::torrent::CONTENT_ID_LEN],
+    /// The identity of the seed in the list: the identifier of the plan.
+    ///
+    /// The plan itself is not kept here.  A seed that was offered to the
+    /// directory answers the plan out of the announcement and the chunks out
+    /// of the blinded store, and the plan of a content is the plan of the
+    /// publisher (item 3.1).  The node that holds the bytes keeps the plan in
+    /// its list of the transfers, and the two records stay the same size: a
+    /// test that offers a seed without a plan cannot make the handler of the
+    /// node answer a plan of its own under the name of the content.
+    pub descriptor_id: [u8; 16],
     /// The secret of the magnet, which is the key of the blinded store.
     pub secret: [u8; crate::torrent::SECRET_LEN],
     /// The route of this node that a peer may use to reach the seed.
@@ -840,6 +863,13 @@ pub struct Engine {
     search_cache: Mutex<HashMap<[u8; crate::torrent::CONTENT_ID_LEN], IndexSlot>>,
     /// The nodes of the overlay (used by [`Engine::tick`]).
     overlay_nodes: Vec<Arc<Node>>,
+    /// The offers of a seed that the start made and that did not answer.
+    ///
+    /// The build of an engine cannot wait for a request of the network: the
+    /// nodes of the overlay are moved by the caller, and the caller is the
+    /// build that is waiting.  An offer that the build made is repeated by
+    /// the first round of the engine.
+    pending_offers: Mutex<Vec<([u8; crate::torrent::CONTENT_ID_LEN], [u8; 32])>>,
     /// Stop flag.
     stop: Arc<AtomicBool>,
     /// The last forensic audit of the store.
@@ -1255,6 +1285,7 @@ impl Engine {
             torrents: Mutex::new(Vec::new()),
             search_cache: Mutex::new(HashMap::new()),
             overlay_nodes: nodes.clone(),
+            pending_offers: Mutex::new(Vec::new()),
             stop,
             audit: Mutex::new(None),
             audit_runs: AtomicU64::new(0),
@@ -1267,12 +1298,14 @@ impl Engine {
         // client.
         if let Some((provider, catalogue)) = built {
             if let Some(content) = catalogue {
+                let catalogue_id = content.descriptor.info_hash;
                 // The plan was announced above, before the client of the
                 // discovery plane read the shape of the index.
                 crate::guard::lock(&*engine.provider).insert(content);
                 provider.set_handler(Arc::new(SeederHandler {
                     content: engine.provider.clone(),
                     seeds: engine.seeds.clone(),
+                    plans: None,
                     store: engine.store.clone(),
                 }));
             }
@@ -1288,9 +1321,21 @@ impl Engine {
             serve: SeederHandler {
                 content: engine.provider.clone(),
                 seeds: engine.seeds.clone(),
+                plans: Some(engine.torrents.clone()),
                 store: engine.store.clone(),
             },
         }));
+
+
+        // The catalogue of the demonstration is an engine content like
+        // every other one: the node that holds it is a source of it, and it
+        // is offered to the directory as a seed (item 3.1).  The offer is
+        // not made here, because this body is the start that would have to
+        // move the nodes that answer it: it is remembered, and the first
+        // round of the engine makes it (`Engine::tick`).
+        if let Some(route) = client.private_route() {
+            crate::guard::lock(&engine.pending_offers).push((catalogue_id, route.route_id));
+        }
 
         // The transfer worker requests the missing chunks.  The browser build
         // has no threads, there the caller drives the transfers with
@@ -1367,12 +1412,34 @@ impl Engine {
     /// The browser build has no threads, there the caller pumps the engine
     /// from its event loop.  Returns `true` when something happened.
     pub fn tick(&self) -> bool {
+        self.make_pending_offers();
         let mut progressed = false;
         for node in &self.overlay_nodes {
             progressed |= node.poll_once();
         }
         self.pump();
         progressed
+    }
+
+    /// Offer the seeds that the start of the engine could not offer.
+    ///
+    /// The build of an engine announces the catalogue of the demonstration,
+    /// and it cannot wait for the answer of the directory: the nodes of the
+    /// overlay are moved by the caller, and the caller is the build.  The
+    /// offers are remembered and made here, in the first round of the
+    /// engine, which is where every other node of the overlay is moved.
+    fn make_pending_offers(&self) {
+        let pending: Vec<([u8; crate::torrent::CONTENT_ID_LEN], [u8; 32])> =
+            crate::guard::lock(&self.pending_offers).drain(..).collect();
+        let mut again = Vec::new();
+        for (content_id, route) in pending {
+            if self.node.offer_seed(content_id, route).is_err() {
+                again.push((content_id, route));
+            }
+        }
+        if !again.is_empty() {
+            crate::guard::lock(&self.pending_offers).extend(again);
+        }
     }
 
     /// Move the transfers of the private overlay.
@@ -1687,6 +1754,7 @@ impl Engine {
         self.node.set_handler(Arc::new(SeederHandler {
             content: self.provider.clone(),
             seeds: self.seeds.clone(),
+            plans: None,
             store: self.store.clone(),
         }));
         Ok(PublishOutcome {
@@ -1833,7 +1901,7 @@ impl Engine {
         if let Some(descriptor) = &torrents[index].descriptor {
             let descriptor_id = crate::torrent::descriptor_id(descriptor);
             crate::guard::lock(&self.seeds)
-                .retain(|seed| crate::torrent::descriptor_id(&seed.descriptor) != descriptor_id);
+                .retain(|seed| seed.descriptor_id != descriptor_id);
         }
         torrents.remove(index);
         Ok(status)
@@ -2566,14 +2634,24 @@ impl Engine {
         // The seed answers before the directory names it.
         {
             let mut seeds = crate::guard::lock(&self.seeds);
-            seeds.retain(|seed| crate::torrent::descriptor_id(&seed.descriptor) != descriptor_id);
+            seeds.retain(|seed| seed.descriptor_id != descriptor_id);
             seeds.push(Seed {
-                descriptor: descriptor.clone(),
+                content_id: descriptor.info_hash,
+                descriptor_id,
                 secret: *secret,
                 route: Some(route.route_id),
             });
         }
-        self.node.offer_seed(descriptor.info_hash, route.route_id)?;
+        // The offer is asked with a timeout of its own and not with the
+        // timeout of a request of a round.  The requests of the offer move
+        // the nodes of the overlay, and one of the nodes that are moved can
+        // answer the round of the transfer that is being counted: the offer
+        // then waits while the round that waits for it runs.  A short bound
+        // turns that into an offer that is repeated by the next round
+        // instead of a round that is held for the whole timeout.
+        self.node
+            .offer_seed_with_timeout(descriptor.info_hash, route.route_id, OFFER_TIMEOUT)
+            .map_err(|error| Error::Protocol(format!("the seed is not named yet: {error}")))?;
         Ok(())
     }
 
@@ -3537,47 +3615,88 @@ struct SeederHandler {
     /// roles are one handler, because a node has one of them at a time and
     /// the node that publishes is the node that downloads as well.
     seeds: Arc<Mutex<Vec<Seed>>>,
+    /// The transfers of the client, which hold the plans of the seeds.
+    ///
+    /// A seed keeps the identifier of its plan and the secret and nothing
+    /// else: the plan of a content is the plan that the publisher announced,
+    /// and the client that downloaded the content is the one that checked
+    /// it.  The handler is given that list, so that the plan it hands out
+    /// and the bytes it serves are the plan and the bytes the client
+    /// checked.  The seeder of a publication has no list and serves the
+    /// record of the served content instead.
+    plans: Option<Arc<Mutex<Vec<TorrentEntry>>>>,
     /// The blinded store that holds the chunks of the seeds.
     store: Arc<BlindedStore>,
 }
 
 impl SeederHandler {
+    /// The plan of a content, from the list of the transfers of the client.
+    fn plan_of(&self, content_id: &[u8; crate::torrent::CONTENT_ID_LEN]) -> Option<TorrentDescriptor> {
+        let plans = self.plans.as_ref()?;
+        let entries = crate::guard::lock(plans);
+        entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .descriptor
+                    .as_ref()
+                    .map(|descriptor| descriptor.info_hash == *content_id)
+                    .unwrap_or(false)
+            })
+            .and_then(|entry| entry.descriptor.clone())
+    }
+
+    /// The plan of a content, from the identifier of its plan.
+    fn plan_for_descriptor(&self, descriptor_id: &[u8; 16]) -> Option<TorrentDescriptor> {
+        let plans = self.plans.as_ref()?;
+        let entries = crate::guard::lock(plans);
+        entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .descriptor
+                    .as_ref()
+                    .map(|descriptor| crate::torrent::descriptor_id(descriptor) == *descriptor_id)
+                    .unwrap_or(false)
+            })
+            .and_then(|entry| entry.descriptor.clone())
+    }
+
     /// Whether the node holds a content for a proof, as a seed.
     ///
     /// The answer is the handler of that seed: the plan of a seed is the
     /// plan of the content, and the chunks are read out of the store.
     fn seed_for(&self, index: u64, proof: &[u8; 32]) -> Option<SeedHandler> {
-        let seeds = crate::guard::lock(&self.seeds);
-        seeds
-            .iter()
-            .find(|seed| {
-                crate::torrent::verify_chunk_proof(
-                    &seed.secret,
-                    &seed.descriptor.info_hash,
-                    index,
-                    proof,
-                )
-            })
-            .map(|seed| SeedHandler {
-                store: self.store.clone(),
-                storage_key: crate::storage::storage_key(&seed.secret),
-                descriptor: seed.descriptor.clone(),
-                secret: seed.secret,
-            })
+        let (content_id, secret) = {
+            let seeds = crate::guard::lock(&self.seeds);
+            let seed = seeds.iter().find(|seed| {
+                crate::torrent::verify_chunk_proof(&seed.secret, &seed.content_id, index, proof)
+            })?;
+            (seed.content_id, seed.secret)
+        };
+        let descriptor = self.plan_of(&content_id)?;
+        Some(SeedHandler {
+            store: self.store.clone(),
+            storage_key: crate::storage::storage_key(&secret),
+            descriptor,
+            secret,
+        })
     }
 
     /// Whether the node holds a content for a descriptor id, as a seed.
     fn seed_for_descriptor(&self, descriptor_id: &[u8; 16]) -> Option<SeedHandler> {
-        let seeds = crate::guard::lock(&self.seeds);
-        seeds
-            .iter()
-            .find(|seed| crate::torrent::descriptor_id(&seed.descriptor) == *descriptor_id)
-            .map(|seed| SeedHandler {
-                store: self.store.clone(),
-                storage_key: crate::storage::storage_key(&seed.secret),
-                descriptor: seed.descriptor.clone(),
-                secret: seed.secret,
-            })
+        let secret = {
+            let seeds = crate::guard::lock(&self.seeds);
+            let seed = seeds.iter().find(|seed| seed.descriptor_id == *descriptor_id)?;
+            seed.secret
+        };
+        let descriptor = self.plan_for_descriptor(descriptor_id)?;
+        Some(SeedHandler {
+            store: self.store.clone(),
+            storage_key: crate::storage::storage_key(&secret),
+            descriptor,
+            secret,
+        })
     }
 }
 
@@ -3890,14 +4009,18 @@ impl RequestHandler for EngineHandler {
                     .or_else(|| provider.single())
                     .map(|content| (content.descriptor.clone(), content.magnet.secret, content.discoverable))
                     // Otherwise the content is one that this client
-                    // downloaded: the plan is the plan of the announcement,
-                    // and the secret never travels.
+                    // downloaded: the plan is the plan that the client holds
+                    // for the content, and the secret never travels.
                     .or_else(|| {
-                        let seeds = crate::guard::lock(&self.engine.seeds);
-                        let seed = seeds.iter().find(|seed| {
-                            crate::torrent::descriptor_id(&seed.descriptor) == *descriptor_id
-                        })?;
-                        Some((seed.descriptor.clone(), seed.secret, false))
+                        let secret = {
+                            let seeds = crate::guard::lock(&self.engine.seeds);
+                            seeds
+                                .iter()
+                                .find(|seed| seed.descriptor_id == *descriptor_id)?
+                                .secret
+                        };
+                        let descriptor = self.serve.plan_for_descriptor(descriptor_id)?;
+                        Some((descriptor, secret, false))
                     })
                     .ok_or_else(|| Error::NotFound("this node serves no content".into()))?;
                 let (descriptor, secret, discoverable) = content;
@@ -4546,6 +4669,10 @@ mod tests {
                 seeds.len(),
             )
         };
+        // The publisher offers its own content as well (the first round of
+        // the engine does it), so the list of the seeds of this node is not
+        // the list of the directory: the client of the first transfer is the
+        // seed that this test is about.
         assert_eq!(seed_count, 1, "the finished transfer is a seed");
         let seed_route = seed_route
             .flatten()
@@ -5143,6 +5270,7 @@ mod tests {
             inner: SeederHandler {
                 content: engine.provider.clone(),
                 seeds: engine.seeds.clone(),
+                plans: None,
                 store: engine.store.clone(),
             },
         }));
@@ -5928,6 +6056,7 @@ mod tests {
         let handler = SeederHandler {
             content: engine.provider.clone(),
             seeds: engine.seeds.clone(),
+            plans: None,
             store: engine.store.clone(),
         };
         let (index, proof) = {
