@@ -17,6 +17,7 @@
 //! | `reply_path_flood` | a peer asks for a reply path of thousands of hops | the malformed request is dropped and the node stays responsive |
 //! | `relay_to_a_stranger` | a layer that names a host that is not a node of the network | the relay drops the packet, counts the drop and forwards nothing |
 //! | `reply_path_to_a_stranger` | a reply path whose first hop is a host that is not a node of the network | the request is refused and counted, and no packet reaches the host of the attacker |
+//! | `receiver_of_a_route` | the directory and the index hand out the route of a content | the peer that answers is the address that the route names, so every sender learns who serves the content |
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1494,7 +1495,95 @@ fn frames_of_a_transfer(overlay: &TestOverlay, chunks: u64) -> Result<usize> {
     Ok(frames as usize)
 }
 
-const SCENARIOS: [fn() -> Result<ScenarioResult>; 11] = [
+/// Scenario 12: the receiver of a route is not hidden (roadmap item 1.1).
+///
+/// The private route is sealed to the publisher and to the directory, but the
+/// directory has to open it to hand it out to a sender, and the exit of the
+/// route *is* the receiver, with its address.  A rendezvous point is what
+/// removes that gap: the route would end at a point that the receiver keeps,
+/// and the exit of the route would no longer be the machine that holds the
+/// content.
+///
+/// The scenario measures the gap instead of arguing about it.  It adds the
+/// link of the content to a client, and reads two things: the address that
+/// the client has to send a chunk request to, which is the address of the
+/// provider, and the packets that the client sent to that address.  The
+/// scenario passes when **both** are true - the client learns the address of
+/// the receiver, and it has to use it.  A build that hides the receiver
+/// behind a rendezvous point makes the first half false, and this scenario
+/// is where the change is noticed.  The snapshot of the day the item was
+/// written is a separate test (`sim::tests::the_receiver_of_a_route_was_visible`),
+/// because the fact itself stays true until the item is done.
+pub fn scenario_receiver_of_a_route() -> Result<ScenarioResult> {
+    let overlay = TestOverlay::build([109u8; 32], 8, qa_config(false))?;
+    let receiver = overlay.provider.identity.info.addr.clone();
+
+    // The link of the content, as a client receives it from the directory:
+    // the route of the provider is fetched the way a client fetches it.
+    let private = overlay.fetch_provider_route(&overlay.client)?;
+    let exit = private.exit.addr.clone();
+    let exit_is_the_receiver = exit == receiver;
+
+    // The client asks for a chunk over the route it was handed, and the
+    // network is watched for the address of the receiver.
+    let compiled = overlay.client.build_compiled_route(&private);
+    let hops = compiled.hops();
+    let proof = crate::torrent::chunk_proof(&overlay.secret, &overlay.content_id, 0);
+    overlay.network.clear_log();
+    let answer = overlay.client.request(
+        &hops,
+        RequestPayload::Chunk {
+            index: 0,
+            proof,
+            extra: Vec::new(),
+        },
+        Duration::from_secs(4),
+    );
+    let served = match answer {
+        Ok(Message::Response {
+            payload: ResponsePayload::Chunk { .. } | ResponsePayload::Chunks { .. },
+            ..
+        }) => true,
+        _ => false,
+    };
+    for _ in 0..64 {
+        for node in &overlay.nodes {
+            node.poll_once();
+        }
+    }
+    let to_the_receiver = overlay
+        .network
+        .log()
+        .iter()
+        .filter(|record| record.to == receiver)
+        .count();
+
+    let passed = exit_is_the_receiver && to_the_receiver > 0 && served;
+    Ok(ScenarioResult {
+        id: "receiver_of_a_route".into(),
+        title: "The directory hands the sender the address of the receiver".into(),
+        passed,
+        summary: if passed {
+            format!(
+                "the route of the content ends at the receiver itself ({receiver}) and the \
+                 packets of the client go to it ({to_the_receiver} of them): every sender, and \
+                 the directory on the way, learns who serves the content"
+            )
+        } else {
+            format!(
+                "the exit of the route is the receiver: {exit_is_the_receiver}, packets to the \
+                 receiver: {to_the_receiver}, the content was served: {served}"
+            )
+        },
+        metrics: serde_json::json!({
+            "the_exit_of_the_route_is_the_receiver": exit_is_the_receiver,
+            "packets_to_the_receiver": to_the_receiver,
+            "the_content_was_served": served,
+        }),
+    })
+}
+
+const SCENARIOS: [fn() -> Result<ScenarioResult>; 12] = [
     scenario_sybil_eclipse,
     scenario_disk_forensics,
     scenario_liveness_leak,
@@ -1506,6 +1595,7 @@ const SCENARIOS: [fn() -> Result<ScenarioResult>; 11] = [
     scenario_relay_to_a_stranger,
     scenario_reply_path_to_a_stranger,
     scenario_packet_count,
+    scenario_receiver_of_a_route,
 ];
 
 /// Run every adversarial scenario.
@@ -1536,3 +1626,57 @@ pub fn scenario_count() -> usize {
 /// Guard against unused imports in release builds.
 #[allow(dead_code)]
 fn _unused(_: &Mutex<u8>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_receiver_of_a_route_was_visible() {
+        // Roadmap item 1.1: the gap is real today, and the scenario that
+        // measures it passes because the gap is there.  A runner that reads
+        // only a green self test would take a passing scenario for a closed
+        // gap; this test names the fact instead.
+        //
+        // When the item is done, the scenario starts to fail and this test is
+        // the one that has to be rewritten: the receiver of the route is no
+        // longer the exit of the route, and the scenario becomes the check
+        // that the rendezvous point holds.
+        let result = scenario_receiver_of_a_route().expect("the scenario runs");
+        assert!(
+            result.passed,
+            "the receiver of a route is still the exit of it, the scenario says: {}",
+            result.summary
+        );
+        let metrics = &result.metrics;
+        assert_eq!(
+            metrics["the_exit_of_the_route_is_the_receiver"], true,
+            "the directory hands out a route that ends at the receiver: {metrics}"
+        );
+        assert!(
+            metrics["packets_to_the_receiver"].as_u64().unwrap_or(0) > 0,
+            "the packets of a sender go to the machine of the receiver: {metrics}"
+        );
+    }
+
+    #[test]
+    fn every_scenario_of_the_self_test_runs_and_names_itself() {
+        // The report is what the console and the application show, so the
+        // number of the scenarios and the identifier of every one of them
+        // have to agree with the list that is run.
+        let report = run_self_test();
+        assert_eq!(
+            report.scenarios.len(),
+            scenario_count(),
+            "the report has one entry per scenario"
+        );
+        for scenario in &report.scenarios {
+            assert_ne!(scenario.id, "unknown", "a scenario failed to run");
+            assert!(
+                scenario.passed,
+                "the scenario {} failed: {}",
+                scenario.id, scenario.summary
+            );
+        }
+    }
+}
