@@ -909,7 +909,10 @@ pub fn route_work_digest(
     buffer.extend_from_slice(publisher);
     buffer.extend_from_slice(route_id);
     let digest = crate::crypto::sha3_512(&buffer);
-    buffer.zeroize();
+    // The bytes of the buffer are zeroed in place: `Vec::zeroize` of the
+    // crate clears the vector, and the buffer would be freed without its
+    // bytes ever being overwritten.
+    buffer.as_mut_slice().zeroize();
     digest
 }
 

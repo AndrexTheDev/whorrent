@@ -769,7 +769,10 @@ impl SeedPayload {
 
 impl Drop for SeedPayload {
     fn drop(&mut self) {
-        self.0.zeroize();
+        // The bytes are zeroed in place, as the wipes of the crate do it:
+        // `Vec::zeroize` of the crate clears the vector, which would free the
+        // bytes without the zeroing ever reaching them.
+        self.0.as_mut_slice().zeroize();
         // A test may look at the allocation after the wipe and before it is
         // freed; the recording is the same thread-local hook that the wipes
         // of `crate::node` use.
