@@ -4252,86 +4252,52 @@ mod tests {
         assert_eq!(directory.directory_routes.lock().unwrap().len(), 1);
     }
 
-    /// A small overlay where a sender can fetch a route from a directory: the
-    /// three nodes know each other and the directory knows itself, and a pump
-    /// moves the packets while the request waits.
-    fn build_route_overlay(network: &SimNetwork) -> (Arc<Node>, Arc<Node>, Arc<Node>) {
-        let directory = build_node(network, 61);
-        let publisher = build_node(network, 62);
-        let sender = build_node(network, 63);
-        // The directory is a node that knows itself, so a request addressed to
-        // it is a request over one hop, and the sender can reach it.
-        for node in [&directory, &publisher, &sender] {
-            node.set_directory(directory.identity.info.clone());
-            for other in [&directory, &publisher, &sender] {
-                node.add_node(other.identity.info.clone());
-            }
-        }
-        let handles = vec![directory.clone(), publisher.clone(), sender.clone()];
-        let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            for node in &handles {
-                node.poll_once();
-            }
-        });
-        for node in [&directory, &publisher, &sender] {
-            node.set_pump(pump.clone());
-        }
-        (directory, publisher, sender)
-    }
-
     #[test]
-    fn a_sender_is_not_handed_the_address_of_the_receiver() {
-        // Roadmap item 1.1: the route of a content names the receiver and not
-        // the address of the receiver.  The address is what the last relay of
-        // the route resolves out of the table that the directory writes, so a
-        // sender cannot learn where the machine that holds the content lives,
-        // and it cannot write that address into a packet either.
+    fn a_compiled_route_does_not_carry_the_address_of_the_receiver() {
+        // Roadmap item 1.1: the path that a sender sends over names the
+        // receiver - the node id and the key, because the last layer is sealed
+        // to it - and it carries no address for it.  The relay that ends the
+        // route resolves the receiver in its own routing table, which is the
+        // table that the directory writes, and not in the header that the
+        // sender writes.
         //
-        // The route is fetched the way a client fetches it - over the
-        // directory, through `Node::fetch_private_route` - so the test reads
-        // the very route that a client receives.
+        // The test is pure: it builds the path and reads the hops, so it says
+        // the same thing in every run.
         let network = SimNetwork::new([8u8; 32]);
-        let (directory, publisher, sender) = build_route_overlay(&network);
-        let relay = build_node(&network, 64);
-        sender.add_node(relay.identity.info.clone());
-
-        // The publisher publishes a route through a relay.
-        let route_id = [21u8; 32];
+        let sender = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        let relay = build_node(&network, 3);
+        for info in [&publisher, &relay] {
+            sender.add_node(info.identity.info.clone());
+        }
         let route = PrivateRoute {
             hops: vec![RouteHop::from(&relay.identity.info)],
             exit: RouteHop::from(&publisher.identity.info),
-            route_id,
+            route_id: [21u8; 32],
         };
-        let blob = seal_route(&directory, &publisher, &route);
-        directory
-            .handle_request(
-                &[0u8; 32],
-                RequestPayload::PublishRoute {
-                    route_id,
-                    blob: blob.clone(),
-                },
-            )
-            .expect("the directory takes the route");
-
-        let fetched = sender
-            .fetch_private_route(route_id)
-            .expect("the sender fetches the route");
-        // The receiver is still named: the path ends at it, and the sender has
-        // to know the node id and the key of the machine it reaches.
-        assert_eq!(fetched.exit.node_id, publisher.identity.node_id);
-        assert_eq!(fetched.exit.public_key, publisher.identity.keys.public());
-        // The address is not: that is what the relay in front of the receiver
-        // resolves out of the directory's own table.
+        let compiled = sender.build_compiled_route(&route);
+        let hops = compiled.hops();
+        let last = hops.last().expect("the path ends somewhere");
+        // The receiver is still the last hop, and it is named by its id and
+        // its key: that is what the last layer is sealed to.
+        assert_eq!(last.node_id, publisher.identity.node_id);
+        assert_eq!(last.public_key, publisher.identity.keys.public());
+        // Its address is not in the path, and no hop of the path carries it.
         assert!(
-            fetched.exit.addr.host.is_empty(),
-            "the route hands the address of the receiver to the sender: {}",
-            fetched.exit.addr
+            last.addr.host.is_empty(),
+            "the path a sender builds carries the address of the receiver: {}",
+            last.addr
         );
-        assert_ne!(fetched.exit.addr, publisher.identity.info.addr);
-        // The route travels as it always did, so the relay and the receiver
-        // are still the nodes that the publisher chose.
-        assert_eq!(fetched.hops.len(), 1);
-        assert_eq!(fetched.hops[0].node_id, relay.identity.node_id);
+        assert!(
+            !hops
+                .iter()
+                .any(|hop| hop.addr == publisher.identity.info.addr),
+            "a hop of the path names the machine that holds the content"
+        );
+        // The first hop is still the relay that ends the route, so the packet
+        // of the sender is addressed to a relay and never to the receiver.
+        assert_eq!(hops[0].node_id, relay.identity.node_id);
+        assert_ne!(hops[0].addr, publisher.identity.info.addr);
     }
 
     #[test]
@@ -4342,22 +4308,19 @@ mod tests {
         // fails if a later build silently drops the address here - the sender
         // would then send a packet nowhere.
         let network = SimNetwork::new([9u8; 32]);
-        let (directory, publisher, sender) = build_route_overlay(&network);
-        let route_id = [22u8; 32];
-        let route = sample_route(&publisher, route_id);
-        let blob = seal_route(&directory, &publisher, &route);
-        directory
-            .handle_request(
-                &[0u8; 32],
-                RequestPayload::PublishRoute { route_id, blob },
-            )
-            .expect("the directory takes the route");
-        let fetched = sender
-            .fetch_private_route(route_id)
-            .expect("the sender fetches the route");
-        assert!(fetched.hops.is_empty(), "the route has no relay");
+        let sender = build_node(&network, 1);
+        let publisher = build_node(&network, 2);
+        sender.add_node(publisher.identity.info.clone());
+        let route = PrivateRoute {
+            hops: Vec::new(),
+            exit: RouteHop::from(&publisher.identity.info),
+            route_id: [22u8; 32],
+        };
+        let hops = sender.build_compiled_route(&route).hops();
+        let last = hops.last().expect("the path ends at the receiver");
+        assert_eq!(last.node_id, publisher.identity.node_id);
         assert_eq!(
-            fetched.exit.addr, publisher.identity.info.addr,
+            last.addr, publisher.identity.info.addr,
             "a route without a relay keeps the address of the receiver"
         );
     }

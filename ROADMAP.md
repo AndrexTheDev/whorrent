@@ -157,9 +157,11 @@ layer over, and there the sender still addresses the receiver;
 residue so that nobody can mistake it for closed.
 
 **How it is proved.**  The scenario above and its tripwire, and the node
-regression `node::tests::a_sender_is_not_handed_the_address_of_the_receiver`,
-which fetches a published route through a relay and checks that the receiver
-is still named and that its address is gone.
+regression
+`node::tests::a_compiled_route_does_not_carry_the_address_of_the_receiver`,
+which builds the path a sender sends over and checks that the receiver is
+still named with its node id and its key, that its address is gone, and that
+the first hop of the path is the relay and not the receiver.
 
 ### 1.2 The directory accepts a route from everybody
 
