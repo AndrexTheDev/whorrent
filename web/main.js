@@ -736,6 +736,7 @@ function connectActions() {
                 // button that started it: the search that answered is not
                 // the reason of the refusal.
                 state.addReason = describeError(payload);
+                window.__blackboxAddReason = state.addReason;
                 renderSearch(state.hits, state.searchReason, state.addReason);
                 setEngineState(describeError(payload), 'error');
                 return;
@@ -815,6 +816,10 @@ async function boot() {
         // the transfer worker of the engine makes progress.
         window.__blackboxTicks = 0;
         window.__blackboxError = undefined;
+        // The reason of the last add that the core refused is exposed as
+        // well: a download that never reaches the list of the transfers is
+        // a refused call, and the test has to be able to quote it.
+        window.__blackboxAddReason = null;
         setInterval(() => {
             try {
                 state.engine.tickMany(1);

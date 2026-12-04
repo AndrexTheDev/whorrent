@@ -10,6 +10,22 @@ const { test, expect } = require('@playwright/test');
 // message because a silent exception in the engine is the usual cause.
 let pageFailures = [];
 
+// What the page says about the engine of the test: the state of the
+// console, the reason of the last call that the core refused, and the
+// transfers that the engine holds.  A test that only says "the transfer is
+// not visible" leaves the reader with the question of why, and the answer
+// is on the page.
+async function engineState(page) {
+    return page.evaluate(() => ({
+        error: window.__blackboxError,
+        engine: document.querySelector('#engine-state')?.textContent,
+        addReason: window.__blackboxAddReason,
+        settings: document.querySelector('#settings-notice')?.textContent,
+        torrents: window.__blackboxTorrents,
+        ticks: window.__blackboxTicks,
+    }));
+}
+
 test.describe('BlackBox core in the browser', () => {
     test.beforeEach(async ({ page }) => {
         const failures = [];
@@ -117,7 +133,12 @@ test.describe('BlackBox core in the browser', () => {
 
         await expect(page.locator('.tab[data-tab="transfers"]')).toHaveClass(/tab-active/);
         const transfer = page.locator('#transfer-list .result').first();
-        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
+        await expect(
+            transfer,
+            `console: ${pageFailures.join(' | ')} | engine: ${JSON.stringify(
+                await engineState(page)
+            )}`
+        ).toBeVisible();
 
         // The transfer worker runs in the browser, the console pumps the
         // overlay, so the chunks arrive within a few seconds.
@@ -415,7 +436,12 @@ test.describe('BlackBox core in the browser', () => {
         await page.locator('#search-results button[data-action="download"]').click();
 
         const transfer = page.locator('#transfer-list .result').first();
-        await expect(transfer, `console: ${pageFailures.join(' | ')}`).toBeVisible();
+        await expect(
+            transfer,
+            `console: ${pageFailures.join(' | ')} | engine: ${JSON.stringify(
+                await engineState(page)
+            )}`
+        ).toBeVisible();
 
         await page.locator('.tab[data-tab="settings"]').click();
         await page.locator('#wipe-button').click();
