@@ -182,6 +182,7 @@ impl From<&OverlayFacts> for OverlayHandle {
             shard_routes: facts.shard_routes.clone(),
             known_nodes: facts.known_nodes.clone(),
             nodes: facts.nodes.clone(),
+            joined: facts.joined.clone(),
         }
     }
 }
@@ -217,6 +218,13 @@ pub struct OverlayHandle {
     /// thread of its own has nobody else to move those packets, so its pump
     /// moves them; with a thread the engine that built the overlay does.
     nodes: Vec<Arc<Node>>,
+    /// The clients that joined the overlay after it was built.
+    ///
+    /// The list is the one of the overlay itself and not the one of this
+    /// handle: a client that joined is moved by the engine that built the
+    /// overlay as well, so that it answers the peers of the overlay and not
+    /// only the peers of its own engine.
+    joined: Arc<Mutex<Vec<Arc<Node>>>>,
 }
 
 /// What an engine knows about the overlay it lives in.
@@ -227,6 +235,14 @@ struct OverlayFacts {
     network: crate::net::SimNetwork,
     /// The nodes of the overlay (the ones that its engine built).
     nodes: Vec<Arc<Node>>,
+    /// The nodes of the clients that joined the overlay.
+    ///
+    /// The simulated network is a queue per node, and a packet leaves a
+    /// queue only when somebody polls the node.  A client that joined has
+    /// nobody else to move it, so the engine that built the overlay moves it
+    /// as well: a client answers another client, and the answer of a peer
+    /// that nobody polls never arrives.
+    joined: Arc<Mutex<Vec<Arc<Node>>>>,
     directory: crate::transport::NodeInfo,
     shards: Vec<crate::transport::NodeInfo>,
     shard_routes: Vec<[u8; 32]>,
@@ -1062,7 +1078,13 @@ impl Engine {
                 // for their answer, and it shares the overlay with the
                 // engine that built it: without threads, the pump of this
                 // client moves the nodes of that engine as well.
-                start_network(&nodes, &overlay.nodes, &stop, config.background_threads);
+                start_network(
+                    &nodes,
+                    &overlay.nodes,
+                    &stop,
+                    config.background_threads,
+                    &overlay.joined,
+                );
                 (
                     overlay.directory.clone(),
                     overlay.shards.clone(),
@@ -1101,7 +1123,13 @@ impl Engine {
                 }
                 // The nodes answer the requests of the builder below, and
                 // the packets of a node that nobody moves never leave.
-                start_network(&nodes, &[], &stop, config.background_threads);
+                start_network(
+                    &nodes,
+                    &[],
+                    &stop,
+                    config.background_threads,
+                    &Arc::new(Mutex::new(Vec::new())),
+                );
 
                 // The seeder publishes its private route.
                 let provider_route = provider.publish_private_route(node_config.private_hops)?;
@@ -1259,6 +1287,10 @@ impl Engine {
             // overlay as well, and it hands them on with its own handle.
             known_nodes.extend(overlay.known_nodes.iter().cloned());
         }
+        let overlay_joined = match &joining {
+            Some(overlay) => overlay.joined.clone(),
+            None => Arc::new(Mutex::new(Vec::new())),
+        };
         let engine = Arc::new(Engine {
             config,
             joined: if joining.is_some() {
@@ -1274,6 +1306,11 @@ impl Engine {
                     Some(overlay) => overlay.nodes.clone(),
                     None => nodes.clone(),
                 },
+                // The list of the clients that joined is the one of the
+                // overlay itself: the engine that built the overlay moves
+                // them, so a client answers the peers of the overlay and not
+                // only the peers of its own engine.
+                joined: overlay_joined.clone(),
                 directory: directory_info.clone(),
                 shards: shard_infos.clone(),
                 shard_routes: shard_routes.clone(),
@@ -1293,6 +1330,35 @@ impl Engine {
             audit_runs: AtomicU64::new(0),
             transfer_rounds: AtomicU64::new(0),
         });
+
+        // The client is a node of the overlay from now on, and the engine
+        // that built the overlay moves it: a packet that *another* client
+        // addresses to this one is answered only when somebody polls it, and
+        // the overlay polls every client that joined it.  Without this a
+        // client that answered another client went quiet the moment its own
+        // loop stopped asking for chunks.
+        if joining.is_some() {
+            crate::guard::lock(&engine.overlay.joined).push(engine.node.clone());
+            // Without threads the pump of this client moves the nodes of the
+            // overlay that answers it.  A request that waits for an answer
+            // moves them, so the client does not wait for a timeout that
+            // nobody's fault is.
+            if !background_threads {
+                let mut polled = engine.overlay.nodes.clone();
+                {
+                    let joined = crate::guard::lock(&engine.overlay.joined);
+                    polled.extend(joined.iter().cloned());
+                }
+                let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    for node in &polled {
+                        node.poll_once();
+                    }
+                });
+                for node in &engine.joined {
+                    node.set_pump(pump.clone());
+                }
+            }
+        }
 
         // The seeder of the demonstration serves the catalogue.  The handler
         // shares the content with the engine, so there is only one state: a
@@ -2397,8 +2463,6 @@ impl Engine {
                 entry.magnet.descriptor_id,
             )
         };
-        let descriptor_id = descriptor_id
-            .ok_or_else(|| Error::InvalidArgument("the magnet carries no descriptor id".into()))?;
         // A link without a provider - the link that a blind search returns -
         // has no route of its own, and the directory is where the routes
         // are: the announcement carries the route of the publisher, and the
@@ -2438,6 +2502,13 @@ impl Engine {
                 }
             }
         };
+        // The plan is asked for by its identifier, and a link that names no
+        // plan is a link that the search of this client did not fill in.
+        // The route is resolved first: a content that nobody serves has no
+        // source to ask at all, and that is the reason the user has to read -
+        // a missing plan is a reason only once there is a peer to ask.
+        let descriptor_id = descriptor_id
+            .ok_or_else(|| Error::InvalidArgument("the magnet carries no descriptor id".into()))?;
 
         // The plan is asked of the sources of the content, the source of the
         // link first: a content that the publisher serves and a seed of it
@@ -2708,7 +2779,8 @@ impl Engine {
             id: String,
             /// The chunks that are missing, in order.
             missing: Vec<u64>,
-            route: Option<CompiledRoute>,
+            /// The sources of the content, in the order of this round.
+            routes: Vec<CompiledRoute>,
             /// The proofs of the missing chunks.
             proofs: Vec<[u8; 32]>,
         }
@@ -2756,18 +2828,14 @@ impl Engine {
                     // sees the whole transfer.  A content with one source -
                     // the usual case of a link that was just published -
                     // asks that one every round.
-                    let route = match item.alternates.len() {
-                        0 => item.route.clone(),
-                        count => item
-                            .alternates
-                            .get(item.source % count)
-                            .cloned()
-                            .or_else(|| item.route.clone()),
-                    };
                     Candidate {
                         id: item.status.id.clone(),
                         missing,
-                        route,
+                        routes: Engine::sources_of_round(
+                            item.route.clone(),
+                            &item.alternates,
+                            item.source,
+                        ),
                         proofs,
                     }
                 })
@@ -2777,7 +2845,7 @@ impl Engine {
             let Candidate {
                 id,
                 missing,
-                route,
+                routes,
                 mut proofs,
             } = candidate;
             if missing.is_empty() {
@@ -2822,15 +2890,19 @@ impl Engine {
                 }
                 continue;
             }
-            let route = match route {
-                Some(route) => route,
-                None => continue,
-            };
+            if routes.is_empty() {
+                // No source of the content is known: the transfer cannot
+                // ask anybody.  The failure is counted like the failure of a
+                // source, so the transfer fails with a reason the user can
+                // read instead of waiting forever.
+                self.note_transfer_failure(&id, "the content has no source to ask");
+                continue;
+            }
             // The first request of the round opens the session of cover
             // traffic; `close_session` fills the rest of it below.
             if self.config.cover_frames > 0 && session.is_none() {
                 self.node.begin_session();
-                session = Some(route.hops());
+                session = Some(routes[0].hops());
             }
             let first = proofs.remove(0);
             let extra: Vec<crate::node::ChunkRequest> = missing
@@ -2842,27 +2914,50 @@ impl Engine {
                     proof: *proof,
                 })
                 .collect();
-            let hops = route.hops();
-            let response = match self.node.request(
-                &hops,
-                RequestPayload::Chunk {
-                    index: missing[0],
-                    proof: first,
-                    extra,
-                },
-                self.node.config.request_timeout,
-            ) {
+            // The sources of the content are tried in the order of this
+            // round: a source that does not answer, or that answers without
+            // a chunk, costs its own timeout and not the transfer (item
+            // 3.1).  A content with one source asks it once and fails the
+            // way it did before, because there is nothing else to ask.
+            let mut attempt = Err(Error::NotFound(
+                "the content has no source to ask".into(),
+            ));
+            let mut answered = false;
+            for route in &routes {
+                let hops = route.hops();
+                match self.node.request(
+                    &hops,
+                    RequestPayload::Chunk {
+                        index: missing[0],
+                        proof: first,
+                        extra: extra.clone(),
+                    },
+                    self.node.config.request_timeout,
+                ) {
+                    Ok(response) => {
+                        attempt = Ok(response);
+                        answered = true;
+                    }
+                    Err(error) => {
+                        // The source is dropped from the rotation of this
+                        // transfer: the client cannot tell a peer that is
+                        // gone from a peer that does not want to answer.
+                        self.drop_route(&id, route.route_id());
+                        attempt = Err(error);
+                    }
+                }
+                if answered {
+                    break;
+                }
+            }
+            let response = match attempt {
                 Ok(response) => response,
                 Err(error) => {
-                    // The source did not answer.  The other sources of the
-                    // content are tried before the transfer is counted as
-                    // failed: the peers that downloaded a content are the
-                    // reason a content of a publisher that went away can
-                    // still be had (item 3.1).  The directory is asked for
-                    // them once, and only when the source of the link
-                    // stopped answering: a content that works does not cost
-                    // a single message more than before.
-                    if self.drop_failed_source(&id) || self.learn_sources(&id) {
+                    // Every source of this round failed.  The directory is
+                    // asked for the peers that downloaded the content, and
+                    // the transfer goes on if one of them is new: a content
+                    // whose publisher went away can still be had (item 3.1).
+                    if self.learn_sources(&id) {
                         continue;
                     }
                     // No source left.  A few attempts in a row mean that the
@@ -2904,13 +2999,17 @@ impl Engine {
                 }
             };
             if chunks.is_empty() {
-                // The provider answered, but it did not send a single
-                // chunk.  That is not progress: a provider that answers
-                // with nothing is as gone as a provider that does not
-                // answer at all, and the transfer would wait for it for
-                // the whole lifetime of the client without ever telling
-                // anybody that it is stuck.
-                if self.drop_failed_source(&id) || self.learn_sources(&id) {
+                // The source answered, but it did not send a single chunk.
+                // That is not progress: a source that answers with nothing is
+                // as gone as a source that does not answer at all, and the
+                // transfer would wait for it for the whole lifetime of the
+                // client without ever telling anybody that it is stuck.  The
+                // sources of this round were all tried already, so the
+                // directory is asked for the peers that hold the content.
+                for route in &routes {
+                    self.drop_route(&id, route.route_id());
+                }
+                if self.learn_sources(&id) {
                     continue;
                 }
                 self.note_transfer_failure(&id, "the provider answered without a chunk");
@@ -2943,6 +3042,43 @@ impl Engine {
         }
     }
 
+    /// The sources that the next round of a transfer asks.
+    ///
+    /// The route of the link comes first, because it is the source that the
+    /// holder of the link chose, and the seeds of the directory follow.  A
+    /// content with one source - the usual case of a link that was just
+    /// published - asks that one every round, exactly as before item 3.1: a
+    /// rotation with nothing to rotate over is not a rotation.
+    ///
+    /// A source whose fetch failed is dropped from the list of the transfer
+    /// (`drop_failed_source`), so the next round has one candidate fewer.
+    fn sources_of_round(
+        route: Option<CompiledRoute>,
+        alternates: &[CompiledRoute],
+        source: usize,
+    ) -> Vec<CompiledRoute> {
+        let mut ordered: Vec<CompiledRoute> = route.into_iter().collect();
+        for alternate in alternates {
+            if !ordered
+                .iter()
+                .any(|held| held.route_id() == alternate.route_id())
+            {
+                ordered.push(alternate.clone());
+            }
+        }
+        if ordered.len() <= 1 {
+            return ordered;
+        }
+        // The rotation starts at the source of this round and wraps around:
+        // the route of the link is not special any more once the content has
+        // more than one source, and a dead source costs one round instead of
+        // the whole transfer.
+        let count = ordered.len();
+        let start = source % count;
+        ordered.rotate_left(start);
+        ordered
+    }
+
     /// Count an attempt of a transfer that failed.
     ///
     /// A provider that does not answer is counted, and a transfer that
@@ -2967,32 +3103,31 @@ impl Engine {
         ));
     }
 
-    /// Drop the source that did not answer from the transfer.
+    /// Drop a source that did not answer from the transfer.
     ///
-    /// Returns `true` when another source is left, `false` when the transfer
-    /// has none.  A source that does not answer a round is not asked again
-    /// by this transfer: the client cannot tell a peer that is gone from a
-    /// peer that does not want to answer, and a round that asks it again
-    /// would be the timeout again.  The list of the sources is asked from
-    /// the directory again the next time a source is missing.
-    fn drop_failed_source(&self, id: &str) -> bool {
+    /// A source that does not answer a round is not asked again by this
+    /// transfer: the client cannot tell a peer that is gone from a peer that
+    /// does not want to answer, and a round that asks it again would be the
+    /// timeout again.  The list of the sources is asked from the directory
+    /// again the next time a source is missing, and the dropped route is not
+    /// handed back by that answer (`learn_sources`).
+    fn drop_route(&self, id: &str, route: [u8; 32]) {
         let mut torrents = crate::guard::lock(&self.torrents);
         let entry = match torrents.iter_mut().find(|item| item.status.id == id) {
             Some(entry) => entry,
-            None => return false,
+            None => return,
         };
-        if entry.alternates.is_empty() {
-            return false;
+        if !entry.dropped.contains(&route) {
+            entry.dropped.push(route);
         }
-        let position = entry.source % entry.alternates.len();
-        let dropped = entry.alternates.remove(position).route_id();
-        if !entry.dropped.contains(&dropped) {
-            entry.dropped.push(dropped);
-        }
+        entry.alternates.retain(|held| held.route_id() != route);
+        // The route of the link is the source of the magnet: it stays where
+        // it is, because the link of the transfer names it and a retry of
+        // the transfer starts there.  It is not asked again by a round of
+        // this transfer, which is what the list of the failures says.
         if entry.source >= entry.alternates.len() {
             entry.source = 0;
         }
-        !entry.alternates.is_empty()
     }
 
     /// Move the transfer to its next source after a round that worked.
@@ -3004,9 +3139,7 @@ impl Engine {
     fn advance_source(&self, id: &str) {
         let mut torrents = crate::guard::lock(&self.torrents);
         if let Some(entry) = torrents.iter_mut().find(|item| item.status.id == id) {
-            if !entry.alternates.is_empty() {
-                entry.source = entry.source.wrapping_add(1);
-            }
+            entry.source = entry.source.wrapping_add(1);
         }
     }
 
@@ -3243,15 +3376,6 @@ impl Engine {
 /// Counter that keeps the name of the temporary file of an export unique.
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Run one step of a background worker and survive a panic.
-///
-/// The workers of the engine run in threads of their own.  A panic inside
-/// a worker ends the thread, and the engine would carry on without it:
-/// the transfers would not move any more and nobody would know why.  The
-/// step is therefore guarded, the worker carries on with the next round
-/// and the caller learns that the step failed.
-///
-/// The answer is `true` when the step survived.
 /// Let the nodes of an engine answer each other.
 ///
 /// Without threads the caller drives the network with [`Engine::tick`], and
@@ -3265,7 +3389,14 @@ fn start_network(
     extra: &[Arc<Node>],
     stop: &Arc<AtomicBool>,
     background_threads: bool,
+    joined: &Arc<Mutex<Vec<Arc<Node>>>>,
 ) {
+    // The joined clients are not known when the overlay is built: a client
+    // joins the overlay after the overlay runs, and the list is read at
+    // every round instead of at the start.  An engine whose nodes are moved
+    // by a pump of its own does not hold the list, so the field is empty
+    // there and no client of another engine is moved twice.
+    let registry = joined.clone();
     let handles: Vec<Arc<Node>> = own.to_vec();
     if !background_threads {
         // Without threads nobody else moves the packets of the overlay: the
@@ -3277,6 +3408,17 @@ fn start_network(
         let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             for node in &polled {
                 node.poll_once();
+            }
+            let clients = {
+                let joined = crate::guard::lock(&registry);
+                joined
+                    .iter()
+                    .filter(|client| !polled.iter().any(|known| Arc::ptr_eq(known, client)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            for client in clients {
+                client.poll_once();
             }
         });
         for node in own {
@@ -3293,7 +3435,25 @@ fn start_network(
             // more and nobody would know why.  The step is guarded and the
             // worker carries on.
             let survived = worker_step(|| {
-                let _ = handles[index % handles.len()].poll_once();
+                let clients = {
+                    let joined = crate::guard::lock(&registry);
+                    joined.clone()
+                };
+                let count = handles.len() + clients.len();
+                if count == 0 {
+                    return;
+                }
+                let position = index % count;
+                match handles.get(position) {
+                    Some(node) => {
+                        node.poll_once();
+                    }
+                    // The index is past the nodes of the overlay: the rest
+                    // of the round belongs to the clients that joined.
+                    None => {
+                        clients[position - handles.len()].poll_once();
+                    }
+                }
             });
             index += 1;
             if !survived {
@@ -3305,6 +3465,15 @@ fn start_network(
     });
 }
 
+/// Run one step of a background worker and survive a panic.
+///
+/// The workers of the engine run in threads of their own.  A panic inside
+/// a worker ends the thread, and the engine would carry on without it: the
+/// transfers would not move any more and nobody would know why.  The step
+/// is therefore guarded, the worker carries on with the next round and the
+/// caller learns that the step failed.
+///
+/// The answer is `true` when the step survived.
 fn worker_step(step: impl FnOnce()) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
         Ok(()) => true,
@@ -4635,27 +4804,28 @@ mod tests {
         magnet.descriptor_id = Some(published.descriptor_id);
         let link = magnet.to_uri();
 
-        let first = Engine::join(temp_config("swarm-first"), publisher.overlay_handle())
-            .expect("the first client joins the overlay");
-        let second = Engine::join(temp_config("swarm-second"), publisher.overlay_handle())
-            .expect("the second client joins the overlay");
+        // The engine that built the overlay moves every client that joined
+        // it: the requests of the joining client are answered by the nodes of
+        // the overlay, and the builder moves those.  The builder has to be
+        // running while the client joins, which is what the rounds below do.
+        let handle = publisher.overlay_handle();
+        let mut join = |config: EngineConfig| {
+            let client = Engine::join(config, handle.clone()).expect("the client joins the overlay");
+            for _ in 0..2 {
+                publisher.tick();
+            }
+            client
+        };
+        let first = join(temp_config("swarm-first"));
+        let second = join(temp_config("swarm-second"));
 
-        // A client that waits for an answer moves the nodes of the overlay it
-        // joined, and not the node of another client: the packets of the seed
-        // of the first client would never be moved while the second client
-        // waits for them.  The pump of the second client is therefore given
-        // the node of the first client as well, so that the transfer of the
-        // test does not wait for a timeout that is nobody's fault.
-        {
-            let mut polled = publisher.overlay_nodes.clone();
-            polled.push(first.node.clone());
-            polled.push(second.node.clone());
-            let pump: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                for node in &polled {
-                    node.poll_once();
-                }
-            });
-            second.node.set_pump(pump);
+        // The engine that built the overlay moves every client that joined
+        // it, so the seed of the first client answers the second client while
+        // its own loop is not ticking.  That is the property the test leans
+        // on: the packets of a peer are moved by the overlay and not by the
+        // goodwill of the test.
+        for _ in 0..4 {
+            publisher.tick();
         }
 
         // The first client downloads the content and becomes a seed of it.
@@ -4944,8 +5114,18 @@ mod tests {
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
 
-        // The route of the transfer is broken: the request fails at once,
-        // the way it does when the provider does not answer.
+        // The provider is gone: the endpoint of its node is taken out of the
+        // network, the way a provider that switched its machine off is gone,
+        // and the route of the transfer is broken so that the round does not
+        // spend a timeout on it.
+        let provider = engine.overlay_nodes[1].identity.info.addr.clone();
+        engine.overlay.network.set_endpoint(
+            &provider,
+            crate::net::EndpointState {
+                alive: false,
+                ..crate::net::EndpointState::default()
+            },
+        );
         {
             let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
@@ -5005,7 +5185,10 @@ mod tests {
         assert!(!hits.is_empty(), "the demo catalogue has to be searchable");
         let status = engine.add_torrent(&hits[0].magnet_uri).unwrap();
         // The source of the link is dead: the request fails at once, the way
-        // it does when a source stopped answering.
+        // it does when a source stopped answering.  The round asks the
+        // sources of the content in turn, so the route of the transfer is
+        // replaced by a broken one and the directory is the only place that
+        // still names a source.
         let source = {
             let mut torrents = crate::guard::lock(&engine.torrents);
             let entry = torrents
@@ -5111,9 +5294,13 @@ mod tests {
         engine
             .add_torrent(&hit.magnet_uri)
             .expect("the content is added");
-        // The count is the one of the transfer: the search and the fetch of
-        // the descriptor are messages of their own and are not part of a
-        // session of the transfer.
+        // The catalogue of the demonstration is offered by the client of
+        // this engine as well (item 3.1), and the offer is a message of the
+        // overlay like any other: the first round makes it, so the first
+        // round is spent before the count starts.  The count is the one of
+        // the transfer then - the search and the fetch of the descriptor are
+        // messages of their own and are not part of a session of it.
+        engine.tick();
         let before = engine.node.stats().emitted_frames;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while std::time::Instant::now() < deadline {

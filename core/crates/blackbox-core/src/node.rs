@@ -2088,7 +2088,13 @@ impl Node {
                 payload: ResponsePayload::Seeds { routes },
                 ..
             } => Ok(routes),
-            Message::Error { .. } => Ok(Vec::new()),
+            // A directory that does not hold the content names the reason,
+            // and the reason is what the caller has to read: an unknown
+            // content and a content whose seeds are all gone are different
+            // answers, and only one of them tells the user to try again.
+            Message::Error { message, .. } => {
+                Err(Error::Protocol(format!("directory error: {message}")))
+            }
             unexpected => {
                 discard_response(unexpected);
                 Err(Error::Protocol("unexpected directory response".into()))
