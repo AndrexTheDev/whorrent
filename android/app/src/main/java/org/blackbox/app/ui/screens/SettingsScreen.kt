@@ -40,9 +40,14 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
     // The reason of the last erasure of the store.  It belongs to the
     // settings, where the button that starts it is.
     val wipeError by viewModel.wipeFailure.collectAsStateWithLifecycle()
+    // The level of cover traffic that the core of this build recommends:
+    // it is a number of the protocol version, so the screen reads it from
+    // the engine instead of carrying a constant that a release makes stale.
+    val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
     var directory by remember(settings) { mutableStateOf(settings.dataDirectory) }
     var jitter by remember(settings) { mutableStateOf(settings.jitterRate.toString()) }
     var shards by remember(settings) { mutableStateOf(settings.indexShards.toString()) }
+    var cover by remember(settings) { mutableStateOf(settings.coverFrames.toString()) }
     // The reason why the numbers of the screen could not be used.
     var reading by remember { mutableStateOf<String?>(null) }
     // The erase of the store cannot be undone, the user confirms it.
@@ -107,7 +112,29 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                 onValueChange = { jitter = it; reading = null },
                 label = { Text("Messages per second (mid latency)") },
                 singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            )
+            // The count of the frames of a transfer still describes the
+            // transfer without cover traffic.  Zero is what the app runs
+            // with; a level wide enough for a whole round is what the
+            // engine recommends, and the hint says what the trade is.
+            OutlinedTextField(
+                value = cover,
+                onValueChange = { cover = it; reading = null },
+                label = { Text("Cover frames per session (0 = off)") },
+                singleLine = true,
                 modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "A session is filled up to this number of frames, so the frames of " +
+                    "one round of a transfer do not describe how many chunks it moved. " +
+                    "The core recommends ${diagnostics?.recommendedCoverFrames ?: 0}; " +
+                    "every cover frame is a real packet over a real route, and it costs " +
+                    "traffic and battery.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Button(
                 onClick = {
@@ -115,14 +142,15 @@ fun SettingsScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) 
                     // that the core cannot honour is named, and the engine
                     // is not restarted with a number that the user did not
                     // ask for.
-                    when (val read = SettingsInput.read(shards, jitter)) {
+                    when (val read = SettingsInput.read(shards, jitter, cover)) {
                         is SettingsInput.Reading.Valid -> {
                             reading = null
                             viewModel.restart(
                                 settings.copy(
                                     dataDirectory = directory,
                                     indexShards = read.shards,
-                                    jitterRate = read.jitterRate
+                                    jitterRate = read.jitterRate,
+                                    coverFrames = read.coverFrames
                                 )
                             )
                         }

@@ -899,6 +899,18 @@ mod tests {
             let answer = call(|len| bb_version(len));
             assert_eq!(answer["ok"], serde_json::json!(true));
             assert_eq!(answer["name"], serde_json::json!("blackbox-core"));
+
+            // The diagnostics name the level of the cover traffic that the
+            // client runs with, and the level that the engine recommends:
+            // a surface reads both from here and does not carry a constant
+            // of its own, which a release would make stale.
+            let answer = call(|len| bb_diagnostics(handle, len));
+            assert_eq!(answer["ok"], serde_json::json!(true), "{answer}");
+            assert_eq!(answer["diagnostics"]["cover_frames"], serde_json::json!(0));
+            assert_eq!(
+                answer["diagnostics"]["recommended_cover_frames"],
+                serde_json::json!(crate::engine::RECOMMENDED_COVER_FRAMES)
+            );
         }
         bb_engine_stop(handle);
         let _ = std::fs::remove_dir_all(&directory);

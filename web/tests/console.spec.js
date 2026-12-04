@@ -188,6 +188,61 @@ test.describe('BlackBox core in the browser', () => {
         await expect(page.locator('#privacy-transport')).toContainText('paranoid');
     });
 
+    test('the cover traffic of a session can be switched on', async ({ page }) => {
+        // Item 2.4: the mechanism existed in the core and no surface reached
+        // it, so the count of the frames of a transfer followed the transfer
+        // on every client the project ships.  The panel says what the trade
+        // is, the core says which level it recommends, and the level reaches
+        // the engine that runs.
+        await page.locator('.tab[data-tab="settings"]').click();
+        await expect(page.locator('#panel-settings')).toContainText('cover traffic');
+        // The recommendation is a number of the protocol; the console reads
+        // it from the diagnostics of the engine.
+        // The diagnostics are lifted from the panel by the boot of the
+        // console; a page that boots with the console of the tab of the
+        // settings waits for the first read here.
+        await expect
+            .poll(() =>
+                page.evaluate(
+                    () =>
+                        window.__blackboxDiagnostics &&
+                        window.__blackboxDiagnostics.recommended_cover_frames
+                )
+            )
+            .toBeGreaterThan(1);
+        const recommended = await page.evaluate(
+            () => window.__blackboxDiagnostics.recommended_cover_frames
+        );
+        expect(recommended).toBeGreaterThan(1);
+        await expect(page.locator('#cover-recommendation')).toContainText(
+            `recommends ${recommended}`
+        );
+
+        await page.locator('#cover-frames').fill(String(recommended));
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toHaveText('ready');
+
+        // The engine that runs is the one with the setting: the diagnostics
+        // name the level, and the console says that the count of the frames
+        // no longer follows the transfer.
+        await expect(page.locator('#settings-runtime')).toContainText(
+            `${recommended} frames per session`
+        );
+        const level = await page.evaluate(() => window.__blackboxDiagnostics.cover_frames);
+        expect(level).toBe(recommended);
+    });
+
+    test('a level of one cover frame is refused with its reason', async ({ page }) => {
+        // The core refuses a level of one: every message would be a session
+        // of its own.  The refusal reaches the console and the engine that
+        // runs is the one that ran before.
+        await page.locator('.tab[data-tab="settings"]').click();
+        await page.locator('#cover-frames').fill('1');
+        await page.locator('#apply-settings').click();
+        await expect(page.locator('#engine-state')).toContainText('cover');
+        await expect(page.locator('#settings-notice')).toContainText('not restarted');
+    });
+
     test('a refused command of a transfer reaches the user', async ({ page }) => {
         // The engine answers every command with a document that says
         // whether it worked.  A command that was refused must not be

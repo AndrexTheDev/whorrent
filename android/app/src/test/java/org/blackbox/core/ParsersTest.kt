@@ -173,6 +173,24 @@ class ParsersTest {
     }
 
     @Test
+    fun `the diagnostics name the cover traffic of the client`() {
+        // The level of the cover traffic and the level that the core
+        // recommends are numbers of the protocol: the screen reads them
+        // from here instead of carrying a constant of its own.  A document
+        // of an older core does not name them, and zero is what such a
+        // core does - it is not a guess about what it might do.
+        val raw = """{"ok": true, "diagnostics": {"cover_frames": 18, "recommended_cover_frames": 18}}"""
+        val parsed = Parsers.parseDiagnostics(raw)
+        assertTrue(parsed is NativeResult.Success)
+        val diagnostics = (parsed as NativeResult.Success).value
+        assertEquals(18, diagnostics.coverFrames)
+        assertEquals(18, diagnostics.recommendedCoverFrames)
+
+        val older = Parsers.parseDiagnostics("""{"ok": true, "diagnostics": {}}""")
+        assertEquals(0, (older as NativeResult.Success).value.coverFrames)
+    }
+
+    @Test
     fun `a store that could not be read keeps its reason`() {
         // A store that cannot be read is not an empty store: the reason
         // has to reach the user, so that the numbers of the store are not
