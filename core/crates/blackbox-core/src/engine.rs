@@ -1355,9 +1355,9 @@ impl Engine {
             }
             // The routing table of the client is refreshed from the
             // directory, so that the nodes of the overlay are known.
-            client.refresh_routing_table()?;
+            node_list(&client)?;
         } else {
-            client.refresh_routing_table()?;
+            node_list(&client)?;
         }
 
         // The shards are reached over their private routes: the route is
@@ -1365,7 +1365,14 @@ impl Engine {
         let mut backend: Vec<Arc<dyn crate::discovery::PirBackend>> =
             Vec::with_capacity(shard_infos.len());
         for (shard_info, route_id) in shard_infos.iter().zip(shard_routes.iter()) {
-            let private = client.fetch_private_route(*route_id)?;
+            let private = client.fetch_private_route(*route_id).map_err(|error| {
+                // A client that cannot reach the route of a shard cannot
+                // query the index at all: the reason of the start names the
+                // step and not only the failure of a request.
+                crate::Error::Protocol(format!(
+                    "the start did not get the route of a shard of the index: {error}"
+                ))
+            })?;
             let shard = Arc::new(OverlayShard::new(client.clone(), shard_info.clone()));
             shard.set_route(private);
             backend.push(shard);
@@ -3499,6 +3506,20 @@ impl Engine {
 
 /// Counter that keeps the name of the temporary file of an export unique.
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the directory of an engine for the nodes of its overlay.
+///
+/// The routing table of a client is what it can ask: without the list, the
+/// only node it knows is the directory, and every request of it fails in a
+/// way that names the box and not the missing table.  The step is therefore
+/// named in the reason of a start that fails here.
+fn node_list(client: &Arc<Node>) -> Result<()> {
+    client.refresh_routing_table().map(|_| ()).map_err(|error| {
+        crate::Error::Protocol(format!(
+            "the start did not get the node list of the directory: {error}"
+        ))
+    })
+}
 
 /// Let the nodes of an engine answer each other.
 ///
