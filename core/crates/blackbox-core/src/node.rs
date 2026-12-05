@@ -1878,6 +1878,17 @@ impl Node {
         crate::guard::lock(&self.mux).pending_messages()
     }
 
+    /// The packets that the transport of this node dropped, and the packets
+    /// that wait in the inbox of an endpoint of this network.
+    ///
+    /// A packet that the network counted and that no node received is a
+    /// packet that the transport dropped: the two numbers side by side are
+    /// what tells a letter that was never sent from one that was sent and
+    /// lost.
+    pub fn wire_counts(&self) -> (u64, u64) {
+        (self.net.dropped_packets(), self.net.waiting_packets() as u64)
+    }
+
     /// Number of letters that this relay keeps.
     pub fn letterbox_len(&self) -> usize {
         crate::guard::lock(&self.letterbox).len()

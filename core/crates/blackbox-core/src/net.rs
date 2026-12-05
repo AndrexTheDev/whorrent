@@ -92,6 +92,10 @@ pub trait Net: Send + Sync {
     fn dropped_packets(&self) -> u64 {
         0
     }
+    /// Packets that are on their way and not yet polled by their receiver.
+    fn waiting_packets(&self) -> u64 {
+        0
+    }
 }
 
 /// Configuration of a simulated endpoint.
@@ -213,6 +217,20 @@ impl SimNetwork {
     /// Total number of packets that were dropped so far.
     pub fn dropped_packets(&self) -> u64 {
         crate::guard::lock(&*self.inner).dropped
+    }
+
+    /// Packets that are on their way to an endpoint of the network.
+    ///
+    /// A packet waits in the inbox of its receiver until that endpoint is
+    /// polled.  A network whose clock keeps running while nobody polls is a
+    /// network whose deliveries never happen, and this count is what tells
+    /// that apart from a packet that was never sent.
+    pub fn waiting_packets(&self) -> usize {
+        crate::guard::lock(&*self.inner)
+            .inboxes
+            .values()
+            .map(|inbox| inbox.len())
+            .sum()
     }
 
     /// The recorded packets (used by the QA scenarios).
@@ -338,6 +356,10 @@ impl Net for SimHandle {
 
     fn now_ms(&self) -> u64 {
         self.network.now_ms()
+    }
+
+    fn waiting_packets(&self) -> u64 {
+        self.network.waiting_packets() as u64
     }
 
     fn dropped_packets(&self) -> u64 {
