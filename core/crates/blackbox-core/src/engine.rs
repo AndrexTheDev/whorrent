@@ -1355,9 +1355,9 @@ impl Engine {
             }
             // The routing table of the client is refreshed from the
             // directory, so that the nodes of the overlay are known.
-            node_list(&client)?;
+            node_list(&client, &nodes)?;
         } else {
-            node_list(&client)?;
+            node_list(&client, &nodes)?;
         }
 
         // The shards are reached over their private routes: the route is
@@ -3513,10 +3513,25 @@ static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// only node it knows is the directory, and every request of it fails in a
 /// way that names the box and not the missing table.  The step is therefore
 /// named in the reason of a start that fails here.
-fn node_list(client: &Arc<Node>) -> Result<()> {
+fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
     client.refresh_routing_table().map(|_| ()).map_err(|error| {
+        // The client cannot name the peer that did not answer - that is the
+        // point of a box - so the reason of the start carries what the nodes
+        // of this overlay counted: a letter that no relay kept is a fault of
+        // the answering side and a box that was asked and was empty is a
+        // fault of the collection.
+        let mut seen = String::new();
+        for node in nodes {
+            let stats = node.stats();
+            if stats.boxes_undelivered > 0 || stats.last_box_failure.is_some() {
+                seen.push_str(&format!(
+                    " [undelivered={} reason={:?}]",
+                    stats.boxes_undelivered, stats.last_box_failure
+                ));
+            }
+        }
         crate::Error::Protocol(format!(
-            "the start did not get the node list of the directory: {error}"
+            "the start did not get the node list of the directory: {error}{seen}"
         ))
     })
 }
