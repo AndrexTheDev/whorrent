@@ -3566,7 +3566,7 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             summary.push(' ');
         }
         summary.push_str(&format!(
-            "{index}:recv={},relay={},drop={},ans={},dep={},col={},und={},box={},reasm={}{}",
+            "{index}:recv={},relay={},drop={},ans={},dep={},col={},und={},box={},dropbox={},ref={},reasm={}{}",
             stats.packets_received,
             stats.packets_relayed,
             stats.packets_dropped,
@@ -3575,6 +3575,8 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             stats.boxes_collected,
             stats.boxes_undelivered,
             node.letterbox_len(),
+            stats.boxes_dropped,
+            stats.answers_refused,
             node.reassembling(),
             match &stats.last_box_failure {
                 Some(reason) => format!(",last={reason}"),
