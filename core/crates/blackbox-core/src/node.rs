@@ -7198,6 +7198,64 @@ mod tests {
     }
 
     #[test]
+    fn a_request_over_a_box_survives_the_padding_of_the_engine() {
+        // The engine pads every frame and shapes its latency, and a request
+        // that carries a box does not fit into a small frame: it travels as
+        // a JSON document.  The walk of the engine is reproduced here with
+        // the nodes of the test, so that every count of both sides is in the
+        // failure and not only the count of the client.
+        let network = SimNetwork::new([45u8; 32]);
+        let engine_config = NodeConfig {
+            padding: PaddingPolicy::Fixed(crate::transport::DEFAULT_FRAME_SIZE),
+            latency: LatencyPolicy::MidLatency { rate: 6.0 },
+            safety_hops: 1,
+            private_hops: 2,
+            request_timeout: Duration::from_secs(8),
+            allow_sender_disclosure: false,
+            allow_relaying: true,
+            allow_answering: true,
+            cover_frames: 0,
+            concealed_reply: true,
+        };
+        let nodes: Vec<Arc<Node>> = (0..8)
+            .map(|index| build_node_with(&network, 100 + index, engine_config.clone()))
+            .collect();
+        let directory = nodes[0].clone();
+        for node in &nodes {
+            node.set_directory(directory.identity.info.clone());
+            for other in &nodes {
+                node.add_node(other.identity.info.clone());
+            }
+        }
+        let client = nodes.last().expect("a client").clone();
+        let hops = vec![RouteHop::from(&directory.identity.info)];
+        let answer = client.request(
+            &hops,
+            RequestPayload::NodeList,
+            Duration::from_secs(8),
+        );
+        if let Err(error) = &answer {
+            let mut seen = String::new();
+            for (index, node) in nodes.iter().enumerate() {
+                let stats = node.stats();
+                seen.push_str(&format!(
+                    "\n  node {index}: sent={} received={} relayed={} dropped={} answered={} deposited={} collected={} undelivered={} last={:?}",
+                    stats.packets_sent,
+                    stats.packets_received,
+                    stats.packets_relayed,
+                    stats.packets_dropped,
+                    stats.boxes_answered,
+                    stats.boxes_deposited,
+                    stats.boxes_collected,
+                    stats.boxes_undelivered,
+                    stats.last_box_failure
+                ));
+            }
+            panic!("the directory did not answer over a box: {error}{seen}");
+        }
+    }
+
+    #[test]
     fn a_letter_that_is_left_at_a_relay_is_collected_again() {
         // The narrowest walk of the anonymous way home, without the engine
         // and without a content in between: a node leaves a letter at a
