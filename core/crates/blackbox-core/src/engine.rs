@@ -3568,7 +3568,8 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             summary.push(' ');
         }
         summary.push_str(&format!(
-            "{index}:r{},y{},v{},a{},p{},c{},u{},b{},x{},m{},t{}",
+            "{index}:s{},r{},y{},v{},a{},p{},c{},u{},b{},x{},m{},n{},t{}",
+            stats.packets_sent,
             stats.packets_received,
             stats.packets_relayed,
             stats.packets_delivered,
@@ -3579,6 +3580,7 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             node.letterbox_len(),
             stats.boxes_dropped,
             node.reassembling(),
+            node.wire_counts().0,
             match &stats.tunnel_error {
                 Some(reason) => reason.chars().take(28).collect::<String>(),
                 None => "-".to_string(),

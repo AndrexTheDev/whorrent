@@ -312,12 +312,19 @@ impl Net for SimHandle {
         while state.log.len() > MAX_RECORDED_PACKETS {
             state.log.pop_front();
         }
-        if let Some(inbox) = state.inboxes.get_mut(to) {
-            inbox.push_back(SimPacket {
+        match state.inboxes.get_mut(to) {
+            Some(inbox) => inbox.push_back(SimPacket {
                 deliver_at,
                 from: self.addr.clone(),
                 data: data.to_vec(),
-            });
+            }),
+            // An address without an inbox is not an endpoint of this
+            // network.  The packet cannot be delivered, and a packet that
+            // disappears without a count is a failure nobody can see: it is
+            // counted like every other drop of the network.
+            None => {
+                state.dropped += 1;
+            }
         }
     }
 
