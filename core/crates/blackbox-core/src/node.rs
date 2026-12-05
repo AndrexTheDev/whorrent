@@ -1495,6 +1495,11 @@ pub struct NodeStats {
     /// because its bounds were full.
     #[serde(default)]
     pub boxes_dropped: u64,
+    /// Messages that this node put on the wire as a control message.
+    ///
+    /// A request and the collection of a box are control messages, and the
+    /// count grows with what this node tried and not with what answered.
+    pub requests_asked: u64,
     /// Answers that this node tried to leave in a box and no relay kept.
     ///
     /// The failing peer has no reply path, so it cannot be told; the count
@@ -3099,7 +3104,17 @@ impl Node {
         crate::guard::lock(&self.sessions)
             .remove(&request_id);
         wipe_request_payload(&mut payload);
-        Err(last_error)
+        // The failure of a box is the only thing that the client can see: the
+        // peer that did not answer left no trace here.  What this node did is
+        // therefore part of the reason - how many packets it sent, how many
+        // of them the transport dropped, and how many nodes it could ask.
+        let stats = self.stats();
+        Err(Error::NotFound(format!(
+            "{last_error} (this client sent {} packets, {} were dropped, {} nodes in the routing table)",
+            stats.packets_sent,
+            stats.packets_dropped,
+            self.routing_table().len()
+        )))
     }
 
     /// Build, send and wipe one envelope of a request.
@@ -3257,6 +3272,9 @@ impl Node {
             // message.
             let mut stats = crate::guard::lock(&self.stats);
             stats.messages_sent += 1;
+            if matches!(frame.kind, FrameKind::Control) {
+                stats.requests_asked += 1;
+            }
         }
         for mut padded in frames {
             // The padded frame is a cleartext copy of the message: it is
