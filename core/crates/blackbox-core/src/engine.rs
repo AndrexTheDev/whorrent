@@ -1242,7 +1242,10 @@ impl Engine {
                 let provider_route = provider
                     .publish_private_route(node_config.private_hops)
                     .map_err(|error| {
-                        crate::Error::Protocol(format!("the start did not publish the route of the provider: {error}"))
+                        crate::Error::Protocol(format!(
+                            "the start did not publish the route of the provider ({error}). counted: {}",
+                            overlay_summary(&nodes)
+                        ))
                     })?;
 
                 // Index shards: two independent operators that hold the same
@@ -1282,7 +1285,10 @@ impl Engine {
                     let route = shard_node
                         .publish_private_route(node_config.private_hops)
                         .map_err(|error| {
-                            crate::Error::Protocol(format!("the start did not publish the route of a shard: {error}"))
+                            crate::Error::Protocol(format!(
+                                "the start did not publish the route of a shard ({error}). counted: {}",
+                                overlay_summary(&nodes)
+                            ))
                         })?;
                     shard_routes.push(route.route_id);
                 }
@@ -3547,6 +3553,38 @@ fn probe_index(
 /// only node it knows is the directory, and every request of it fails in a
 /// way that names the box and not the missing table.  The step is therefore
 /// named in the reason of a start that fails here.
+/// A compact account of what the nodes of an overlay counted.
+///
+/// The reason of a failure is read from a log or from an annotation that is
+/// cut after a few hundred characters, so the account is short and it stands
+/// in front of the failure and not behind it.
+fn overlay_summary(nodes: &[Arc<Node>]) -> String {
+    let mut summary = String::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let stats = node.stats();
+        if index > 0 {
+            summary.push(' ');
+        }
+        summary.push_str(&format!(
+            "{index}:recv={},relay={},drop={},ans={},dep={},col={},und={},box={},reasm={}{}",
+            stats.packets_received,
+            stats.packets_relayed,
+            stats.packets_dropped,
+            stats.boxes_answered,
+            stats.boxes_deposited,
+            stats.boxes_collected,
+            stats.boxes_undelivered,
+            node.letterbox_len(),
+            node.reassembling(),
+            match &stats.last_box_failure {
+                Some(reason) => format!(",last={reason}"),
+                None => String::new(),
+            }
+        ));
+    }
+    summary
+}
+
 fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
     client.refresh_routing_table().map(|_| ()).map_err(|error| {
         // The client cannot name the peer that did not answer - that is the
@@ -3554,25 +3592,9 @@ fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
         // of this overlay counted: a letter that no relay kept is a fault of
         // the answering side and a box that was asked and was empty is a
         // fault of the collection.
-        let mut seen = String::new();
-        for (index, node) in nodes.iter().enumerate() {
-            let stats = node.stats();
-            seen.push_str(&format!(
-                " [node {index}: received={} relayed={} dropped={} answered={} deposited={} collected={} undelivered={} letters={} reassembling={} last={:?}]",
-                stats.packets_received,
-                stats.packets_relayed,
-                stats.packets_dropped,
-                stats.boxes_answered,
-                stats.boxes_deposited,
-                stats.boxes_collected,
-                stats.boxes_undelivered,
-                node.letterbox_len(),
-                node.reassembling(),
-                stats.last_box_failure
-            ));
-        }
         crate::Error::Protocol(format!(
-            "the start did not get the node list of the directory: {error}{seen}"
+            "the start did not get the node list of the directory. counted: {} | {error}",
+            overlay_summary(nodes)
         ))
     })
 }
