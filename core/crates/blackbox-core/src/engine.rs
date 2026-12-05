@@ -2892,10 +2892,19 @@ impl Engine {
                         // The batch is bounded by the number of chunks and
                         // by the number of bytes: the answer of a batch has
                         // to fit into the budget of the reassembly buffer of
-                        // the receiver.
+                        // the receiver - and, when this client asks over a
+                        // reply box, into a letter.  The budget is read from
+                        // the way home and not guessed here, so that a
+                        // narrower answer never meets a request that was
+                        // wider than its way home.
                         let per_chunk = descriptor.chunk_size.max(1) as usize;
+                        let budget = if self.node.config.concealed_reply {
+                            crate::node::MAX_CONCEALED_BATCH_BYTES
+                        } else {
+                            crate::node::MAX_BATCH_BYTES
+                        };
                         let limit = crate::node::MAX_CHUNK_BATCH
-                            .min((crate::node::MAX_BATCH_BYTES / per_chunk).max(1));
+                            .min((budget / per_chunk).max(1));
                         let mut index = 0u64;
                         while index < count && missing.len() < limit {
                             if !item.completed.contains(&index) {
@@ -4265,7 +4274,9 @@ impl RequestHandler for SeedHandler {
                         Some(total) => total,
                         None => break,
                     };
-                    if !chunks.is_empty() && total > crate::node::MAX_BATCH_BYTES {
+                    // The budget of the answer: a seed that is asked over a
+                    // reply box serves only what fits into a letter.
+                    if !chunks.is_empty() && total > budget {
                         break;
                     }
                     bytes = total;
@@ -4296,6 +4307,7 @@ impl RequestHandler for EngineHandler {
         _node: &Node,
         _session_key: &[u8; 32],
         payload: &RequestPayload,
+        budget: usize,
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
@@ -4348,7 +4360,9 @@ impl RequestHandler for EngineHandler {
             // that finished a transfer is a second source of the content
             // (item 3.1), and the seed is looked up by the proof of the
             // chunk.
-            RequestPayload::Chunk { .. } => self.serve.handle(_node, _session_key, payload),
+            RequestPayload::Chunk { .. } => {
+                self.serve.handle(_node, _session_key, payload, budget)
+            }
             other => Err(Error::Unsupported(format!(
                 "the client does not handle {other:?}"
             ))),
@@ -6643,6 +6657,7 @@ mod tests {
                     proof,
                     extra: Vec::new(),
                 },
+                crate::node::MAX_BATCH_BYTES,
             )
             .expect_err("the chunk index is out of range");
         assert!(

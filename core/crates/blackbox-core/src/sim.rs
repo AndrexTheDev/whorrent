@@ -304,6 +304,7 @@ impl RequestHandler for QaProvider {
         _node: &Node,
         _session_key: &[u8; 32],
         payload: &RequestPayload,
+        _budget: usize,
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
