@@ -5193,7 +5193,7 @@ mod tests {
         // the overlay, and the builder moves those.  The builder has to be
         // running while the client joins, which is what the rounds below do.
         let handle = publisher.overlay_handle();
-        let mut join = |config: EngineConfig| {
+        let join = |config: EngineConfig| {
             let client = Engine::join(config, handle.clone()).expect("the client joins the overlay");
             for _ in 0..2 {
                 publisher.tick();

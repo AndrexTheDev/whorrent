@@ -318,6 +318,24 @@ const MAX_BOX_RELAYS: usize = 3;
 /// over a box - a real one as well - so it is short, and the number of the
 /// rounds is what bounds the wait.
 const COLLECTION_ROUND_PAUSE: Duration = Duration::from_millis(25);
+/// What a sweep of a box found, for the reason of a failure.
+///
+/// A collection that ends without a letter has to say what it saw: "there
+/// was no letter" and "the relays could not be reached" are different faults
+/// with different fixes, and a user who only reads "the box held no letter in
+/// time" cannot tell them apart.
+#[derive(Default)]
+struct SweepReport {
+    /// Relays of the box that answered the collection.
+    asked: u32,
+    /// Relays that held no letter for the box.
+    empty: u32,
+    /// Relays that could not be reached, or refused to speak.
+    unreachable: u32,
+    /// Letters that were handed over and did not open.
+    unsealed: u32,
+}
+
 /// How long a box relay may take to answer a collection.
 ///
 /// The relay is a node that the client addresses directly, and it either
@@ -2047,24 +2065,6 @@ impl Node {
             "the box held no letter in time ({} relays asked, {} of them held nothing, {} could not be reached, {} letters did not open)",
             report.asked, report.empty, report.unreachable, report.unsealed
         )))
-    }
-
-    /// What a sweep of a box found, for the reason of a failure.
-    ///
-    /// A collection that ends without a letter has to say what it saw:
-    /// "there was no letter" and "the relays could not be reached" are
-    /// different faults with different fixes, and a user who only reads
-    /// "the box held no letter in time" cannot tell them apart.
-    #[derive(Default)]
-    struct SweepReport {
-        /// Relays of the box that answered the collection.
-        asked: u32,
-        /// Relays that held no letter for the box.
-        empty: u32,
-        /// Relays that could not be reached, or refused to speak.
-        unreachable: u32,
-        /// Letters that were handed over and did not open.
-        unsealed: u32,
     }
 
     /// Ask every relay of a box once.
