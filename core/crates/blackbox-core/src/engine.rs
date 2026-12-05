@@ -3559,6 +3559,8 @@ fn probe_index(
 /// cut after a few hundred characters, so the account is short and it stands
 /// in front of the failure and not behind it.
 fn overlay_summary(nodes: &[Arc<Node>]) -> String {
+    // recv, relayed, delivered, answered, deposited, collected, undelivered,
+    // letters kept, boxes dropped, reassembling, tunnel error.
     let mut summary = String::new();
     for (index, node) in nodes.iter().enumerate() {
         let stats = node.stats();
@@ -3566,28 +3568,20 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             summary.push(' ');
         }
         summary.push_str(&format!(
-            "{index}:recv={},relay={},drop={},ans={},dep={},col={},und={},box={},dropbox={},ref={},reasm={},netdrop={},wait={},tun={}{}",
+            "{index}:r{},y{},v{},a{},p{},c{},u{},b{},x{},m{},t{}",
             stats.packets_received,
             stats.packets_relayed,
-            stats.packets_dropped,
+            stats.packets_delivered,
             stats.boxes_answered,
             stats.boxes_deposited,
             stats.boxes_collected,
             stats.boxes_undelivered,
             node.letterbox_len(),
             stats.boxes_dropped,
-            stats.answers_refused,
             node.reassembling(),
-            node.wire_counts().0,
-            node.wire_counts().1,
             match &stats.tunnel_error {
-                Some(reason) => reason.as_str(),
-                None => "-",
-            },
-            match (&stats.last_box_failure, &stats.last_answer_error) {
-                (Some(reason), _) => format!(",last={reason}"),
-                (None, Some(error)) => format!(",err={error}"),
-                (None, None) => String::new(),
+                Some(reason) => reason.chars().take(28).collect::<String>(),
+                None => "-".to_string(),
             }
         ));
     }
