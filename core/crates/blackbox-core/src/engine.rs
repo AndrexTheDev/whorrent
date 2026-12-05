@@ -1239,7 +1239,11 @@ impl Engine {
                 );
 
                 // The seeder publishes its private route.
-                let provider_route = provider.publish_private_route(node_config.private_hops)?;
+                let provider_route = provider
+                    .publish_private_route(node_config.private_hops)
+                    .map_err(|error| {
+                        crate::Error::Protocol(format!("the start did not publish the route of the provider: {error}"))
+                    })?;
 
                 // Index shards: two independent operators that hold the same
                 // copy of the index.  The configuration was checked already,
@@ -1275,7 +1279,11 @@ impl Engine {
                     // Only the id of the route is kept: the client of an
                     // engine, or of another engine that joined, fetches the
                     // route itself from the directory.
-                    let route = shard_node.publish_private_route(node_config.private_hops)?;
+                    let route = shard_node
+                        .publish_private_route(node_config.private_hops)
+                        .map_err(|error| {
+                            crate::Error::Protocol(format!("the start did not publish the route of a shard: {error}"))
+                        })?;
                     shard_routes.push(route.route_id);
                 }
                 // The seeder announces the plan of its content to the
