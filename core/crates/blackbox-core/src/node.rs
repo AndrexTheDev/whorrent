@@ -1507,6 +1507,13 @@ pub struct NodeStats {
     pub boxes_undelivered: u64,
     /// The reason why the last letter of this node was not kept.
     pub last_box_failure: Option<String>,
+    /// Answers that arrived for a request of which this node kept no
+    /// session.
+    ///
+    /// The answer of a box is decoded by the session of its request; a node
+    /// that removes the session too early drops the answer it asked for, and
+    /// the only trace of it is this count.
+    pub answers_without_session: u64,
     /// The last packet that this node could not read.
     ///
     /// A frame that does not decode is dropped without an answer, and the
@@ -3657,6 +3664,8 @@ impl Node {
             }
             // The response belongs to a request that was answered or that
             // timed out long ago, it is dropped silently.
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.answers_without_session += 1;
             return Ok(());
         }
         // The request arrives either as a compact document or as the JSON
