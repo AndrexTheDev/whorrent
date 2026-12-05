@@ -2001,11 +2001,12 @@ impl Node {
         let rounds = 4u32;
         let slice = timeout.max(Duration::from_millis(20));
         let deadline = deadline_after(timeout);
+        let mut report = SweepReport::default();
         for round in 0..rounds {
             if round > 0 && deadline_has_passed(deadline) {
                 break;
             }
-            match self.sweep_box(reply_box, key, rx, slice)? {
+            match self.sweep_box(reply_box, key, rx, slice, &mut report)? {
                 Some(message) => return Ok(message),
                 None => {
                     // The overlay makes progress while the collection waits:
@@ -2042,7 +2043,28 @@ impl Node {
                 }
             }
         }
-        Err(Error::NotFound("the box held no letter in time".into()))
+        Err(Error::NotFound(format!(
+            "the box held no letter in time ({} relays asked, {} of them held nothing, {} could not be reached, {} letters did not open)",
+            report.asked, report.empty, report.unreachable, report.unsealed
+        )))
+    }
+
+    /// What a sweep of a box found, for the reason of a failure.
+    ///
+    /// A collection that ends without a letter has to say what it saw:
+    /// "there was no letter" and "the relays could not be reached" are
+    /// different faults with different fixes, and a user who only reads
+    /// "the box held no letter in time" cannot tell them apart.
+    #[derive(Default)]
+    struct SweepReport {
+        /// Relays of the box that answered the collection.
+        asked: u32,
+        /// Relays that held no letter for the box.
+        empty: u32,
+        /// Relays that could not be reached, or refused to speak.
+        unreachable: u32,
+        /// Letters that were handed over and did not open.
+        unsealed: u32,
     }
 
     /// Ask every relay of a box once.
@@ -2052,6 +2074,7 @@ impl Node {
         key: &KeyPair,
         rx: &Receiver<PendingResponse>,
         timeout: Duration,
+        report: &mut SweepReport,
     ) -> Result<Option<Message>> {
         // The relay of a box is addressed directly, so one round trip of
         // the overlay is the whole of its budget.  A relay that is dead is
@@ -2077,8 +2100,12 @@ impl Node {
                 Ok(answer) => answer,
                 // A relay that cannot be reached is a relay that cannot be
                 // asked: the next one of the box is.
-                Err(_) => continue,
+                Err(_) => {
+                    report.unreachable += 1;
+                    continue;
+                }
             };
+            report.asked += 1;
             let body = match answer {
                 Message::Response {
                     payload: ResponsePayload::Letter { body },
@@ -2086,7 +2113,10 @@ impl Node {
                 } => body,
                 // No letter for the box yet, or the box expired: the next
                 // relay of the box is asked as well.
-                Message::Error { .. } => continue,
+                Message::Error { .. } => {
+                    report.empty += 1;
+                    continue;
+                }
                 unexpected => {
                     discard_response(unexpected);
                     continue;
@@ -2103,7 +2133,10 @@ impl Node {
                     drop(stats);
                     return Ok(Some(message));
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    report.unsealed += 1;
+                    continue;
+                }
             }
         }
         Ok(None)
