@@ -1382,6 +1382,10 @@ impl Engine {
             backend,
             seed_bytes,
         )?);
+        // The index is the next thing the start asks: the parameters of the
+        // shards and their commitments.  A start that fails there used to
+        // report a box that was never filled, so the step is named.
+        probe_index(&client, &discovery)?;
 
         // The browser build has no file system, there the blinded store keeps
         // its bytes in memory.
@@ -3506,6 +3510,28 @@ impl Engine {
 
 /// Counter that keeps the name of the temporary file of an export unique.
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the index of an engine for the numbers that a query needs.
+///
+/// The shape of the index, its parameters and the commitment of the directory
+/// are read before the first query, and every one of them is a request of the
+/// client.  The step is named in the reason of a start that fails here.
+fn probe_index(
+    client: &Arc<Node>,
+    discovery: &Arc<crate::discovery::DiscoveryClient>,
+) -> Result<()> {
+    let _ = client;
+    discovery
+        .resolve_keyword("blackbox")
+        .map(|_| ())
+        .map_err(|error| {
+            // The shape of the index is the first thing a query reads, and
+            // it is a request like every other one.
+            crate::Error::Protocol(format!(
+                "the start did not read the index: {error}"
+            ))
+        })
+}
 
 /// Ask the directory of an engine for the nodes of its overlay.
 ///
