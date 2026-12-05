@@ -3550,7 +3550,7 @@ fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
         for (index, node) in nodes.iter().enumerate() {
             let stats = node.stats();
             seen.push_str(&format!(
-                " [node {index}: received={} relayed={} dropped={} answered={} deposited={} collected={} undelivered={} letters={} last={:?}]",
+                " [node {index}: received={} relayed={} dropped={} answered={} deposited={} collected={} undelivered={} letters={} reassembling={} last={:?}]",
                 stats.packets_received,
                 stats.packets_relayed,
                 stats.packets_dropped,
@@ -3559,6 +3559,7 @@ fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
                 stats.boxes_collected,
                 stats.boxes_undelivered,
                 node.letterbox_len(),
+                node.reassembling(),
                 stats.last_box_failure
             ));
         }

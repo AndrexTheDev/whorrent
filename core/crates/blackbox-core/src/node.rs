@@ -1862,6 +1862,16 @@ impl Node {
         crate::guard::lock(&self.directory_nodes).len()
     }
 
+    /// Number of messages that this node is still reassembling.
+    ///
+    /// A message of several fragments is handed over when its last frame is
+    /// there.  A buffer that is left belongs to a message that arrived in
+    /// part: the difference between a relay that held no letter and a letter
+    /// that was torn on the way.
+    pub fn reassembling(&self) -> usize {
+        crate::guard::lock(&self.mux).pending_messages()
+    }
+
     /// Number of letters that this relay keeps.
     pub fn letterbox_len(&self) -> usize {
         crate::guard::lock(&self.letterbox).len()
