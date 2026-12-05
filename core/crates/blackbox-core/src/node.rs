@@ -2030,50 +2030,56 @@ impl Node {
         // transfer cannot afford to spend on each of its rounds.  The number
         // of the rounds is therefore the number of the looks, and a deadline
         // - where a clock exists - is what the wait is measured against.
-        let rounds = 4u32;
+        let min_looks = 4u32;
+        let max_looks = 64u32;
         let slice = timeout.max(Duration::from_millis(20));
         let deadline = deadline_after(timeout);
         let mut report = SweepReport::default();
-        for round in 0..rounds {
-            if round > 0 && deadline_has_passed(deadline) {
+        let mut look = 0u32;
+        loop {
+            // The looks are counted so that the browser build, which has no
+            // clock, is bounded; where a clock exists, the deadline is what
+            // the collection is measured against - and it is a reason to look
+            // *longer*, never to look fewer times than the minimum.  An
+            // overlay under load spends a whole budget on a single round trip
+            // of the box, and a client that gave up after one look would call
+            // a peer that is merely busy a peer that did not answer.
+            if look >= max_looks || (look >= min_looks && deadline_has_passed(deadline)) {
                 break;
             }
             match self.sweep_box(reply_box, key, rx, slice, &mut report)? {
                 Some(message) => return Ok(message),
-                None => {
-                    // The overlay makes progress while the collection waits:
-                    // the letter of the peer travels through the relays of
-                    // the network in the meantime.  The pause is short on
-                    // purpose: a letter is left one round trip after the
-                    // request, and a client that waits half the budget
-                    // before its second look spends the budget of the
-                    // request on waiting.  The rounds are what the retry
-                    // count of the box is, not a clock.
-                    //
-                    // The pause is spent in the pump and not in a sleep: an
-                    // engine whose caller drives it has no thread that moves
-                    // the other nodes, and a client that slept would wake up
-                    // into a network that made no progress at all - the
-                    // answer would be "there in a moment" for ever.
-                    if round + 1 < rounds {
-                        // The pause spreads the budget of the collection over
-                        // the looks that are left: a peer that is slow is
-                        // waited for as long as the collection was given, and
-                        // a peer that answers at once is not waited for at
-                        // all.  A fixed pause would make the look budget a
-                        // wait budget of its own, and four short looks are not
-                        // a second of patience.
-                        let pause = match deadline {
-                            Some(deadline) => spread_over(deadline, rounds - round - 1),
-                            None => COLLECTION_ROUND_PAUSE,
-                        };
-                        if pause.is_zero() {
-                            break;
-                        }
-                        self.wait_with_progress(pause);
-                    }
-                }
+                None => {}
             }
+            look += 1;
+            if look >= max_looks {
+                break;
+            }
+            // The overlay makes progress while the collection waits: the
+            // letter of the peer travels through the relays of the network
+            // in the meantime.
+            //
+            // The pause is spent in the pump and not in a sleep: an engine
+            // whose caller drives it has no thread that moves the other
+            // nodes, and a client that slept would wake up into a network
+            // that made no progress at all - the answer would be "there in a
+            // moment" for ever.
+            //
+            // The pause spreads what is left of the budget over the looks
+            // that are still owed: a peer that is slow is waited for as long
+            // as the collection was given, and a peer that answers at once is
+            // not waited for at all.  Once the budget is spent, the minimum
+            // of the looks is what remains, with a short pause between them.
+            let pause = match deadline {
+                Some(deadline) if !deadline_has_passed(Some(deadline)) => {
+                    spread_over(deadline, min_looks)
+                }
+                _ => COLLECTION_ROUND_PAUSE,
+            };
+            if pause.is_zero() {
+                break;
+            }
+            self.wait_with_progress(pause);
         }
         Err(Error::NotFound(format!(
             "the box held no letter in time ({} relays asked, {} of them held nothing, {} could not be reached, {} letters did not open, last word of a relay: {:?})",
