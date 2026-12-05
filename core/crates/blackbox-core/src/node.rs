@@ -1085,6 +1085,44 @@ fn monotonic_ms() -> u64 {
     }
 }
 
+/// The moment at which a wait is over, where the target has a clock.
+///
+/// The browser build has neither a clock nor a sleep, and a wait there is a
+/// count of the pump rounds instead.  `None` is that answer: it is not an
+/// error and it is not a zero-length wait.
+fn deadline_after(duration: Duration) -> Option<std::time::Instant> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = duration;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(std::time::Instant::now() + duration)
+    }
+}
+
+/// Whether the moment is over.
+fn deadline_has_passed(deadline: Option<std::time::Instant>) -> bool {
+    match deadline {
+        Some(deadline) => std::time::Instant::now() >= deadline,
+        None => false,
+    }
+}
+
+/// How long a pause may still last before the deadline.
+///
+/// A pause is bounded by what is left of the wait: a client that pauses for
+/// the whole of its pause after the deadline was reached would spend longer
+/// than the budget it was given.
+fn pause_within(deadline: std::time::Instant, pause: Duration) -> Duration {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Duration::ZERO;
+    }
+    pause.min(deadline - now)
+}
+
 /// Whether the own lifetime of a letter has not run out yet.
 ///
 /// The age of a letter is measured by the relay that keeps it, against a
@@ -1943,14 +1981,23 @@ impl Node {
         // The answer may not be there yet when the box is first asked: the
         // peer that answers needs the time of a round trip of the overlay.
         // The box is therefore asked again and again, until the time of the
-        // collection is over or a relay hands the letter over.  The rounds
-        // are counted instead of timed: the browser build has no clock.
-        // Every round is one collection, and every collection is a round
-        // trip of the overlay: a round that is too short would be a round
-        // that never completes, so the rounds are few and generous.
+        // collection is over or a relay hands the letter over.
+        //
+        // The rounds are counted instead of timed, because the browser build
+        // has no clock, and the count is a bound and not the budget: a
+        // client that gave up after a fixed number of short looks would give
+        // up on a peer that is merely slow, and a pause that is wide enough
+        // for the slowest overlay the suite builds is a pause that a
+        // transfer cannot afford to spend on each of its rounds.  The number
+        // of the rounds is therefore the number of the looks, and a deadline
+        // - where a clock exists - is what the wait is measured against.
         let rounds = 4u32;
-        let slice = (timeout / 2).max(Duration::from_millis(20));
+        let slice = timeout.max(Duration::from_millis(20));
+        let deadline = deadline_after(timeout);
         for round in 0..rounds {
+            if round > 0 && deadline_has_passed(deadline) {
+                break;
+            }
             match self.sweep_box(reply_box, key, rx, slice)? {
                 Some(message) => return Ok(message),
                 None => {
@@ -1968,7 +2015,16 @@ impl Node {
                     // the other nodes, and a client that slept would wake up
                     // into a network that made no progress at all - the
                     // answer would be "there in a moment" for ever.
-                    self.wait_with_progress(COLLECTION_ROUND_PAUSE);
+                    if round + 1 < rounds {
+                        let pause = match deadline {
+                            Some(deadline) => pause_within(deadline, COLLECTION_ROUND_PAUSE),
+                            None => COLLECTION_ROUND_PAUSE,
+                        };
+                        if pause.is_zero() {
+                            break;
+                        }
+                        self.wait_with_progress(pause);
+                    }
                 }
             }
         }
