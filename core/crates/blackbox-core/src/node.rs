@@ -7180,6 +7180,41 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_that_is_left_at_a_relay_is_collected_again() {
+        // The narrowest walk of the anonymous way home, without the engine
+        // and without a content in between: a node leaves a letter at a
+        // relay whose box it named, and reads it back by collecting the box.
+        // Every failure of the boxed path of the engine shows up here first,
+        // with a reason that names the part that broke.
+        let network = SimNetwork::new([44u8; 32]);
+        let relay = build_node(&network, 51);
+        let sender = build_node(&network, 52);
+        sender.add_node(relay.identity.info.clone());
+        let box_id = [3u8; 32];
+        let body = b"the answer of the test".to_vec();
+        relay
+            .keep_letter(Message::Letter {
+                box_id,
+                body: body.clone(),
+                expires_in: 60,
+            })
+            .expect("the relay takes the letter");
+        let answer = sender.request(
+            &[RouteHop::from(&relay.identity.info)],
+            RequestPayload::CollectLetter { box_id },
+            Duration::from_secs(2),
+        );
+        match answer {
+            Ok(Message::Response {
+                payload: ResponsePayload::Letter { body: collected },
+                ..
+            }) => assert_eq!(collected, body, "the letter comes back unchanged"),
+            Ok(other) => panic!("unexpected answer: {other:?}"),
+            Err(error) => panic!("the collection of the box failed: {error}"),
+        }
+    }
+
+    #[test]
     fn a_relay_does_not_keep_more_boxes_than_it_can_hold() {
         // A sender that deposits boxes in a loop must not be able to empty
         // the memory of a relay: the number of the boxes is bounded, and a
