@@ -1110,17 +1110,24 @@ fn deadline_has_passed(deadline: Option<std::time::Instant>) -> bool {
     }
 }
 
-/// How long a pause may still last before the deadline.
+/// The pause that spreads what is left of a wait over the looks that are left.
 ///
-/// A pause is bounded by what is left of the wait: a client that pauses for
-/// the whole of its pause after the deadline was reached would spend longer
-/// than the budget it was given.
-fn pause_within(deadline: std::time::Instant, pause: Duration) -> Duration {
+/// A collection looks into its box a few times; the wait as a whole is the
+/// budget that the request gave it.  Dividing what is left by the looks that
+/// are left spends the budget instead of ending the wait after the first
+/// pause, and it keeps the last look at the end of the budget.
+fn spread_over(deadline: std::time::Instant, looks_left: u32) -> Duration {
     let now = std::time::Instant::now();
-    if now >= deadline {
+    if now >= deadline || looks_left == 0 {
         return Duration::ZERO;
     }
-    pause.min(deadline - now)
+    let left = deadline - now;
+    let share = left / looks_left;
+    if share.is_zero() {
+        left
+    } else {
+        share.max(Duration::from_millis(1))
+    }
 }
 
 /// Whether the own lifetime of a letter has not run out yet.
@@ -2016,8 +2023,15 @@ impl Node {
                     // into a network that made no progress at all - the
                     // answer would be "there in a moment" for ever.
                     if round + 1 < rounds {
+                        // The pause spreads the budget of the collection over
+                        // the looks that are left: a peer that is slow is
+                        // waited for as long as the collection was given, and
+                        // a peer that answers at once is not waited for at
+                        // all.  A fixed pause would make the look budget a
+                        // wait budget of its own, and four short looks are not
+                        // a second of patience.
                         let pause = match deadline {
-                            Some(deadline) => pause_within(deadline, COLLECTION_ROUND_PAUSE),
+                            Some(deadline) => spread_over(deadline, rounds - round - 1),
                             None => COLLECTION_ROUND_PAUSE,
                         };
                         if pause.is_zero() {
