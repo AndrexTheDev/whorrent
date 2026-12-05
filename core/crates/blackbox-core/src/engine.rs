@@ -3578,9 +3578,10 @@ fn overlay_summary(nodes: &[Arc<Node>]) -> String {
             stats.boxes_dropped,
             stats.answers_refused,
             node.reassembling(),
-            match &stats.last_box_failure {
-                Some(reason) => format!(",last={reason}"),
-                None => String::new(),
+            match (&stats.last_box_failure, &stats.last_answer_error) {
+                (Some(reason), _) => format!(",last={reason}"),
+                (None, Some(error)) => format!(",err={error}"),
+                (None, None) => String::new(),
             }
         ));
     }

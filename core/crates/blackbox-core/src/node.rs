@@ -1507,6 +1507,12 @@ pub struct NodeStats {
     pub boxes_undelivered: u64,
     /// The reason why the last letter of this node was not kept.
     pub last_box_failure: Option<String>,
+    /// The last request that this node could not answer.
+    ///
+    /// The error travels to the requester inside the letter, so a requester
+    /// whose letter was lost can never read it.  It is kept here for the
+    /// account of the overlay.
+    pub last_answer_error: Option<String>,
 }
 
 impl NodeStats {
@@ -3707,6 +3713,16 @@ impl Node {
                         payload,
                         MAX_CONCEALED_BATCH_BYTES,
                     );
+                    // A request that this node could not answer is written
+                    // into the letter as an error, and the requester reads it
+                    // as the reason of its request.  The count of the errors
+                    // of the answering side is therefore what a client can
+                    // never see when the letter is lost on the way, and it is
+                    // recorded next to the reason of the letter.
+                    if let Err(error) = &response {
+                        let mut stats = crate::guard::lock(&self.stats);
+                        stats.last_answer_error = Some(error.to_string());
+                    }
                     let reply = WipeResponse(match response {
                         Ok(payload) => Message::Response {
                             request_id,
