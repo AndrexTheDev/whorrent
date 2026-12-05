@@ -1507,6 +1507,11 @@ pub struct NodeStats {
     pub boxes_undelivered: u64,
     /// The reason why the last letter of this node was not kept.
     pub last_box_failure: Option<String>,
+    /// The last packet that this node could not read.
+    ///
+    /// A frame that does not decode is dropped without an answer, and the
+    /// reason is the only trace of it - the sender never learns why.
+    pub tunnel_error: Option<String>,
     /// The last request that this node could not answer.
     ///
     /// The error travels to the requester inside the letter, so a requester
@@ -3459,9 +3464,14 @@ impl Node {
                 // A packet that cannot be understood is dropped without an
                 // answer, but it is counted: a packet that disappears
                 // without a trace is a failure nobody can see.
-                if self.handle_packet(&from, &data).is_err() {
+                if let Err(error) = self.handle_packet(&from, &data) {
                     let mut stats = crate::guard::lock(&self.stats);
                     stats.packets_dropped += 1;
+                    // The reason of a packet that this node could not read is
+                    // the only trace of it: the sender of a packet that was
+                    // dropped never learns why.  It is kept for the account
+                    // of the overlay.
+                    stats.tunnel_error = Some(error.to_string());
                 }
                 true
             }
