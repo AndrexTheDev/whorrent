@@ -334,6 +334,8 @@ struct SweepReport {
     unreachable: u32,
     /// Letters that were handed over and did not open.
     unsealed: u32,
+    /// The last thing a relay said instead of a letter.
+    last_error: Option<String>,
 }
 
 /// How long a box relay may take to answer a collection.
@@ -1493,6 +1495,13 @@ pub struct NodeStats {
     /// because its bounds were full.
     #[serde(default)]
     pub boxes_dropped: u64,
+    /// Answers that this node tried to leave in a box and no relay kept.
+    ///
+    /// The failing peer has no reply path, so it cannot be told; the count
+    /// and the last reason are what an operator and a test read.
+    pub boxes_undelivered: u64,
+    /// The reason why the last letter of this node was not kept.
+    pub last_box_failure: Option<String>,
 }
 
 impl NodeStats {
@@ -2062,8 +2071,8 @@ impl Node {
             }
         }
         Err(Error::NotFound(format!(
-            "the box held no letter in time ({} relays asked, {} of them held nothing, {} could not be reached, {} letters did not open)",
-            report.asked, report.empty, report.unreachable, report.unsealed
+            "the box held no letter in time ({} relays asked, {} of them held nothing, {} could not be reached, {} letters did not open, last word of a relay: {:?})",
+            report.asked, report.empty, report.unreachable, report.unsealed, report.last_error
         )))
     }
 
@@ -2113,8 +2122,9 @@ impl Node {
                 } => body,
                 // No letter for the box yet, or the box expired: the next
                 // relay of the box is asked as well.
-                Message::Error { .. } => {
+                Message::Error { message, .. } => {
                     report.empty += 1;
+                    report.last_error = Some(message);
                     continue;
                 }
                 unexpected => {
@@ -3669,6 +3679,16 @@ impl Node {
                         },
                     });
                     let result = self.leave_letter(&reply_box, &reply.0, &session_key, request_id, compact);
+                    // A letter that no relay kept is an answer that the
+                    // requester will never collect, and this node cannot
+                    // tell it: it has no reply path.  The reason is
+                    // therefore recorded on the side, where the requester
+                    // reads it in the failure of its collection.
+                    if let Err(error) = &result {
+                        let mut stats = crate::guard::lock(&self.stats);
+                        stats.boxes_undelivered += 1;
+                        stats.last_box_failure = Some(error.to_string());
+                    }
                     wipe_key_material(&mut session_key);
                     return result;
                 }
