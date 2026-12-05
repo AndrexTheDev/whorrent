@@ -245,7 +245,21 @@ struct Letter {
     /// The answer, sealed to the key of the box.
     body: Vec<u8>,
     /// When the letter was left, in milliseconds of the node clock.
+    ///
+    /// The clock of the node is the clock of the overlay: it orders the
+    /// boxes of a relay and it is what [`LETTER_TTL_MS`] is measured
+    /// against in a simulated network, where a test moves the clock.
     left_at: u64,
+    /// When the letter was left, in milliseconds of a clock that does not
+    /// jump.
+    ///
+    /// A letter left at a peer must not outlive [`LETTER_TTL_MS`] because
+    /// the clock of somebody else says so.  The age of a letter is
+    /// therefore measured by the relay itself, and the two clocks are
+    /// separate fields: a relay that is never moved keeps no letter for
+    /// ever, and a simulation that moves its clock does not decide how long
+    /// a peer holds what a stranger left.
+    left_at_monotonic: u64,
     /// When the box expires, in milliseconds of the node clock.
     ///
     /// The sender names the lifetime, but a relay does not trust it: the
@@ -266,12 +280,44 @@ const MAX_LETTERBOXES: usize = 256;
 /// The bound is the bound of a batched answer, a seal and the framing of
 /// the answer around it.
 pub const MAX_LETTER_BYTES: usize = 1200 * 1024;
+/// Largest number of bytes that the letters of one relay occupy at once.
+///
+/// The number and the size of the boxes are bounded each on its own, and
+/// their product is a number of bytes that a relay must not reserve: a
+/// request that is answered over a box does not pay for its own delivery.
+///
+/// The bound is on the relay and not on a sender: a bound per sender would
+/// need the sender to be remembered, and remembering who left a letter is
+/// what a box exists to avoid.  A relay that fills up is a relay that
+/// everyone fills up, and the oldest box makes room - the same rule that
+/// bounds the number of the boxes.
+const MAX_LETTERBOX_BYTES: usize = 8 * 1024 * 1024;
+/// Largest batch of chunks that a request over a reply box may ask for, in
+/// bytes of chunk data.
+///
+/// The answer of a request over a box is a single letter, and a letter is
+/// bounded by [`MAX_LETTER_BYTES`].  A batch that is as wide as
+/// [`MAX_BATCH_BYTES`] does not fit: the frames of the answer, their
+/// bundling and the seal of the letter around them need room on top of the
+/// chunks.  The budget is therefore a little below the letter, and both
+/// sides of the protocol read it - the client, which asks for fewer chunks,
+/// and the peer, which refuses a letter that would not fit instead of
+/// leaving the answer behind.
+pub const MAX_CONCEALED_BATCH_BYTES: usize = 768 * 1024;
 /// Largest lifetime that a sender may ask for, in seconds.
 const MAX_BOX_LIFETIME_SECS: u32 = 600;
 /// How long a letter stays in the box of a relay at most.
 const LETTER_TTL_MS: u64 = 120_000;
 /// Largest number of relays in one box.
 const MAX_BOX_RELAYS: usize = 3;
+/// How long a collection waits between two looks into its box.
+///
+/// The peer that answers needs one round trip of the overlay to leave the
+/// letter, and a letter that is not there yet is not an error: the client
+/// looks again.  The pause is the cost of every request that a client makes
+/// over a box - a real one as well - so it is short, and the number of the
+/// rounds is what bounds the wait.
+const COLLECTION_ROUND_PAUSE: Duration = Duration::from_millis(25);
 
 /// A descriptor that a publisher announced to the directory.
 ///
@@ -1011,6 +1057,45 @@ fn wipe_inbound_buffer(data: &mut [u8]) {
     });
 }
 
+/// Milliseconds of a clock that does not jump backwards.
+///
+/// A relay measures the lifetime of a letter itself: the clock of the
+/// overlay is the clock of the simulated network, and a peer that is never
+/// moved would keep a letter for ever.  The browser build has no clock at
+/// all, and there the count of the letters and the bytes of them is what
+/// bounds a relay instead of the age.
+fn monotonic_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        start.elapsed().as_millis() as u64
+    }
+}
+
+/// Whether the own lifetime of a letter has not run out yet.
+///
+/// The age of a letter is measured by the relay that keeps it, against a
+/// clock that does not jump.  The simulated network keeps a clock of its
+/// own and a test moves it, so the age is only measured where a real clock
+/// exists: there the number, the bytes and the age of the boxes bound a
+/// relay, and in a simulation the first two are the bound.
+fn letter_is_alive(letter: &Letter) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = letter;
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        monotonic_ms().saturating_sub(letter.left_at_monotonic) < LETTER_TTL_MS
+    }
+}
+
 // Wipe owned response chunks after serving, or if delivery to a waiting
 // requester fails. This does not wipe the source data or transport copies.
 struct WipeResponse(Message);
@@ -1093,11 +1178,17 @@ fn deliver_response(sender: Option<Sender<PendingResponse>>, message: Message) {
 /// Handler that answers the requests of a node.
 pub trait RequestHandler: Send + Sync {
     /// Produce a response for the given payload.
+    ///
+    /// `budget` is the number of bytes that the answer may carry.  It is the
+    /// width of the tunnel for a peer that asked over a reply path, and the
+    /// room of a letter for a peer that asked over a reply box: the answer
+    /// of the second one has to fit into it, or it would never arrive.
     fn handle(
         &self,
         node: &Node,
         session_key: &[u8; 32],
         payload: &RequestPayload,
+        budget: usize,
     ) -> Result<ResponsePayload>;
 }
 
@@ -1130,6 +1221,35 @@ pub fn serve_chunk_batch(
     index: u64,
     proof: &[u8; 32],
     extra: &[ChunkRequest],
+) -> Result<ResponsePayload> {
+    serve_chunk_batch_within(
+        secret,
+        info_hash,
+        chunk_size,
+        data,
+        index,
+        proof,
+        extra,
+        MAX_BATCH_BYTES,
+    )
+}
+
+/// Serve a batch of chunks that fits into the given budget.
+///
+/// The budget is the only difference: an answer that goes over a reply path
+/// may be as wide as [`MAX_BATCH_BYTES`], and an answer that goes over a
+/// reply box has to fit into a letter.  The chunks that do not fit are not
+/// served; the requester asks for them again in the next round.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_chunk_batch_within(
+    secret: &[u8; crate::torrent::SECRET_LEN],
+    info_hash: &[u8; crate::torrent::CONTENT_ID_LEN],
+    chunk_size: u32,
+    data: &[u8],
+    index: u64,
+    proof: &[u8; 32],
+    extra: &[ChunkRequest],
+    budget: usize,
 ) -> Result<ResponsePayload> {
     if extra.len() >= MAX_CHUNK_BATCH {
         return Err(Error::Protocol(format!(
@@ -1174,7 +1294,7 @@ pub fn serve_chunk_batch(
             Some(total) => total,
             None => break,
         };
-        if position > 0 && total > MAX_BATCH_BYTES {
+        if position > 0 && total > budget {
             // The batch is full, the remaining chunks are asked for again.
             break;
         }
@@ -1810,10 +1930,15 @@ impl Node {
                 None => {
                     // The overlay makes progress while the collection waits:
                     // the letter of the peer travels through the relays of
-                    // the network in the meantime.
+                    // the network in the meantime.  The pause is short on
+                    // purpose: a letter is left one round trip after the
+                    // request, and a client that waits half the budget
+                    // before its second look spends the budget of the
+                    // request on waiting.  The rounds are what the retry
+                    // count of the box is, not a clock.
                     self.pump_once();
                     if round + 1 < rounds {
-                        crate::net::sleep(slice);
+                        crate::net::sleep(COLLECTION_ROUND_PAUSE);
                     }
                 }
             }
@@ -3363,7 +3488,13 @@ impl Node {
                     let mut shared = self.identity.keys.diffie_hellman(&session_pub)?;
                     let mut session_key = derive_key(&shared, b"blackbox-session-v1");
                     wipe_key_material(&mut shared);
-                    let response = self.handle_request(&session_key, payload);
+                    // The answer travels in a letter, and a letter is
+                    // bounded: the handler serves only what fits into one.
+                    let response = self.handle_request_within(
+                        &session_key,
+                        payload,
+                        MAX_CONCEALED_BATCH_BYTES,
+                    );
                     let reply = WipeResponse(match response {
                         Ok(payload) => Message::Response {
                             request_id,
@@ -3582,8 +3713,15 @@ impl Node {
     /// The relay keeps the letter for the sender that collects the box, and
     /// it learns nothing about the answer or about the peer that wrote it:
     /// the body is sealed to the key of the box, which never leaves the
-    /// sender.  The boxes are bounded - in number, in size and in lifetime -
-    /// so a relay is not a mailbox for the network.
+    /// sender.  The boxes are bounded - in number, in size, in the bytes of
+    /// all of them and in lifetime - so a relay is not a mailbox for the
+    /// network.
+    ///
+    /// A letter that the relay cannot keep is a letter that the peer has to
+    /// know about: a peer that leaves the answer of a request in a full
+    /// letterbox and believes it arrived would take the answer with it.  The
+    /// refusal is therefore an answer of its own and not a broken frame, and
+    /// the peer offers the letter to the next relay of the box.
     fn keep_letter(&self, letter: Message) -> Result<()> {
         let Message::Letter {
             box_id,
@@ -3600,18 +3738,42 @@ impl Node {
             return Err(Error::Protocol("the letter is too large".into()));
         }
         // The lifetime is bounded here and not taken from the sender: a peer
-        // does not decide how long the memory of a relay is occupied.
+        // does not decide how long the memory of a relay is occupied.  The
+        // lifetime is measured by this relay, so it does not depend on the
+        // clock of the sender or of the simulated network: a letter that is
+        // left at a peer that is never moved must not stay there for ever.
         let lifetime = u64::from(expires_in.min(MAX_BOX_LIFETIME_SECS)) * 1000;
-        let letter = Letter {
-            body,
-            left_at: now,
-            expires_at: now + lifetime.min(LETTER_TTL_MS),
-        };
+        let started = monotonic_ms();
         let mut boxes = crate::guard::lock(&self.letterbox);
+        let mut reserved: usize = boxes.values().map(|kept| kept.body.len()).sum();
         // The expired boxes are dropped on the way to the new one: a relay
         // that is asked for a letter must not keep the letters of the whole
-        // day.
-        boxes.retain(|_, kept| kept.expires_at > now);
+        // day.  An expired box is not counted, so the expiry is what the
+        // number, the bytes and the age of the boxes are measured against.
+        let expired: Vec<[u8; 32]> = boxes
+            .iter()
+            .filter(|(_, kept)| kept.expires_at <= now || !letter_is_alive(kept))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            if let Some(kept) = boxes.remove(id) {
+                reserved = reserved.saturating_sub(kept.body.len());
+            }
+        }
+        if !expired.is_empty() {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.boxes_dropped += expired.len() as u64;
+        }
+        // A letter that does not fit into the bytes of the relay is refused
+        // before anything is dropped: the boxes of the other peers are not
+        // taken by a letter that cannot be kept anyway.
+        if reserved.saturating_add(body.len()) > MAX_LETTERBOX_BYTES {
+            let mut stats = crate::guard::lock(&self.stats);
+            stats.boxes_dropped += 1;
+            return Err(Error::Protocol(
+                "the box of this relay holds no room for the letter".into(),
+            ));
+        }
         if !boxes.contains_key(&box_id) && boxes.len() >= MAX_LETTERBOXES {
             // The oldest box makes room for the new one.  A relay serves the
             // peers that arrive; it does not become a mailbox that one sender
@@ -3626,7 +3788,15 @@ impl Node {
                 stats.boxes_dropped += 1;
             }
         }
-        boxes.insert(box_id, letter);
+        boxes.insert(
+            box_id,
+            Letter {
+                body,
+                left_at: now,
+                left_at_monotonic: started,
+                expires_at: now + lifetime.min(LETTER_TTL_MS),
+            },
+        );
         Ok(())
     }
 
@@ -3685,9 +3855,26 @@ impl Node {
     pub(crate) fn handle_request(
         &self,
         session_key: &[u8; 32],
-        mut payload: RequestPayload,
+        payload: RequestPayload,
     ) -> Result<ResponsePayload> {
-        let result = self.handle_request_inner(session_key, &payload);
+        self.handle_request_within(session_key, payload, MAX_BATCH_BYTES)
+    }
+
+    /// Answer a request whose answer has to fit into `budget` bytes.
+    ///
+    /// The answer of a request over a reply path may be as wide as
+    /// [`MAX_BATCH_BYTES`]; an answer that goes over a reply box is carried
+    /// by a letter, and a letter is bounded.  The budget is a parameter of
+    /// the answer and not a setting of the node: the same node serves a peer
+    /// that asked over a path and a peer that asked over a box, and only the
+    /// second one has to ask for fewer chunks.
+    pub(crate) fn handle_request_within(
+        &self,
+        session_key: &[u8; 32],
+        mut payload: RequestPayload,
+        budget: usize,
+    ) -> Result<ResponsePayload> {
+        let result = self.handle_request_inner(session_key, &payload, budget);
         // The scalars of a blind query name the bucket or the slot of the
         // index when they are combined: the copy of the node is wiped as
         // soon as the handling is done with it.
@@ -3695,7 +3882,12 @@ impl Node {
         result
     }
 
-    fn handle_request_inner(&self, session_key: &[u8; 32], payload: &RequestPayload) -> Result<ResponsePayload> {
+    fn handle_request_inner(
+        &self,
+        session_key: &[u8; 32],
+        payload: &RequestPayload,
+        budget: usize,
+    ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::RequestRouteChallenge { publisher } => {
                 if self.directory().is_none() {
@@ -4286,7 +4478,11 @@ impl Node {
                 let letter = boxes
                     .remove(box_id)
                     .ok_or_else(|| Error::NotFound("the box holds no letter".into()))?;
-                if letter.left_at + LETTER_TTL_MS <= now || letter.expires_at <= now {
+                // The lifetime is the one of the relay: the letter was left
+                // with a time of this relay and the age of it is measured by
+                // this relay, so a clock of the overlay that jumps does not
+                // keep a letter alive or kill it early.
+                if letter.expires_at <= now || !letter_is_alive(&letter) {
                     drop(boxes);
                     let mut stats = crate::guard::lock(&self.stats);
                     stats.boxes_dropped += 1;
@@ -4331,7 +4527,7 @@ impl Node {
             other => {
                 let handler = crate::guard::lock(&self.handler).clone();
                 match handler {
-                    Some(handler) => handler.handle(self, session_key, other),
+                    Some(handler) => handler.handle(self, session_key, other, budget),
                     None => Err(Error::Unsupported("no handler installed".into())),
                 }
             }
@@ -6544,6 +6740,7 @@ mod tests {
             _node: &Node,
             _session_key: &[u8; 32],
             payload: &RequestPayload,
+            _budget: usize,
         ) -> Result<ResponsePayload> {
             match payload {
                 RequestPayload::BlindQuery { scalars, .. } => Ok(ResponsePayload::BlindAnswer {
@@ -6662,13 +6859,14 @@ mod tests {
             _node: &Node,
             _session_key: &[u8; 32],
             payload: &RequestPayload,
+            budget: usize,
         ) -> Result<ResponsePayload> {
             match payload {
                 RequestPayload::Chunk {
                     index,
                     proof,
                     extra,
-                } => serve_chunk_batch(
+                } => serve_chunk_batch_within(
                     &TEST_SECRET,
                     &TEST_INFO_HASH,
                     TEST_CHUNK_SIZE,
@@ -6676,6 +6874,7 @@ mod tests {
                     *index,
                     proof,
                     extra,
+                    budget,
                 ),
                 other => Err(Error::Unsupported(format!("{other:?}"))),
             }
@@ -6830,6 +7029,59 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_that_does_not_fit_into_the_box_of_a_relay_is_refused() {
+        // The number of the boxes, their size and the bytes of all of them
+        // bound a relay.  A letter that the relay cannot keep is refused
+        // with a reason and counted: a peer that believes that its answer
+        // arrived would never offer it to the next relay of the box, and
+        // the answer of a request would be taken by a relay that is full.
+        let network = SimNetwork::new([48u8; 32]);
+        let relay = build_node(&network, 71);
+        // The number of letters that the budget of the relay allows, at the
+        // largest size that a letter may have.
+        let room = MAX_LETTERBOX_BYTES / MAX_LETTER_BYTES;
+        assert!(room > 0, "a relay has to hold at least one letter");
+        assert!(
+            room < MAX_LETTERBOXES,
+            "the bytes of the letters, and not only their number, are the bound this test shows"
+        );
+        for index in 0..room {
+            let mut box_id = [0u8; 32];
+            box_id[0] = index as u8;
+            let letter = Message::Letter {
+                box_id,
+                body: vec![9u8; MAX_LETTER_BYTES],
+                expires_in: 60,
+            };
+            relay
+                .keep_letter(letter)
+                .expect("the relay takes a letter that fits");
+        }
+        let before = relay.stats().boxes_dropped;
+        let mut box_id = [0u8; 32];
+        box_id[0] = 0xAA;
+        let error = relay
+            .keep_letter(Message::Letter {
+                box_id,
+                body: vec![9u8; MAX_LETTER_BYTES],
+                expires_in: 60,
+            })
+            .expect_err("the relay refuses a letter that does not fit");
+        assert!(
+            error.to_string().contains("no room"),
+            "the refusal names the reason: {error}"
+        );
+        assert_eq!(
+            relay.stats().boxes_dropped,
+            before + 1,
+            "the refused letter is counted"
+        );
+        // The letters that were already there are untouched: a letter that
+        // cannot be kept does not push the answers of the other peers out.
+        assert_eq!(crate::guard::lock(&relay.letterbox).len(), room);
+    }
+
+    #[test]
     fn a_box_with_a_reply_path_is_refused() {
         // The two ways home are exclusive: a request that carries both would
         // hand the same answer to two places, and the box would be a decoy
@@ -6887,6 +7139,7 @@ mod tests {
             _node: &Node,
             _session_key: &[u8; 32],
             _payload: &RequestPayload,
+            _budget: usize,
         ) -> Result<ResponsePayload> {
             Ok(ResponsePayload::Ok)
         }
@@ -6907,6 +7160,7 @@ mod tests {
             _node: &Node,
             _session_key: &[u8; 32],
             payload: &RequestPayload,
+            _budget: usize,
         ) -> Result<ResponsePayload> {
             match payload {
                 RequestPayload::Chunk { index, .. } => Ok(ResponsePayload::Chunk {

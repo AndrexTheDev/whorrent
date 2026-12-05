@@ -38,7 +38,7 @@ const MAX_SHARD_CONNECTIONS: usize = 64;
 
 // This is the direct TCP command, not the overlay search used by the app.
 const DIRECT_SEARCH_WARNING: &str = "warning: direct TCP search exposes your source IP address to shards it reaches; it is not an anonymous overlay search. Hostnames may also be resolved locally.";
-const DEMO_SEARCH_BANNER: &str = "-- blind search: the request reaches each shard through a relay, but the reply path reveals the sender's identity and address to the answering shard --";
+const DEMO_SEARCH_BANNER: &str = "-- blind search: the query reaches each shard through a relay, and the shard answers to a reply box - it reads a rendezvous, not your identity and address. The collection of that answer is a request of its own, whose reply path reveals your identity and address to the relays of the box --";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -762,6 +762,7 @@ mod tests {
     fn privacy_messages_distinguish_direct_and_overlay_search() {
         assert!(DIRECT_SEARCH_WARNING.contains("direct TCP"));
         assert!(DIRECT_SEARCH_WARNING.contains("source IP address"));
+        assert!(DEMO_SEARCH_BANNER.contains("reply box"));
         assert!(DEMO_SEARCH_BANNER.contains("reply path reveals"));
         assert!(DEMO_SEARCH_BANNER.contains("identity and address"));
     }

@@ -59,8 +59,9 @@ fun SearchScreen(viewModel: BlackBoxViewModel, modifier: Modifier = Modifier) {
         SectionCard(
             title = "Blind search",
             subtitle = "Split PIR is designed to hide the keyword from each non-colluding shard. " +
-                "The query travels through the overlay, but the reply path reveals your node " +
-                "identity and address to the answering shard. The default overlay is simulated."
+                "The query travels through the overlay, but the last hop of the reply path reveals " +
+                "your node identity and address to the answering shard. " +
+                "The default overlay is simulated."
         ) {
             OutlinedTextField(
                 value = query,

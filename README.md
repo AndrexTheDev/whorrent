@@ -1354,8 +1354,8 @@ These are not footnotes, they are the most important part of this document.
     with that reason.  The catalogue of the demo replicates the index
     exactly; a real deployment has to hand the index to the shards without
     letting them drift apart, and that is not implemented.
-21. **The peer that answers a request learned who is talking to it — and
-    no longer has to.**  The reply path of a request used to end at the
+21. **The peer that answers a request no longer learns who is talking to
+    it.**  It used to: the reply path of a request ended at the
     sender: the provider of a content and the operator of an index shard
     read the node id and the address of the sender, and the header of the
     answer carried them to the relays of the reply path.  A peer that kept
@@ -1363,37 +1363,48 @@ These are not footnotes, they are the most important part of this document.
     together.  The safety route never helped here: it hides the sender from
     the relays of the *request*, not from the peer that answers it.
 
-    A request can now carry a **reply box** instead of a reply path
-    (`NodeConfig::concealed_reply`, on by default of the two ways when a
-    node enables both).  The box is built for that request alone: a handful
-    of relays, a random identifier and a key that exists for the box and
-    for nothing else.  The peer that answers reads the box and answers to
-    it — it seals the answer to the key of the box and sends it to a relay
-    — so it learns a rendezvous and not the node id or the address of the
-    sender.  The client asks the relays of the box until one of them hands
-    the letter over; the letter is sealed to the key of the box, so a relay
-    can neither read it nor change it, and the box is thrown away with the
-    request, so the boxes of two requests cannot be linked together either.
+    A request carries a **reply box** instead of a reply path, and the
+    client of this project always asks that way
+    (`NodeConfig::concealed_reply` is the way the engine sends a request;
+    the revealing path is an opt-in of an operator that sets
+    `allow_sender_disclosure`).  The box is built for that request alone: a
+    handful of relays, a random identifier and a key that exists for the box
+    and for nothing else.  The peer that answers reads the box and answers
+    to it — it seals the answer to the key of the box and sends it to a
+    relay — so it learns a rendezvous and not the node id or the address of
+    the sender.  The client asks the relays of the box until one of them
+    hands the letter over; the letter is sealed to the key of the box, so a
+    relay can neither read it nor change it, and the box is thrown away with
+    the request, so the boxes of two requests cannot be linked together
+    either.  A box that cannot deliver costs the transfer and not the
+    promise: the client does not fall back to the reply path, it fails with
+    a reason the user can see.
 
     What it costs and what it does not cover: a request with a box is two
     round trips of the overlay instead of one (the request, then the
     collection), the relays of the box learn that a client collects an
-    answer at that moment, and the peer that answers still learns that a
-    request arrived and what it asked for.  A peer of the first protocol
-    version does not know a box: such a request is refused rather than
-    answered, and the revealing path is the fallback for it.  The
+    answer at that moment and from which address, and the peer that answers
+    still learns that a request arrived and what it asked for.  A batch of
+    chunks that is asked over a box is narrower than one that is asked over
+    a path, because the answer has to fit into a letter
+    (`MAX_CONCEALED_BATCH_BYTES`), so a transfer over a box takes a few more
+    rounds.  A peer of the first protocol version does not know a box: such
+    a request is refused rather than answered, and the revealing path is the
+    fallback that an operator has to enable explicitly for it.  The
     regression `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender`
     still shows the revealing path, and
     `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
     shows what the peer learns with a box: the address of a relay and an
-    opaque letter.
+    opaque letter.  `engine::tests::the_engine_asks_with_a_reply_box_and_never_with_a_reply_path`
+    is what keeps the engine on the boxed way.
 
     For direct users of the Rust node API, `NodeConfig::default()` refuses
     outgoing `Node::request` calls unless `allow_sender_disclosure` or
     `concealed_reply` is explicitly set. Directory operations that use
-    requests are refused as well. The in-process simulated engine
-    deliberately opts in to the revealing path so its demo continues to
-    work. This is not a network kill switch:
+    requests are refused as well. The in-process simulated engine asks over
+    the box as well: its directory answers a collection like any other
+    relay, and the demo therefore walks the same way home that a real
+    client takes. This is not a network kill switch:
     direct transport users, socket binding
     and other network paths are outside this guard. `TcpShard` has its own
     separate opt-in and is not controlled by `NodeConfig`. Enabling a
@@ -1519,7 +1530,7 @@ project:
 |---|---|---|
 | **1. The promise of the overlay stays true** | the directory hands out a route whose exit it cannot read | a sender no longer learns the receiver, but the directory still reads the machine that serves a content |
 | | the directory authenticates its publishers by something other than work | a route now costs a ticket and a few thousand hashes, which prices a flood but does not identify a publisher; the work is stated in roadmap §1.2 |
-| | the reply path ends at a rendezvous point | the peer that answers reads the identity and the address of the sender today |
+| | the relays of a reply box are pinned | the peer that answers reads a rendezvous, but the collection of the answer still names the client to the relays of the box, and the box relays are redrawn per request (roadmap §1.10, §1.9) |
 | | the cleartext of a seed does not stay in the memory | every copy the client makes is wiped now, but a seeding node still holds the whole content in the clear while it seeds |
 | | a single server PIR with client hints | the split PIR needs two operators that must not collude |
 | | an independent review of the protocol | nobody outside the project has read it |

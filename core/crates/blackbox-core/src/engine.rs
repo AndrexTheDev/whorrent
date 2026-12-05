@@ -1091,10 +1091,13 @@ impl Engine {
             safety_hops: config.privacy.safety_hops(),
             private_hops: config.privacy.private_hops(),
             request_timeout: Duration::from_secs(8),
-            // The engine currently uses only an in-process simulated
-            // overlay. Its legacy reply path discloses the sender; this is
-            // not permission or protection for a real network deployment.
-            allow_sender_disclosure: true,
+            // The engine asks the way the promise of the project reads: a
+            // request carries a reply box, and the peer that answers reads a
+            // rendezvous of relays instead of the node id and the address of
+            // this client (item 1.10).  The revealing path is not enabled:
+            // a client whose box fails gets an error it can read, not a
+            // request that quietly hands its identity to the peer.
+            allow_sender_disclosure: false,
             // The simulated overlay only works because its nodes relay for
             // each other and answer requests. This is not permission or
             // protection for a real network deployment.
@@ -1104,10 +1107,7 @@ impl Engine {
             // configuration: without it the count of the frames of a
             // transfer still describes the transfer (item 2.4).
             cover_frames: config.cover_frames,
-            // The engine of this version answers over a reply path: the
-            // box is the way of the next item of the roadmap, and the
-            // directory of the engine does not serve one yet.
-            concealed_reply: false,
+            concealed_reply: true,
         };
 
         // The stop flag is shared with the background workers.
@@ -3991,6 +3991,7 @@ impl RequestHandler for SeederHandler {
         _node: &Node,
         _session_key: &[u8; 32],
         payload: &RequestPayload,
+        budget: usize,
     ) -> Result<ResponsePayload> {
         // A content that this node downloaded is served first: the store of
         // the publications is the store of the contents that the node
@@ -3999,12 +4000,12 @@ impl RequestHandler for SeederHandler {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
                 if let Some(seed) = self.seed_for_descriptor(descriptor_id) {
-                    return seed.handle(_node, _session_key, payload);
+                    return seed.handle(_node, _session_key, payload, budget);
                 }
             }
             RequestPayload::Chunk { index, proof, .. } => {
                 if let Some(seed) = self.seed_for(*index, proof) {
-                    return seed.handle(_node, _session_key, payload);
+                    return seed.handle(_node, _session_key, payload, budget);
                 }
             }
             _ => {}
@@ -4090,7 +4091,7 @@ impl RequestHandler for SeederHandler {
                 // publication is kept in memory for the seeder, and the
                 // store is the copy that the transfer of the client wrote.
                 if let Some(seed) = self.seed_for(*index, proof) {
-                    return seed.handle(_node, _session_key, payload);
+                    return seed.handle(_node, _session_key, payload, budget);
                 }
                 // The route of a content is not a secret: the directory
                 // stores it and the index knows its identifier.  Only a peer
@@ -4098,7 +4099,7 @@ impl RequestHandler for SeederHandler {
                 // otherwise everybody who learns the route id could take
                 // the content of a torrent that was never shared with them.
                 // Every chunk of a batch carries its own proof.
-                crate::node::serve_chunk_batch(
+                crate::node::serve_chunk_batch_within(
                     &content.magnet.secret,
                     &content.descriptor.info_hash,
                     content.descriptor.chunk_size,
@@ -4106,6 +4107,7 @@ impl RequestHandler for SeederHandler {
                     *index,
                     proof,
                     extra,
+                    budget,
                 )
             }
             other => Err(Error::Unsupported(format!(
@@ -4140,6 +4142,7 @@ impl RequestHandler for DirectoryHandlers {
         node: &Node,
         session_key: &[u8; 32],
         payload: &RequestPayload,
+        budget: usize,
     ) -> Result<ResponsePayload> {
         match payload {
             // The directory holds the announcements and the offers of the
@@ -4151,9 +4154,10 @@ impl RequestHandler for DirectoryHandlers {
                 // the way an announcement is answered.  A deployment with
                 // another operator of the index asks the directory over a
                 // route (item 3.2).
-                self.directory.handle_request(session_key, payload.clone())
+                self.directory
+                    .handle_request_within(session_key, payload.clone(), budget)
             }
-            other => self.local.handle(node, session_key, other),
+            other => self.local.handle(node, session_key, other, budget),
         }
     }
 }
@@ -4182,6 +4186,7 @@ impl RequestHandler for SeedHandler {
         _node: &Node,
         _session_key: &[u8; 32],
         payload: &RequestPayload,
+        budget: usize,
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::Descriptor { descriptor_id } => {
@@ -4486,6 +4491,132 @@ mod tests {
             // The test drives the engine itself, no thread is spawned.
             background_threads: false,
             ..EngineConfig::default()
+        }
+    }
+
+    /// The engine of the tests, with the overlay of the demonstration.
+    fn demo_config(name: &str) -> EngineConfig {
+        EngineConfig {
+            // The demonstration has a directory and two shards; the relays
+            // of a reply box are the nodes in front of them and the spare
+            // ones, so the overlay is the default width.
+            overlay_nodes: EngineConfig::default().overlay_nodes,
+            ..temp_config(name)
+        }
+    }
+
+    #[test]
+    fn the_engine_asks_with_a_reply_box_and_never_with_a_reply_path() {
+        // Item 1.10, the half that was missing on the surface of the
+        // product: the node could answer over a box, and the engine of this
+        // client still sent every request with a reply path - which hands
+        // the node id and the address of the client to the peer that
+        // answers.  The choice is a decision and not a default of a struct
+        // literal: a caller that changes it back fails here.
+        let engine = Engine::new(demo_config("boxed-engine")).expect("the engine is built");
+        let config = &engine.node.config;
+        assert!(
+            config.concealed_reply,
+            "the client of this project asks over a reply box"
+        );
+        assert!(
+            !config.allow_sender_disclosure,
+            "the client of this project does not fall back to revealing its identity"
+        );
+        // A client that enables almost everything except the box is refused
+        // a request before a packet exists: the guard of the node is what
+        // makes the choice above a promise instead of a preference.
+        let hops = vec![crate::transport::RouteHop::from(
+            &engine.overlay_nodes[1].identity.info,
+        )];
+        let node = crate::node::Node::new(
+            Arc::new(crate::net::SimNetwork::new([3u8; 32]).create_node("127.0.0.1"))
+                as Arc<dyn crate::net::Net>,
+            crate::transport::NodeAddr::new("127.0.0.1", 1),
+            crate::node::NodeConfig {
+                allow_sender_disclosure: false,
+                concealed_reply: false,
+                ..config.clone()
+            },
+            [1u8; 32],
+        )
+        .expect("the node is built");
+        let error = node
+            .request(
+                &hops,
+                crate::node::RequestPayload::NodeList,
+                Duration::from_millis(50),
+            )
+            .expect_err("a node without a way home cannot ask");
+        assert!(
+            error.to_string().contains("concealed_reply"),
+            "the refusal names the way home: {error}"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_batch_over_a_box_fits_into_a_letter() {
+        // The answer of a request over a box travels in a letter, and a
+        // letter is bounded.  A batch that is as wide as the budget of a
+        // reply path would be refused by the peer - "the answer is too
+        // large for a reply box" - and the transfer would fail with a
+        // reason that looks like a broken network.  The client therefore
+        // asks for fewer chunks, and the two numbers are read from one
+        // place.
+        let chunk = crate::storage::POOL_BLOCK_SIZE;
+        assert!(
+            crate::node::MAX_CONCEALED_BATCH_BYTES + chunk < crate::node::MAX_LETTER_BYTES,
+            "the budget of a boxed batch leaves room for the frames and the seal"
+        );
+        // The worst case of the wire: the compact format spends twelve
+        // bytes per chunk of the batch on its index and its length, and the
+        // seal of the letter adds the ephemeral key and the tag.
+        let overhead = (crate::node::MAX_CHUNK_BATCH * 12) + 32 + crate::crypto::TAG_LEN;
+        assert!(
+            crate::node::MAX_CONCEALED_BATCH_BYTES + overhead <= crate::node::MAX_LETTER_BYTES,
+            "a full batch of a box and its framing still fit into a letter"
+        );
+        // A batch that is asked over a path keeps the wider budget: the
+        // budget is a property of the answer and not a setting of the node.
+        assert!(crate::node::MAX_CONCEALED_BATCH_BYTES < crate::node::MAX_BATCH_BYTES);
+
+        // The handler honours the budget: with chunks of the block size the
+        // peer serves what fits, and a requester that asks for a batch as
+        // wide as a letter gets a refusal instead of an answer that cannot
+        // be delivered.
+        let mut data = vec![0u8; chunk * 4];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let descriptor = crate::torrent::TorrentDescriptor::from_bytes(
+            "a batch over a box",
+            &data,
+            chunk as u32,
+        );
+        let secret = [9u8; crate::torrent::SECRET_LEN];
+        let wanted: Vec<crate::node::ChunkRequest> = (1..crate::node::MAX_CHUNK_BATCH as u64)
+            .map(|index| crate::node::ChunkRequest {
+                index,
+                proof: crate::torrent::chunk_proof(&secret, &descriptor.info_hash, index),
+            })
+            .collect();
+        let answer = crate::node::serve_chunk_batch_within(
+            &secret,
+            &descriptor.info_hash,
+            descriptor.chunk_size,
+            &data,
+            0,
+            &crate::torrent::chunk_proof(&secret, &descriptor.info_hash, 0),
+            &wanted,
+            chunk,
+        )
+        .expect("the peer serves the batch");
+        match answer {
+            crate::node::ResponsePayload::Chunks { chunks } => {
+                assert_eq!(chunks.len(), 1, "the budget is one chunk of the block size");
+            }
+            other => panic!("the peer answers a batch: {other:?}"),
         }
     }
 
@@ -5682,6 +5813,7 @@ mod tests {
                 node: &Node,
                 session_key: &[u8; 32],
                 payload: &RequestPayload,
+                budget: usize,
             ) -> Result<ResponsePayload> {
                 match payload {
                     // The descriptor is still served, the transfer has to
@@ -5689,7 +5821,7 @@ mod tests {
                     RequestPayload::Chunk { .. } => {
                         Ok(ResponsePayload::Chunks { chunks: Vec::new() })
                     }
-                    other => self.inner.handle(node, session_key, other),
+                    other => self.inner.handle(node, session_key, other, budget),
                 }
             }
         }
@@ -5819,6 +5951,7 @@ mod tests {
                 _node: &Node,
                 _session_key: &[u8; 32],
                 payload: &RequestPayload,
+                _budget: usize,
             ) -> Result<ResponsePayload> {
                 match payload {
                     RequestPayload::Descriptor { .. } if self.batch => {
@@ -5865,6 +5998,7 @@ mod tests {
                 _node: &Node,
                 _session_key: &[u8; 32],
                 _payload: &RequestPayload,
+                _budget: usize,
             ) -> Result<ResponsePayload> {
                 Ok(ResponsePayload::Chunks { chunks: vec![
                     crate::node::ChunkData { index: 0, data: vec![91; 173] },

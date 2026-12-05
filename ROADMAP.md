@@ -560,16 +560,38 @@ with a reason rather than silently dropped.
 
 **What it does not cover.**  A request with a box is two exchanges of the
 overlay instead of one, and the relays of the box learn that a client
-collects an answer and when.  The peer that answers still learns that a
-request arrived and what it asked for; what it no longer learns is who
-asked.  The in-process simulated engine and the simulated QA keep the
-revealing path, because their directory does not serve boxes and the packet
-scenarios count the packets of one reply path.
+collects an answer, when, and from which address.  The peer that answers
+still learns that a request arrived and what it asked for; what it no
+longer learns is who asked.
+
+**What the surface of the product does.**  The engine of the client asks
+over the box and does not enable the revealing path: a box that fails
+fails the transfer with a reason instead of quietly handing the identity of
+the user to the peer.  The regression
+`engine::tests::the_engine_asks_with_a_reply_box_and_never_with_a_reply_path`
+holds that decision in place, so a later change of the configuration
+literal is a failing test and not a silent regression in the product.
+
+An answer that travels in a letter has to fit into one: the budget of a
+batch of chunks that is asked over a box is
+`MAX_CONCEALED_BATCH_BYTES` - smaller than `MAX_BATCH_BYTES`, which is what
+a peer that asked over a reply path may be served - and both sides read the
+same constant.  The cost is that a transfer over a box needs a few more
+rounds than the same transfer over a path, and the gain is that the answer
+arrives at all.
+
+The simulated QA still counts the packets of one reply path: a scenario
+that measures a route is a scenario about the route, and the box has its
+own round trip.  The engine's own path is covered by the regressions above
+and by the transfer tests of the engine, which now run over the box.
 
 **How it is proved.**  The regression
 `node::tests::the_answer_of_a_peer_carries_the_identity_of_the_sender` still
 shows the revealing path, so the gap and the way it is closed can be
-compared side by side.  `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
+compared side by side.  The engine asks over the box
+(`engine::tests::the_engine_asks_with_a_reply_box_and_never_with_a_reply_path`),
+and the budget of a boxed batch is proved against the budget of a letter
+(`engine::tests::a_batch_over_a_box_fits_into_a_letter`).  `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
 sends the same request with a box and shows what the peer sends instead: the
 first relay opens the layer of the letter, the header of it names the relay
 itself, the body is opaque to the relay, and nothing of the client appears.
@@ -577,7 +599,11 @@ itself, the body is opaque to the relay, and nothing of the client appears.
 runs the whole round trip through a relay and counts the two exchanges;
 `node::tests::a_relay_does_not_keep_more_boxes_than_it_can_hold` and
 `node::tests::a_box_with_a_reply_path_is_refused` show the bounds of a relay
-and the exclusivity of the two ways home.
+and the exclusivity of the two ways home, and
+`node::tests::a_letter_that_does_not_fit_into_the_box_of_a_relay_is_refused`
+shows the byte budget of a letterbox: a letter that the relay cannot keep is
+an answer with a reason, so the peer offers it to the next relay instead of
+believing that the answer arrived.
 
 ### 1.11 The legacy keyed hash is not standard HMAC-SHA3-512
 

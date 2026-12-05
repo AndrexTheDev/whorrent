@@ -1861,6 +1861,7 @@ impl RequestHandler for ShardHandler {
         _node: &Node,
         _session_key: &[u8; 32],
         payload: &RequestPayload,
+        _budget: usize,
     ) -> Result<ResponsePayload> {
         match payload {
             RequestPayload::BlindQuery { kind, scalars } => {
@@ -1878,8 +1879,11 @@ impl RequestHandler for ShardHandler {
 ///
 /// The blind query travels inside the tunnel of the overlay, the way the
 /// chunks of a content travel: the immediate source is a relay, but the
-/// reply path reveals the sender's identity and advertised address to the
-/// answering shard.
+/// **collection of a reply box** - the exchange that asks a relay for the
+/// letter of the answer - is a request of its own, and it reveals the
+/// identity and the advertised address of the client to the relays of the
+/// box that the client picked.  What the answering shard reads is the box:
+/// a rendezvous and not the sender (item 1.10).
 ///
 /// The shard is reached over a **private route** that the operator
 /// published in the directory.  A route is needed: a query that went
