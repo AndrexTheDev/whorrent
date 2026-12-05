@@ -207,16 +207,17 @@
                 else: the operator also sees the size of the query and the
                 time of it, and it can link the queries that travel over
                 the same relay together.  It can link them to the client
-                as well, because the reply path of the request ends at the
-                client.  A shard that is operated outside of the overlay
-                and reached over TCP still sees the address of the client.
+                as well, because the collection of the answer is a request
+                of its own whose reply path ends at the client.  A shard
+                that is operated outside of the overlay and reached over TCP
+                still sees the address of the client.
             </li>
             <li>
                 The <strong>operator of the local network</strong> sees the
-                address of the client and the first hop, and <strong>the
-                peer that answers</strong> a request reads the identity and
-                the address of the client, because the reply path of the
-                request ends at the client.
+                address of the client and the first hop.  <strong>The peer
+                that answers</strong> a request reads a rendezvous of relays
+                and not the identity of the client; the relays of that reply
+                box see that an answer is collected, when, and from where.
             </li>
             <li>
                 It does <strong>not</strong> guarantee anonymity.  Privacy,

@@ -1936,10 +1936,13 @@ impl Node {
                     // before its second look spends the budget of the
                     // request on waiting.  The rounds are what the retry
                     // count of the box is, not a clock.
-                    self.pump_once();
-                    if round + 1 < rounds {
-                        crate::net::sleep(COLLECTION_ROUND_PAUSE);
-                    }
+                    //
+                    // The pause is spent in the pump and not in a sleep: an
+                    // engine whose caller drives it has no thread that moves
+                    // the other nodes, and a client that slept would wake up
+                    // into a network that made no progress at all - the
+                    // answer would be "there in a moment" for ever.
+                    self.wait_with_progress(COLLECTION_ROUND_PAUSE);
                 }
             }
         }
@@ -3029,6 +3032,32 @@ impl Node {
                 }
             }
             Err(Error::NotFound("the request timed out".into()))
+        }
+    }
+
+    /// Wait for a moment while the overlay makes progress.
+    ///
+    /// A collection looks into its box several times, and between two looks
+    /// the answer has to travel.  Sleeping would stop the client and - in an
+    /// overlay that its caller drives - stop the network with it, so the
+    /// wait is a pump that runs until the time is over.  The browser build
+    /// has neither a clock nor a sleep, and there the pump is the wait.
+    fn wait_with_progress(&self, duration: Duration) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = duration;
+            self.pump_once();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = std::time::Instant::now() + duration;
+            loop {
+                self.pump_once();
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
