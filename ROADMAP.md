@@ -572,6 +572,12 @@ the user to the peer.  The regression
 holds that decision in place, so a later change of the configuration
 literal is a failing test and not a silent regression in the product.
 
+A request that carries a box is a JSON document - the compact format has no
+room for a box - and the document is wider than an empty frame.  A
+configuration whose `frame_size` cannot carry it is therefore refused, so
+that a client which cannot ask is told so at the start instead of failing
+its first transfer (`MIN_CONCEALED_FRAME_SIZE`).
+
 An answer that travels in a letter has to fit into one: the budget of a
 batch of chunks that is asked over a box is
 `MAX_CONCEALED_BATCH_BYTES` - smaller than `MAX_BATCH_BYTES`, which is what
@@ -590,8 +596,10 @@ and by the transfer tests of the engine, which now run over the box.
 shows the revealing path, so the gap and the way it is closed can be
 compared side by side.  The engine asks over the box
 (`engine::tests::the_engine_asks_with_a_reply_box_and_never_with_a_reply_path`),
-and the budget of a boxed batch is proved against the budget of a letter
-(`engine::tests::a_batch_over_a_box_fits_into_a_letter`).  `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
+the budget of a boxed batch is proved against the budget of a letter
+(`engine::tests::a_batch_over_a_box_fits_into_a_letter`), and a frame that
+cannot carry a box is a configuration the engine refuses
+(`engine::tests::a_frame_that_cannot_carry_a_box_is_refused`).  `node::tests::the_answer_of_a_request_with_a_box_names_a_rendezvous_and_not_the_sender`
 sends the same request with a box and shows what the peer sends instead: the
 first relay opens the layer of the letter, the header of it names the relay
 itself, the body is opaque to the relay, and nothing of the client appears.

@@ -745,7 +745,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             // The split PIR needs two independent operators.
@@ -775,7 +775,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             "index_shards": 2,
@@ -802,7 +802,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             // The split PIR needs two independent operators.
@@ -837,7 +837,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             "index_shards": 2,
@@ -876,7 +876,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             "index_shards": 2,
@@ -934,7 +934,7 @@ mod tests {
         let config = serde_json::json!({
             "data_dir": directory.to_string_lossy(),
             "privacy": "balanced",
-            "frame_size": 1024,
+            "frame_size": 10240,
             "jitter_rate": 6.0,
             "discovery_mode": "split_pir",
             "index_shards": 2,

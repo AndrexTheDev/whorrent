@@ -292,6 +292,18 @@ impl Default for EngineConfig {
 /// sixteen bytes, so a frame that is smaller than that cannot hold a
 /// fragment at all.
 pub const MIN_FRAME_SIZE: usize = 64;
+/// Smallest frame size the engine accepts for the way that it asks.
+///
+/// A request of this client carries a reply box, and a box travels as a
+/// JSON document: the compact format has no room for one.  A frame that is
+/// smaller than that document cannot carry a request at all, so the
+/// configuration is refused with the reason instead of starting an engine
+/// whose every request fails at the first frame.
+///
+/// The bound is a little above the 1 KiB that the first configuration of
+/// the demonstration used, which is also the frame size of the tests: the
+/// point is that a client which cannot ask is told so.
+pub const MIN_CONCEALED_FRAME_SIZE: usize = 1024;
 /// Largest frame size the engine accepts.
 ///
 /// Every frame of a tunnel is padded to this size, so a large frame size
@@ -387,6 +399,18 @@ impl EngineConfig {
         if self.frame_size < MIN_FRAME_SIZE {
             return Err(Error::InvalidArgument(format!(
                 "the frame size is {}, at least {MIN_FRAME_SIZE} bytes are needed",
+                self.frame_size
+            )));
+        }
+        // The frames of this client carry a request with a reply box, and a
+        // box travels as a JSON document: the compact format has no room for
+        // one.  A frame that is smaller than that document cannot carry a
+        // request at all, and a client whose every request dies in the first
+        // frame is not a client.  The configuration is refused with the
+        // reason, not at the first transfer.
+        if self.frame_size < MIN_CONCEALED_FRAME_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "the frame size is {}, at least {MIN_CONCEALED_FRAME_SIZE} bytes are needed for a request that carries a reply box",
                 self.frame_size
             )));
         }
@@ -4567,6 +4591,31 @@ mod tests {
             "the refusal names the way home: {error}"
         );
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_frame_that_cannot_carry_a_box_is_refused() {
+        // A request that carries a reply box travels as a JSON document,
+        // because the compact format has no room for a box.  A frame that is
+        // smaller than that document cannot carry the request at all: the
+        // engine would start, and every request of it would die in the first
+        // frame.  The configuration is refused with the reason instead.
+        let error = refusal(EngineConfig {
+            frame_size: MIN_CONCEALED_FRAME_SIZE - 1,
+            ..demo_config("small-frame")
+        });
+        assert!(
+            error.contains("reply box") && error.contains("frame size"),
+            "the refusal names the setting and the reason: {error}"
+        );
+        // The smallest frame that can carry a box is a configuration that
+        // the engine accepts: the bound is a bound and not a ban.
+        EngineConfig {
+            frame_size: MIN_CONCEALED_FRAME_SIZE,
+            ..demo_config("smallest-frame")
+        }
+        .validate()
+        .expect("a frame that carries a box is enough");
     }
 
     #[test]

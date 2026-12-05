@@ -318,6 +318,14 @@ const MAX_BOX_RELAYS: usize = 3;
 /// over a box - a real one as well - so it is short, and the number of the
 /// rounds is what bounds the wait.
 const COLLECTION_ROUND_PAUSE: Duration = Duration::from_millis(25);
+/// How long a box relay may take to answer a collection.
+///
+/// The relay is a node that the client addresses directly, and it either
+/// holds the letter or it does not.  A relay that does not answer within
+/// this bound is treated as a relay that could not be asked, so that a box
+/// whose relays are dead costs the client a few of these and not the budget
+/// of the request.
+const COLLECTION_RELAY_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// A descriptor that a publisher announced to the directory.
 ///
@@ -1873,6 +1881,24 @@ impl Node {
                 "the routing table has no relay for a reply box".into(),
             ));
         }
+        // A request that carries a box travels as a JSON document, because
+        // the compact format has no room for a box (see `wire::encode`).
+        // The document is as wide as the box: a handful of relays with their
+        // addresses and keys.  A frame that is smaller than the document
+        // cannot carry the request at all - it would be cut into fragments
+        // that the peer never receives - so the client is told that its
+        // configuration cannot carry the anonymous way home instead of
+        // spending three attempts on a packet that cannot arrive.
+        let carrying = 32
+            + MAX_BOX_RELAYS * (crate::transport::NODE_ID_LEN + 32 + 64 + 16 + 8)
+            + 512;
+        if let Some(size) = self.pad_size() {
+            if size < carrying {
+                return Err(Error::InvalidArgument(format!(
+                    "a frame of {size} bytes cannot carry a request with a reply box: a box needs a frame of at least {carrying} bytes (raise `frame_size`)"
+                )));
+            }
+        }
         let mut box_id = [0u8; 32];
         fill_random(&mut box_id)?;
         // A key of this box alone: the relays that store the answer do not
@@ -1957,10 +1983,15 @@ impl Node {
         rx: &Receiver<PendingResponse>,
         timeout: Duration,
     ) -> Result<Option<Message>> {
-        // A relay is asked with the whole budget of the round: the request
-        // and the letter travel several hops of the overlay, and a relay that
-        // is merely slow must not be taken for a relay that is dead.
-        let per_relay = timeout.max(Duration::from_millis(20));
+        // The relay of a box is addressed directly, so one round trip of
+        // the overlay is the whole of its budget.  A relay that is dead is
+        // counted as one that could not be asked and the next one of the box
+        // is tried: waiting half the budget of the request for every relay
+        // of every attempt would spend the request on a box that is not
+        // there, and the peer of the answer is what the budget is for.
+        let per_relay = timeout
+            .min(COLLECTION_RELAY_TIMEOUT)
+            .max(Duration::from_millis(20));
         for relay in &reply_box.relays {
             let request = RequestPayload::CollectLetter {
                 box_id: reply_box.box_id,
