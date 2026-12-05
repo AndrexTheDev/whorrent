@@ -4910,6 +4910,50 @@ mod tests {
     }
 
     #[test]
+    fn a_request_over_a_box_reaches_the_directory() {
+        // The first step of every transfer is a request to the directory, and
+        // it travels in a reply box like every other request.  When it fails,
+        // the client only sees its own collection - it cannot name the peer
+        // that did not answer, by design.  The nodes of the engine are in
+        // this process, so the test reports what the answering side saw: a
+        // letter that no relay kept is a different fault from a request that
+        // never arrived.
+        let engine = Engine::new(temp_config("boxed-request")).expect("the engine is built");
+        let directory = engine.node.directory().expect("the client knows the directory");
+        let hops = vec![crate::transport::RouteHop::from(&directory)];
+        let answer = engine.node.request(
+            &hops,
+            crate::node::RequestPayload::NodeList,
+            std::time::Duration::from_secs(2),
+        );
+        if let Err(error) = &answer {
+            let mut seen = String::new();
+            // Every node of this engine, the client included: the count of
+            // the boxes that were asked and the ones that were refused is
+            // what tells a request that never arrived from an answer that
+            // never left.
+            let mut every: Vec<Arc<crate::node::Node>> = engine.overlay_nodes.clone();
+            every.push(engine.node.clone());
+            for node in &every {
+                let stats = node.stats();
+                if stats.boxes_undelivered > 0 || stats.last_box_failure.is_some() {
+                    seen.push_str(&format!(
+                        "undelivered={} last={:?} dropped={} answered={} deposited={} collected={} ",
+                        stats.boxes_undelivered,
+                        stats.last_box_failure,
+                        stats.boxes_dropped,
+                        stats.boxes_answered,
+                        stats.boxes_deposited,
+                        stats.boxes_collected
+                    ));
+                }
+            }
+            panic!("the directory did not answer over a box: {error} | {seen}");
+        }
+        engine.shutdown();
+    }
+
+    #[test]
     fn a_content_that_a_node_publishes_is_found_and_downloaded() {
         // The whole publishing path, which is what item 2.3 was about: a
         // node of the engine publishes bytes of its own, the directory
