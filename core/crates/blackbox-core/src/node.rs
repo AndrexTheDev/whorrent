@@ -1862,6 +1862,11 @@ impl Node {
         crate::guard::lock(&self.directory_nodes).len()
     }
 
+    /// Number of letters that this relay keeps.
+    pub fn letterbox_len(&self) -> usize {
+        crate::guard::lock(&self.letterbox).len()
+    }
+
     /// Statistics of this node.
     pub fn stats(&self) -> NodeStats {
         let mut stats = crate::guard::lock(&self.stats).clone();

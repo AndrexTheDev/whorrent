@@ -3547,14 +3547,20 @@ fn node_list(client: &Arc<Node>, nodes: &[Arc<Node>]) -> Result<()> {
         // the answering side and a box that was asked and was empty is a
         // fault of the collection.
         let mut seen = String::new();
-        for node in nodes {
+        for (index, node) in nodes.iter().enumerate() {
             let stats = node.stats();
-            if stats.boxes_undelivered > 0 || stats.last_box_failure.is_some() {
-                seen.push_str(&format!(
-                    " [undelivered={} reason={:?}]",
-                    stats.boxes_undelivered, stats.last_box_failure
-                ));
-            }
+            seen.push_str(&format!(
+                " [node {index}: received={} relayed={} dropped={} answered={} deposited={} collected={} undelivered={} letters={} last={:?}]",
+                stats.packets_received,
+                stats.packets_relayed,
+                stats.packets_dropped,
+                stats.boxes_answered,
+                stats.boxes_deposited,
+                stats.boxes_collected,
+                stats.boxes_undelivered,
+                node.letterbox_len(),
+                stats.last_box_failure
+            ));
         }
         crate::Error::Protocol(format!(
             "the start did not get the node list of the directory: {error}{seen}"
